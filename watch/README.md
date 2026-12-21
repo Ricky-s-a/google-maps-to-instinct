@@ -3,7 +3,7 @@
 Draws the route polyline (3px) over a thin road underlay (1px),
 plus the current GPS position and heading, on the Instinct 2X
 (176x176 monochrome). Up/down buttons zoom
-(200m / 400m / 800m / 1600m across the screen).
+(200m / 400m / 800m / 1600m / 3200m across the screen).
 
 Routes arrive from the Android companion app over Connect IQ phone
 messages (issue #3): `source/RouteReceiver.mc` reassembles the
@@ -107,9 +107,10 @@ monkeydo bin/route-test.prg instinct2x -t
 - Builds with Connect IQ SDK 8.4.0 for instinct2x
   (`monkeyc -w -l 2`; only warning is the pre-existing launcher
   icon size mismatch).
-- Simulator verified: route line display, zoom in/out
-  (200m-1600m), the subdisplay distance readout, and the Run No
-  Evil tests above (19 tests), including a `Turn alert: left`
+- Simulator verified: route line display, zoom in/out, the
+  subdisplay distance readout, and the Run No Evil tests above
+  (21 tests, including walking every zoom level 200m-3200m and
+  the 3200m scale label), including a `Turn alert: left`
   firing through `RouteView.onPosition` and chunked route
   reassembly.
 - Real device verified (2026-12-21): sideload launch, sample

@@ -178,3 +178,44 @@ function testOnPositionFiresTurnAlert(logger as Test.Logger) as Boolean {
     view.onPosition(info);
     return true;
 }
+
+(:test)
+function testZoomLevelsInclude3200(logger as Test.Logger) as Boolean {
+    var levels = RouteView.zoomLevels();
+    logger.debug("zoomLevels size = " + levels.size());
+    return levels.size() == 5
+        && levels[0] == 200.0
+        && levels[1] == 400.0
+        && levels[2] == 800.0
+        && levels[3] == 1600.0
+        && levels[4] == 3200.0
+        && RouteView.zoomLabel(3200.0).equals("3200m")
+        && RouteView.zoomLabel(200.0).equals("200m");
+}
+
+(:test)
+function testZoomOutReaches3200AndStops(logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    // Initial zoom is 400m; zooming out walks every level and
+    // stops at the widest instead of running past the array.
+    var ok = view.currentZoomMeters() == 400.0;
+    view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 800.0;
+    view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 1600.0;
+    view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 3200.0;
+    view.zoomOut();
+    view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 3200.0;
+    logger.debug("widest zoom = " + view.currentZoomMeters());
+    if (!ok) {
+        return false;
+    }
+    // Zooming back in walks down to 200m and stops there.
+    for (var i = 0; i < 6; i += 1) {
+        view.zoomIn();
+    }
+    logger.debug("after zoomIn x6 = " + view.currentZoomMeters());
+    return view.currentZoomMeters() == 200.0;
+}
