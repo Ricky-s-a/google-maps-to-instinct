@@ -1,12 +1,22 @@
 # Android companion
 
-Share a destination from Google Maps -> extract coordinates -> Google
-Routes API walking route -> simplify polyline -> send to the Instinct
-watch app.
+Share a destination from Google Maps -> pick the activity to record
+-> extract coordinates -> Google Routes API walking route ->
+simplify polyline -> send to the Instinct watch app, which records
+the activity while navigating.
 
 ## Status
 
 - Share intent receiver (`ACTION_SEND`, text/plain): implemented
+- Activity picker (issue #23): on share, choose Walk (default) /
+  Run / Trail run / Hike / Mountaineering / Cycling / No recording;
+  the last choice is remembered. The type code rides in the
+  protocol version 2 chunk header (`ActivityType.kt`,
+  `RoutePayload.kt`) and the watch starts recording when the route
+  arrives. Cancelling the picker sends nothing. A version 1 watch
+  app ignores version 2 chunks, so update the watch app before
+  this app; a version 2 watch still accepts version 1 chunks from
+  an old phone app (no recording).
 - Destination extraction from shared text / resolved short links: implemented, unit-tested
 - Google Routes API routing (WALK) + Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
@@ -58,8 +68,9 @@ gradle wrapper --gradle-version 8.9
 Install the debug APK directly on the phone (allow installs from that source),
 make sure Garmin Connect Mobile is installed and the watch is paired and
 connected, sideload the watch app (see `../watch/README.md`), then share a
-place from Google Maps and pick "Send route to Instinct". Accept the
-open-app prompt on the watch if it appears.
+place from Google Maps and pick "Send route to Instinct", choose the
+activity to record, and tap "Send route". Accept the open-app
+prompt on the watch if it appears.
 
 ## Notes
 

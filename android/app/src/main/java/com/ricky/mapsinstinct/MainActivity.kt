@@ -3,6 +3,8 @@ package com.ricky.mapsinstinct
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
@@ -36,6 +38,9 @@ class MainActivity : Activity() {
 
     /** Shared text waiting for the location-permission result, if any. */
     private var pendingSharedText: String? = null
+
+    /** Activity picker currently shown, if any (issue #23). */
+    private var activityPicker: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,6 +104,10 @@ class MainActivity : Activity() {
 
     private fun handleIntent(intent: Intent?) {
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
+        // A new share supersedes any picker or processing still open
+        // for the previous one.
+        activityPicker?.dismiss()
+        activityPicker = null
         if (shared.isNullOrBlank()) {
             pendingSharedText = null
             status.text = "Share a destination from Google Maps to this app."
@@ -117,7 +126,7 @@ class MainActivity : Activity() {
             )
             return
         }
-        startProcessing(shared)
+        showActivityPicker(shared)
     }
 
     override fun onRequestPermissionsResult(
@@ -131,7 +140,7 @@ class MainActivity : Activity() {
         pendingSharedText = null
         if (shared == null) return
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startProcessing(shared)
+            showActivityPicker(shared)
         } else {
             status.text =
                 "Location permission denied; cannot compute a route from your current location."
@@ -140,11 +149,62 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         processingGeneration += 1
+        activityPicker?.dismiss()
+        activityPicker = null
         if (::sender.isInitialized) sender.cancel()
         super.onDestroy()
     }
 
-    private fun startProcessing(shared: String) {
+    /**
+     * Asks which activity the watch records while navigating
+     * (issue #23), pre-selecting the last choice (Walk the first
+     * time) so the common case is one tap on "Send route". The
+     * route is only computed and sent after the choice, so
+     * cancelling sends nothing and starts no recording.
+     */
+    private fun showActivityPicker(shared: String) {
+        val order = ActivityType.PICKER_ORDER
+        var selected = lastActivityType()
+        status.text = "Choose the activity to record on the watch."
+        activityPicker = AlertDialog.Builder(this)
+            .setTitle("Record activity")
+            .setSingleChoiceItems(
+                order.map { it.label as CharSequence }.toTypedArray(),
+                order.indexOf(selected),
+            ) { _, which -> selected = order[which] }
+            .setPositiveButton("Send route") { _, _ ->
+                activityPicker = null
+                rememberActivityType(selected)
+                startProcessing(shared, selected)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                activityPicker = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .setOnCancelListener {
+                activityPicker = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .show()
+    }
+
+    private fun lastActivityType(): ActivityType {
+        val code = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(PREF_ACTIVITY_CODE, ActivityType.DEFAULT.code)
+        // A stored code from a newer app version must not silently
+        // become "no recording" here: fall back to the default.
+        return ActivityType.entries.firstOrNull { it.code == code }
+            ?: ActivityType.DEFAULT
+    }
+
+    private fun rememberActivityType(activityType: ActivityType) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(PREF_ACTIVITY_CODE, activityType.code)
+            .apply()
+    }
+
+    private fun startProcessing(shared: String, activityType: ActivityType) {
         val generation = ++processingGeneration
         status.text = "Resolving destination..."
         thread {
@@ -170,7 +230,7 @@ class MainActivity : Activity() {
                     if (generation == processingGeneration) {
                         sender.send(
                             route, simplified, roadResult.roads,
-                            roadResult.failureReason,
+                            roadResult.failureReason, activityType,
                         ) { message ->
                             if (generation == processingGeneration) {
                                 status.text = message
@@ -332,6 +392,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1
+        private const val PREFS_NAME = "maps_instinct"
+        private const val PREF_ACTIVITY_CODE = "activity_type_code"
         private const val BASE_PADDING_PX = 48
 
         /**

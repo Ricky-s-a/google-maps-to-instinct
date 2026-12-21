@@ -23,9 +23,25 @@ interface GarminRouteSender {
         roads: List<RoadWay>,
         /** Why the road underlay is missing, or null when it was fetched. */
         underlayFailure: String?,
+        /** Activity the watch records while navigating (issue #23). */
+        activityType: ActivityType,
         onResult: (String) -> Unit,
     )
 }
+
+/**
+ * Recording part of the final status text (issue #23). The watch
+ * starts recording when the route arrives; a re-share during an
+ * active recording keeps the running session instead (see
+ * ActivityRecorder.mc), which the phone cannot observe, so the text
+ * only states what was requested.
+ */
+internal fun recordingStatus(activityType: ActivityType): String =
+    if (activityType == ActivityType.NONE) {
+        "no recording"
+    } else {
+        "recording: ${activityType.label}"
+    }
 
 /**
  * Underlay part of the final status text. Distinguishes a fetched
@@ -91,6 +107,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         simplified: List<GeoPoint>,
         roads: List<RoadWay>,
         underlayFailure: String?,
+        activityType: ActivityType,
         onResult: (String) -> Unit,
     ) {
         val transfer = try {
@@ -98,7 +115,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                 ((System.currentTimeMillis() and 0x7fff_ffffL).toInt()).coerceAtLeast(1)
             Transfer(
                 route,
-                RoutePayload.encode(route, simplified, roads, transferId),
+                RoutePayload.encode(route, simplified, roads, transferId, activityType),
                 underlayFailure,
                 onResult,
             )
@@ -451,7 +468,8 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         }
         return "Route sent to watch: ${encoded.routePointCount} points, " +
             "${(transfer.route.distanceMeters / 1000).format(1)} km, " +
-            "$underlay ($confirmation)."
+            "$underlay, ${recordingStatus(encoded.activityType)} " +
+            "($confirmation)."
     }
 
     private fun sendChunkLocked(transfer: Transfer, index: Int) {

@@ -4,7 +4,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
- * Wire format for phone -> watch route transfer (protocol version 1).
+ * Wire format for phone -> watch route transfer (protocol version 2).
  *
  * Coordinates travel as integer meters east/north of the route start
  * (the origin), which keeps every value a plain Int and lets the watch
@@ -18,7 +18,20 @@ import kotlin.math.roundToInt
  * The stream is split into chunks of at most [CHUNK_INTS] ints. Each
  * chunk message is:
  *
- *   [version, transferId, chunkIndex, totalChunks, totalInts, ints...]
+ *   [version, transferId, chunkIndex, totalChunks, totalInts,
+ *    activityCode, ints...]
+ *
+ * activityCode (issue #23) is the [ActivityType.code] the watch
+ * records as a FIT activity while navigating, or 0 for no recording.
+ * It rides in every chunk header, so the watch knows the type even
+ * if it restarts mid-transfer and asks for a re-send from chunk 0.
+ *
+ * Compatibility: version 1 chunks had a 5-int header without
+ * activityCode. A version 2 watch accepts both (version 1 means no
+ * recording, because the old phone app never asked), and echoes the
+ * received version in acknowledgements; [parseAck] accepts both. A
+ * version 1 watch ignores version 2 chunks entirely, so the watch
+ * app must be updated before (or together with) this phone app.
  *
  * The watch acknowledges every chunk with:
  *
@@ -33,9 +46,12 @@ import kotlin.math.roundToInt
  * deduplicates by index, so re-sends are harmless.
  */
 object RoutePayload {
-    const val VERSION = 1
+    const val VERSION = 2
 
-    /** Payload ints per chunk message, excluding the 5-int header. */
+    /** Oldest chunk/acknowledgement version [parseAck] accepts. */
+    const val MIN_SUPPORTED_VERSION = 1
+
+    /** Payload ints per chunk message, excluding the 6-int header. */
     const val CHUNK_INTS = 240
 
     /** Stream header ints before the road lengths. */
@@ -57,6 +73,7 @@ object RoutePayload {
         val roadCount: Int,
         val roadPointCount: Int,
         val totalInts: Int,
+        val activityType: ActivityType,
     )
 
     data class WatchAck(
@@ -71,6 +88,7 @@ object RoutePayload {
         simplified: List<GeoPoint>,
         roads: List<RoadWay>,
         transferId: Int,
+        activityType: ActivityType,
     ): EncodedTransfer {
         require(transferId > 0) { "transferId must be positive: $transferId" }
         require(simplified.size >= 2) { "route needs at least 2 points" }
@@ -108,12 +126,13 @@ object RoutePayload {
         val chunks = (0 until totalChunks).map { index ->
             val from = index * CHUNK_INTS
             val to = minOf(from + CHUNK_INTS, stream.size)
-            ArrayList<Int>(5 + (to - from)).apply {
+            ArrayList<Int>(6 + (to - from)).apply {
                 add(VERSION)
                 add(transferId)
                 add(index)
                 add(totalChunks)
                 add(stream.size)
+                add(activityType.code)
                 addAll(stream.subList(from, to))
             }
         }
@@ -124,6 +143,7 @@ object RoutePayload {
             roadCount = keptRoads.size,
             roadPointCount = roadPointCount,
             totalInts = stream.size,
+            activityType = activityType,
         )
     }
 
@@ -131,7 +151,10 @@ object RoutePayload {
     fun parseAck(messageData: List<*>?): WatchAck? {
         if (messageData == null || messageData.size < 5) return null
         val values = messageData.take(5).map { (it as? Number)?.toInt() ?: return null }
-        if (values[0] != VERSION) return null
+        // The watch echoes the chunk version it received, so a
+        // version 1 watch (or a version 1 transfer still in flight
+        // during an update) acknowledges with version 1.
+        if (values[0] !in MIN_SUPPORTED_VERSION..VERSION) return null
         return WatchAck(
             transferId = values[1],
             chunkIndex = values[2],
