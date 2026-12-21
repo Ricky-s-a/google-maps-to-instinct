@@ -1,11 +1,14 @@
 # Watch app (Connect IQ)
 
-Prototype for issue #1: draws a sample route polyline, the current GPS
-position, and heading on the Instinct 2X (176x176 monochrome).
+Prototype for issues #1 and #5: draws a sample route polyline (3px)
+over a thin road underlay (1px), plus the current GPS position and
+heading, on the Instinct 2X (176x176 monochrome).
 Up/down buttons zoom (200m / 400m / 800m / 1600m across the screen).
 
-The sample route is hardcoded in `source/RouteView.mc`; it will be
-replaced by coordinates sent from the Android companion app (issue #3).
+The sample route and sample roads are hardcoded in
+`source/RouteView.mc`; they will be replaced by coordinates sent from
+the Android companion app (issue #3), with the underlay coming from
+OpenStreetMap Overpass via the Android side (issue #5, `setRoads()`).
 
 Note: if GPS puts you far from the sample route (more than twice the
 visible width beyond the route), the view centers on the route

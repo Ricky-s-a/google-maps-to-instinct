@@ -93,7 +93,12 @@ class MainActivity : Activity() {
                 val origin = currentLocation() ?: error("Current location unavailable")
                 val route = OsrmRouter().fetchRoute(origin, destination)
                 val simplified = PolylineSimplifier.simplify(route.points)
-                runOnUiThread { sender.send(route, simplified) { status.text = it } }
+                runOnUiThread { status.text = "Fetching surrounding roads..." }
+                // The underlay is best-effort: a slow or failing Overpass
+                // request must not lose the route itself.
+                val roads = runCatching { OverpassRoads().fetchRoads(simplified) }
+                    .getOrDefault(emptyList())
+                runOnUiThread { sender.send(route, simplified, roads) { status.text = it } }
             } catch (e: Exception) {
                 runOnUiThread { status.text = "Error: ${e.message}" }
             }
