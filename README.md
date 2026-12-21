@@ -21,5 +21,7 @@ Planning / prototype stage. See issues for the roadmap.
 ## Notes
 
 - Free to build and run: OSRM public server, OpenStreetMap data, no paid APIs
-- A simple road map underlay (OpenStreetMap vector lines via Overpass) is planned as a second phase
+- Road underlay: the Android app fetches surrounding roads from
+  OpenStreetMap Overpass and the watch draws them as thin vector lines
+  under the thick route line (no map tiles)
 - Not affiliated with Google or Garmin

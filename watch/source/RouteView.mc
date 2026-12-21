@@ -6,10 +6,12 @@ import Toybox.Position;
 import Toybox.System;
 import Toybox.WatchUi;
 
-// Prototype: draws a sample route polyline, the current GPS position,
-// and heading. Zoom levels are meters across the screen width.
-// The sample route will later be replaced by coordinates sent from
-// the Android companion app (issue #3).
+// Prototype: draws a sample route polyline over a thin road underlay,
+// plus the current GPS position and heading. Zoom levels are meters
+// across the screen width.
+// The sample route and roads will later be replaced by coordinates
+// sent from the Android companion app (issues #3 and #5: the Android
+// side fetches surrounding roads from OpenStreetMap Overpass).
 class RouteView extends WatchUi.View {
     // Sample route near Kanamachi, Tokyo: [lat, lon] pairs.
     private var _route as Array<Array<Float>> = [
@@ -20,6 +22,25 @@ class RouteView extends WatchUi.View {
         [35.7678, 139.8741],
         [35.7682, 139.8760],
         [35.7696, 139.8766]
+    ];
+    // Sample road underlay around the sample route: one polyline per
+    // road, each a list of [lat, lon] pairs. Drawn 1px under the 3px
+    // route line. Replaced by Overpass roads via setRoads() once the
+    // Android send path (issue #3) is wired.
+    private var _roads as Array<Array<Array<Float>>> = [
+        // North-south streets
+        [[35.7625, 139.8690], [35.7660, 139.8693], [35.7710, 139.8696]],
+        [[35.7625, 139.8710], [35.7660, 139.8713], [35.7710, 139.8716]],
+        [[35.7625, 139.8732], [35.7660, 139.8735], [35.7710, 139.8738]],
+        [[35.7625, 139.8752], [35.7660, 139.8755], [35.7710, 139.8758]],
+        [[35.7625, 139.8772], [35.7660, 139.8775], [35.7710, 139.8778]],
+        // East-west streets
+        [[35.7642, 139.8675], [35.7645, 139.8725], [35.7648, 139.8785]],
+        [[35.7660, 139.8675], [35.7663, 139.8725], [35.7666, 139.8785]],
+        [[35.7678, 139.8675], [35.7681, 139.8725], [35.7684, 139.8785]],
+        [[35.7696, 139.8675], [35.7699, 139.8725], [35.7702, 139.8785]],
+        // Diagonal street crossing the route
+        [[35.7628, 139.8780], [35.7662, 139.8738], [35.7705, 139.8698]]
     ];
     private var _zoomLevels as Array<Float> = [200.0, 400.0, 800.0, 1600.0];
     private var _zoomIndex as Number = 1;
@@ -74,6 +95,13 @@ class RouteView extends WatchUi.View {
                 ]);
             }
         }
+    }
+
+    // Replace the road underlay (e.g. with Overpass roads sent from
+    // the Android app). Each road is a list of [lat, lon] pairs.
+    function setRoads(roads as Array<Array<Array<Float>>>) as Void {
+        _roads = roads;
+        WatchUi.requestUpdate();
     }
 
     function zoomIn() as Void {
@@ -154,6 +182,23 @@ class RouteView extends WatchUi.View {
             if (distanceMeters <= _zoomLevels[_zoomIndex] * 2.0 + routeRadiusMeters) {
                 centerLat = gpsLat;
                 centerLon = gpsLon;
+            }
+        }
+
+        // Road underlay: thin 1px lines under the route. Segments
+        // entirely off screen are skipped to save drawing time when
+        // zoomed in on a large underlay.
+        dc.setPenWidth(1);
+        for (var r = 0; r < _roads.size(); r += 1) {
+            var road = _roads[r];
+            for (var k = 1; k < road.size(); k += 1) {
+                var ra = toScreen(road[k - 1][0], road[k - 1][1], centerLat, centerLon, metersPerPixel, width, height);
+                var rb = toScreen(road[k][0], road[k][1], centerLat, centerLon, metersPerPixel, width, height);
+                var offScreen = (ra[0] < 0 && rb[0] < 0) || (ra[0] >= width && rb[0] >= width)
+                    || (ra[1] < 0 && rb[1] < 0) || (ra[1] >= height && rb[1] >= height);
+                if (!offScreen) {
+                    dc.drawLine(ra[0], ra[1], rb[0], rb[1]);
+                }
             }
         }
 
