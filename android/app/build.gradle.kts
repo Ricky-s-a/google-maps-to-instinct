@@ -30,11 +30,10 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    // Connect IQ Mobile SDK for Android is intentionally not declared yet:
-    // the sender is still a stub (see GarminRouteSender), and the @aar
-    // notation does not resolve the SDK's transitive dependencies. Re-add
-    // com.garmin.connectiq:ciq-companion-app-sdk when wiring the sender,
-    // and verify its transitive dependencies then.
+    // Connect IQ Mobile SDK for Android. The @aar notation is Garmin's
+    // documented form; the AAR declares no transitive runtime
+    // dependencies (verified via the debugRuntimeClasspath report).
+    implementation("com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar")
     testImplementation("junit:junit:4.13.2")
     // Real org.json for unit tests; the android.jar stub throws "Stub!".
     testImplementation("org.json:json:20240303")
