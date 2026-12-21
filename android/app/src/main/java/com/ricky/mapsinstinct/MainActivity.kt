@@ -1,0 +1,250 @@
+package com.ricky.mapsinstinct
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.TextView
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+
+    private lateinit var status: TextView
+    private val sender: GarminRouteSender = StubGarminRouteSender()
+
+    /** Shared text waiting for the location-permission result, if any. */
+    private var pendingSharedText: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        status = TextView(this).apply { textSize = 18f; setPadding(48, 48, 48, 48) }
+        setContentView(status)
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
+        if (shared.isNullOrBlank()) {
+            pendingSharedText = null
+            status.text = "Share a destination from Google Maps to this app."
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            // Keep the shared text and resume in onRequestPermissionsResult,
+            // so the first share does not fail and need re-sharing.
+            pendingSharedText = shared
+            status.text = "Location permission is needed to route from your current location."
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION),
+                REQUEST_LOCATION_PERMISSION,
+            )
+            return
+        }
+        startProcessing(shared)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_LOCATION_PERMISSION) return
+        val shared = pendingSharedText
+        pendingSharedText = null
+        if (shared == null) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            startProcessing(shared)
+        } else {
+            status.text =
+                "Location permission denied; cannot compute a route from your current location."
+        }
+    }
+
+    private fun startProcessing(shared: String) {
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val destination = resolveDestination(shared)
+                    ?: error("No coordinates found in shared text")
+                val origin = currentLocation() ?: error("Current location unavailable")
+                val route = OsrmRouter().fetchRoute(origin, destination)
+                val simplified = PolylineSimplifier.simplify(route.points)
+                runOnUiThread { sender.send(route, simplified) { status.text = it } }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "Error: ${e.message}" }
+            }
+        }
+    }
+
+    private fun resolveDestination(shared: String): GeoPoint? {
+        DestinationExtractor.extract(shared)?.let { return it }
+        val shortLink = DestinationExtractor.findShortLink(shared) ?: return null
+        // Short links may redirect several times before the final URL that
+        // carries coordinates; follow the chain (bounded) manually.
+        return ShortLinkResolver.resolve(shortLink) { url -> fetchRedirectLocation(url) }
+    }
+
+    /** Returns the Location header of a redirect response, or null otherwise. */
+    private fun fetchRedirectLocation(url: String): String? {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 10_000
+        try {
+            if (conn.responseCode !in 300..399) return null
+            return conn.getHeaderField("Location")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Current location for the route origin. Uses the freshest last-known
+     * location when it is recent; otherwise requests a fresh fix instead of
+     * failing on a stale or missing last-known location (e.g. right after a
+     * reboot). A stale last-known location is only a fallback if the fresh
+     * fix fails. Called on a background thread; may block while waiting.
+     */
+    private fun currentLocation(): GeoPoint? {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        val manager = getSystemService(LocationManager::class.java) ?: return null
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
+        val lastKnown = providers
+            .mapNotNull { provider ->
+                runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
+            }
+            .maxByOrNull { it.elapsedRealtimeNanos }
+        if (lastKnown != null && isFresh(lastKnown)) {
+            return GeoPoint(lastKnown.latitude, lastKnown.longitude)
+        }
+        val best = requestFreshLocation(manager, providers) ?: lastKnown ?: return null
+        return GeoPoint(best.latitude, best.longitude)
+    }
+
+    private fun isFresh(location: Location): Boolean {
+        if (location.elapsedRealtimeNanos <= 0L) return false
+        val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+        return ageNanos in 0..FRESH_LOCATION_MAX_AGE_NANOS
+    }
+
+    /** Tries each enabled provider in order until one returns a fix. */
+    private fun requestFreshLocation(
+        manager: LocationManager,
+        providers: List<String>,
+    ): Location? {
+        for (provider in providers) {
+            val enabled = runCatching { manager.isProviderEnabled(provider) }
+                .getOrDefault(false)
+            if (!enabled) continue
+            val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                requestCurrentLocation(manager, provider)
+            } else {
+                requestSingleUpdate(manager, provider)
+            }
+            if (location != null) return location
+        }
+        return null
+    }
+
+    /** API 30+ one-shot fix, blocking the calling (background) thread. */
+    // Caller guards on SDK >= R; lint cannot see across the function boundary.
+    @SuppressLint("NewApi")
+    private fun requestCurrentLocation(manager: LocationManager, provider: String): Location? {
+        val result = AtomicReference<Location?>(null)
+        val latch = CountDownLatch(1)
+        val cancellation = CancellationSignal()
+        val directExecutor = Executor { runnable -> runnable.run() }
+        return try {
+            // The consumer may receive null when no fix is available.
+            manager.getCurrentLocation(provider, cancellation, directExecutor) { location ->
+                result.set(location)
+                latch.countDown()
+            }
+            if (!latch.await(FRESH_LOCATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                cancellation.cancel()
+                null
+            } else {
+                result.get()
+            }
+        } catch (e: SecurityException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /** Pre-API 30 fallback: one update via a listener, then unregister. */
+    private fun requestSingleUpdate(manager: LocationManager, provider: String): Location? {
+        val result = AtomicReference<Location?>(null)
+        val latch = CountDownLatch(1)
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                result.set(location)
+                latch.countDown()
+            }
+
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+
+            @Deprecated("Deprecated in API 29")
+            override fun onStatusChanged(provider: String, status: Int, extras: Bundle) {}
+        }
+        return try {
+            manager.requestLocationUpdates(
+                provider,
+                0L,
+                0f,
+                listener,
+                Looper.getMainLooper(),
+            )
+            latch.await(FRESH_LOCATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            result.get()
+        } catch (e: SecurityException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        } finally {
+            runCatching { manager.removeUpdates(listener) }
+        }
+    }
+
+    private companion object {
+        const val REQUEST_LOCATION_PERMISSION = 1
+        const val FRESH_LOCATION_MAX_AGE_NANOS = 2 * 60 * 1_000_000_000L
+        const val FRESH_LOCATION_TIMEOUT_SECONDS = 15L
+    }
+}
