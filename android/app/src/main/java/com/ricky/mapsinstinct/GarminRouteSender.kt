@@ -34,8 +34,10 @@ interface GarminRouteSender {
  *
  * Flow: initialize SDK -> find a connected device with the watch app
  * installed -> register for acknowledgements -> prompt the watch to
- * open the app -> send the payload chunks stop-and-wait (see
- * [RoutePayload] for the wire format) -> shut the SDK down.
+ * open the app -> send the payload chunks in order, paced (see
+ * [RoutePayload] for the wire format and [TransferSequencer] for
+ * why acknowledgements are only a bonus signal, issue #24) -> shut
+ * the SDK down.
  *
  * Only one transfer runs at a time; a new send supersedes the old one.
  */
@@ -61,9 +63,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         var fallbackApp: IQApp? = null
         var device: IQDevice? = null
         var app: IQApp? = null
-        var chunkIndex: Int = 0
-        var attempt: Int = 0
-        var totalSends: Int = 0
+        val sequencer = TransferSequencer(encoded.transferId, encoded.chunks.size)
         var timeout: Runnable? = null
         var finished: Boolean = false
     }
@@ -324,9 +324,8 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     /**
      * Prompts the watch to open Maps Route. Messages persist in the
      * app mailbox even if it is not running yet, so a missing or
-     * failed open response does not block sending; the first chunk
-     * simply gets a longer acknowledgement timeout while the user
-     * accepts the prompt.
+     * failed open response does not block sending; queued chunks are
+     * delivered when the user accepts the prompt / opens the app.
      */
     private fun openWatchAppLocked(transfer: Transfer) {
         val connectIQ = transfer.connectIQ ?: return
@@ -342,9 +341,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                 if (proceeded || !isActiveLocked(transfer)) return
                 proceeded = true
                 cancelTimeoutLocked(transfer)
-                transfer.chunkIndex = 0
-                transfer.attempt = 0
-                sendChunkLocked(transfer)
+                executeActionLocked(transfer, transfer.sequencer.start())
             }
         }
         scheduleTimeoutLocked(transfer, OPEN_TIMEOUT_MS) { proceed() }
@@ -385,24 +382,90 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     }
 
     // -- Chunk transfer ----------------------------------------------------
+    //
+    // Sequencing decisions live in TransferSequencer (unit-tested,
+    // issue #24): chunks are sent strictly in order with pacing, a
+    // sendMessage SUCCESS (mailbox delivery) advances to the next
+    // chunk, and watch acknowledgements are only a bonus signal
+    // (confirmation / missing-chunk rewind), never a requirement.
 
-    private fun sendChunkLocked(transfer: Transfer) {
+    private fun executeActionLocked(
+        transfer: Transfer,
+        action: TransferSequencer.Action,
+    ) {
+        when (action) {
+            is TransferSequencer.Action.Send ->
+                scheduleTimeoutLocked(transfer, action.delayMs) {
+                    sendChunkLocked(transfer, action.index)
+                }
+            is TransferSequencer.Action.WaitGrace -> {
+                postResult(transfer.onResult, "Confirming with watch...")
+                scheduleTimeoutLocked(transfer, action.delayMs) {
+                    executeActionLocked(transfer, transfer.sequencer.onGraceTimeout())
+                }
+            }
+            is TransferSequencer.Action.FinishSuccess ->
+                finishLocked(transfer, successMessage(transfer, action.watchConfirmed))
+            is TransferSequencer.Action.Fail -> finishLocked(transfer, action.message)
+            TransferSequencer.Action.None -> Unit
+        }
+    }
+
+    private fun successMessage(transfer: Transfer, watchConfirmed: Boolean): String {
+        val encoded = transfer.encoded
+        val underlay = if (encoded.roadCount == 0) {
+            "no road underlay"
+        } else {
+            "${encoded.roadCount} roads (${encoded.roadPointCount} points)"
+        }
+        val confirmation = if (watchConfirmed) {
+            "confirmed by watch"
+        } else {
+            // Delivery to the mailbox succeeded for every chunk, but
+            // no acknowledgement came back (known Garmin Connect
+            // Mobile bug, issue #24). That is still success; the
+            // route shows when Maps Route is open on the watch.
+            "watch acknowledgement not received"
+        }
+        return "Route sent to watch: ${encoded.routePointCount} points, " +
+            "${(transfer.route.distanceMeters / 1000).format(1)} km, " +
+            "$underlay ($confirmation)."
+    }
+
+    private fun sendChunkLocked(transfer: Transfer, index: Int) {
         val connectIQ = transfer.connectIQ ?: return
         val device = transfer.device ?: return
         val app = transfer.app ?: return
         val chunks = transfer.encoded.chunks
-        if (transfer.chunkIndex >= chunks.size) return
-        transfer.attempt += 1
-        transfer.totalSends += 1
-        if (transfer.totalSends > chunks.size * MAX_SENDS_PER_CHUNK + MAX_SENDS_SLACK) {
-            failLocked(transfer, "Watch transfer did not converge; please share again.")
+        if (index !in chunks.indices) return
+        val budgetAction = transfer.sequencer.onSendStarted(index)
+        if (budgetAction is TransferSequencer.Action.Fail) {
+            executeActionLocked(transfer, budgetAction)
             return
         }
-        val index = transfer.chunkIndex
         postResult(
             transfer.onResult,
             "Sending route to watch... ${index + 1}/${chunks.size}",
         )
+        // If the send-status callback itself never arrives, treat it
+        // as a retryable failure; the receiver deduplicates by index
+        // if the chunk was in fact delivered. The first chunk gets
+        // longer, as Garmin Connect Mobile may still be waking up /
+        // showing the open-app prompt.
+        scheduleTimeoutLocked(
+            transfer,
+            if (index == 0) FIRST_SEND_STATUS_TIMEOUT_MS else SEND_STATUS_TIMEOUT_MS,
+        ) {
+            executeActionLocked(
+                transfer,
+                transfer.sequencer.onDeliveryFailure(
+                    index,
+                    retryable = true,
+                    message = "Sending to the watch timed out. " +
+                        "Check the watch connection and share again.",
+                ),
+            )
+        }
         try {
             connectIQ.sendMessage(
                 device,
@@ -416,38 +479,32 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
-                            if (transfer.chunkIndex != index) return
-                            when (status) {
-                                ConnectIQ.IQMessageStatus.SUCCESS -> {
-                                    // Delivered to the mailbox; now wait for
-                                    // the watch app itself to acknowledge.
-                                    val timeout = if (index == 0) {
-                                        FIRST_ACK_TIMEOUT_MS
-                                    } else {
-                                        ACK_TIMEOUT_MS
-                                    }
-                                    scheduleTimeoutLocked(transfer, timeout) {
-                                        retryOrFailLocked(
-                                            transfer,
-                                            "Watch did not acknowledge the route. " +
-                                                "Open Maps Route on the watch and share again.",
-                                        )
-                                    }
-                                }
+                            if (transfer.sequencer.inFlightIndex != index) return
+                            cancelTimeoutLocked(transfer)
+                            val action = when (status) {
+                                ConnectIQ.IQMessageStatus.SUCCESS ->
+                                    // Delivered to the watch app mailbox.
+                                    // Advance without waiting for the
+                                    // watch acknowledgement (issue #24).
+                                    transfer.sequencer.onDeliverySuccess(index)
                                 ConnectIQ.IQMessageStatus.FAILURE_MESSAGE_TOO_LARGE,
                                 ConnectIQ.IQMessageStatus.FAILURE_INVALID_FORMAT,
                                 ConnectIQ.IQMessageStatus.FAILURE_UNSUPPORTED_TYPE,
                                 ConnectIQ.IQMessageStatus.FAILURE_INVALID_DEVICE,
-                                -> failLocked(
-                                    transfer,
-                                    "Watch rejected the route message ($status).",
+                                -> transfer.sequencer.onDeliveryFailure(
+                                    index,
+                                    retryable = false,
+                                    message =
+                                        "Watch rejected the route message ($status).",
                                 )
-                                else -> retryOrFailLocked(
-                                    transfer,
-                                    "Sending to the watch failed ($status). " +
+                                else -> transfer.sequencer.onDeliveryFailure(
+                                    index,
+                                    retryable = true,
+                                    message = "Sending to the watch failed ($status). " +
                                         "Check the watch connection and share again.",
                                 )
                             }
+                            executeActionLocked(transfer, action)
                         }
                     }
                 },
@@ -455,60 +512,24 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         } catch (e: InvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
         } catch (e: ServiceUnavailableException) {
-            retryOrFailLocked(
+            cancelTimeoutLocked(transfer)
+            executeActionLocked(
                 transfer,
-                "Garmin Connect Mobile service is unavailable. " +
-                    "Open Garmin Connect Mobile and try again.",
+                transfer.sequencer.onDeliveryFailure(
+                    index,
+                    retryable = true,
+                    message = "Garmin Connect Mobile service is unavailable. " +
+                        "Open Garmin Connect Mobile and try again.",
+                ),
             )
         }
     }
 
     private fun onAckLocked(transfer: Transfer, ack: RoutePayload.WatchAck) {
-        if (ack.transferId != transfer.encoded.transferId) return
-        if (!ack.complete && ack.chunkIndex < transfer.chunkIndex
-            && ack.nextExpectedIndex == transfer.chunkIndex) return
-        val totalChunks = transfer.encoded.chunks.size
-        when {
-            ack.nextExpectedIndex < 0 -> failLocked(
-                transfer,
-                "Watch could not assemble the route; please share again.",
-            )
-            ack.complete && ack.nextExpectedIndex >= totalChunks -> {
-                val encoded = transfer.encoded
-                val underlay = if (encoded.roadCount == 0) {
-                    "no road underlay"
-                } else {
-                    "${encoded.roadCount} roads (${encoded.roadPointCount} points)"
-                }
-                finishLocked(
-                    transfer,
-                    "Route sent to watch: ${encoded.routePointCount} points, " +
-                        "${(transfer.route.distanceMeters / 1000).format(1)} km, $underlay.",
-                )
-            }
-            ack.nextExpectedIndex > transfer.chunkIndex -> {
-                cancelTimeoutLocked(transfer)
-                transfer.chunkIndex = minOf(ack.nextExpectedIndex, totalChunks)
-                transfer.attempt = 0
-                if (transfer.chunkIndex < totalChunks) sendChunkLocked(transfer)
-            }
-            ack.nextExpectedIndex <= transfer.chunkIndex -> {
-                // The watch is missing an earlier chunk (or this is a
-                // duplicate acknowledgement); resend from where it is.
-                cancelTimeoutLocked(transfer)
-                transfer.chunkIndex = ack.nextExpectedIndex
-                transfer.attempt = 0
-                sendChunkLocked(transfer)
-            }
-        }
-    }
-
-    private fun retryOrFailLocked(transfer: Transfer, failureMessage: String) {
-        if (transfer.attempt >= MAX_ATTEMPTS_PER_CHUNK) {
-            failLocked(transfer, failureMessage)
-            return
-        }
-        scheduleTimeoutLocked(transfer, RETRY_DELAY_MS) { sendChunkLocked(transfer) }
+        // Acknowledgements are a bonus signal only (issue #24). A
+        // None action must not disturb the pacing/grace timer that
+        // is already scheduled, which executeActionLocked preserves.
+        executeActionLocked(transfer, transfer.sequencer.onAck(ack))
     }
 
     // -- Completion --------------------------------------------------------
@@ -592,11 +613,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         const val INIT_TIMEOUT_MS = 15_000L
         const val APP_INFO_TIMEOUT_MS = 10_000L
         const val OPEN_TIMEOUT_MS = 5_000L
-        const val FIRST_ACK_TIMEOUT_MS = 30_000L
-        const val ACK_TIMEOUT_MS = 15_000L
-        const val RETRY_DELAY_MS = 1_000L
-        const val MAX_ATTEMPTS_PER_CHUNK = 3
-        const val MAX_SENDS_PER_CHUNK = 4
-        const val MAX_SENDS_SLACK = 10
+        const val FIRST_SEND_STATUS_TIMEOUT_MS = 30_000L
+        const val SEND_STATUS_TIMEOUT_MS = 15_000L
     }
 }
