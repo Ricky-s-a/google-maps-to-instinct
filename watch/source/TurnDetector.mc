@@ -3,35 +3,42 @@ import Toybox.Math;
 
 // Detects turns from route geometry and decides when to alert.
 //
-// A route vertex counts as a turn when the bearing change between
-// the incoming and outgoing segments is at least MIN_TURN_ANGLE
-// degrees and both segments are at least MIN_SEGMENT_METERS long
-// (the length guard keeps dense polyline jitter from counting as
-// turns). checkPosition() returns the direction of the nearest
-// turn the position has just come within ALERT_RADIUS_METERS of:
-// -1 for a left turn, 1 for a right turn, 0 for no new alert.
-// Each turn alerts only once until the position moves more than
-// REARM_RADIUS_METERS away from it, so GPS jitter around the
-// alert radius does not vibrate repeatedly for the same corner.
+// Coordinates are meters east/north of the route origin (see
+// RouteData). A route vertex counts as a turn when the bearing
+// change between the incoming and outgoing segments is at least
+// MIN_TURN_ANGLE degrees and both segments are at least
+// MIN_SEGMENT_METERS long (the length guard keeps dense polyline
+// jitter from counting as turns). checkPosition() returns the
+// direction of the nearest turn the position has just come within
+// ALERT_RADIUS_METERS of: -1 for a left turn, 1 for a right turn,
+// 0 for no new alert. Each turn alerts only once until the
+// position moves more than REARM_RADIUS_METERS away from it, so
+// GPS jitter around the alert radius does not vibrate repeatedly
+// for the same corner.
 class TurnDetector {
     const MIN_TURN_ANGLE = 30.0;
     const MIN_SEGMENT_METERS = 20.0;
     const ALERT_RADIUS_METERS = 50.0;
     const REARM_RADIUS_METERS = 100.0;
 
-    private var _route as Array<Array<Float>>;
+    private var _data as RouteData;
     private var _turnIndices as Array<Number> = [];
     private var _turnDirections as Array<Number> = [];
     private var _alerted as Array<Boolean> = [];
 
-    function initialize(route as Array<Array<Float>>) {
-        _route = route;
-        for (var i = 1; i < route.size() - 1; i += 1) {
-            var angle = turnAngleDegrees(route[i - 1], route[i], route[i + 1]);
-            var inLength = distanceMeters(route[i - 1][0], route[i - 1][1],
-                                          route[i][0], route[i][1]);
-            var outLength = distanceMeters(route[i][0], route[i][1],
-                                           route[i + 1][0], route[i + 1][1]);
+    function initialize(data as RouteData) {
+        _data = data;
+        for (var i = 1; i < data.routePointCount - 1; i += 1) {
+            var angle = turnAngleDegrees(
+                data.routeX(i - 1), data.routeY(i - 1),
+                data.routeX(i), data.routeY(i),
+                data.routeX(i + 1), data.routeY(i + 1));
+            var inLength = distanceMeters(
+                data.routeX(i - 1), data.routeY(i - 1),
+                data.routeX(i), data.routeY(i));
+            var outLength = distanceMeters(
+                data.routeX(i), data.routeY(i),
+                data.routeX(i + 1), data.routeY(i + 1));
             if (angle.abs() >= MIN_TURN_ANGLE
                     && inLength >= MIN_SEGMENT_METERS
                     && outLength >= MIN_SEGMENT_METERS) {
@@ -47,15 +54,18 @@ class TurnDetector {
     }
 
     // Returns -1 (left), 1 (right) when a new turn alert fires for
-    // this position, otherwise 0. When several turns trigger at
-    // once only the nearest is reported, but all are marked as
-    // alerted so they do not fire again on the next fix.
-    function checkPosition(lat as Float, lon as Float) as Number {
+    // this position (meters from the route origin), otherwise 0.
+    // When several turns trigger at once only the nearest is
+    // reported, but all are marked as alerted so they do not fire
+    // again on the next fix.
+    function checkPosition(xMeters as Float, yMeters as Float) as Number {
         var triggered = 0;
         var nearest = ALERT_RADIUS_METERS + 1.0;
         for (var i = 0; i < _turnIndices.size(); i += 1) {
-            var vertex = _route[_turnIndices[i]];
-            var distance = distanceMeters(lat, lon, vertex[0], vertex[1]);
+            var vertexIndex = _turnIndices[i];
+            var dx = _data.routeX(vertexIndex) - xMeters;
+            var dy = _data.routeY(vertexIndex) - yMeters;
+            var distance = Math.sqrt(dx * dx + dy * dy).toFloat();
             if (distance > REARM_RADIUS_METERS) {
                 _alerted[i] = false;
             } else if (distance <= ALERT_RADIUS_METERS && !_alerted[i]) {
@@ -72,10 +82,11 @@ class TurnDetector {
     // Signed bearing change at the vertex in degrees, normalized
     // to (-180, 180]. Positive means the route turns right
     // (bearing increases clockwise), negative means left.
-    static function turnAngleDegrees(previous as Array<Float>, vertex as Array<Float>,
-                                     next as Array<Float>) as Float {
-        var inBearing = bearingDegrees(previous[0], previous[1], vertex[0], vertex[1]);
-        var outBearing = bearingDegrees(vertex[0], vertex[1], next[0], next[1]);
+    static function turnAngleDegrees(previousX as Number, previousY as Number,
+                                     vertexX as Number, vertexY as Number,
+                                     nextX as Number, nextY as Number) as Float {
+        var inBearing = bearingDegrees(previousX, previousY, vertexX, vertexY);
+        var outBearing = bearingDegrees(vertexX, vertexY, nextX, nextY);
         var change = outBearing - inBearing;
         while (change > 180.0) {
             change -= 360.0;
@@ -87,23 +98,18 @@ class TurnDetector {
     }
 
     // Compass bearing from one point to another, 0 = north,
-    // increasing clockwise. Equirectangular approximation, fine
-    // at walking scale.
-    static function bearingDegrees(fromLat as Float, fromLon as Float,
-                                   toLat as Float, toLon as Float) as Float {
-        var metersPerDegLat = 111320.0;
-        var metersPerDegLon = 111320.0 * Math.cos(fromLat * Math.PI / 180.0);
-        var dx = (toLon - fromLon) * metersPerDegLon;
-        var dy = (toLat - fromLat) * metersPerDegLat;
+    // increasing clockwise. Points are meters east/north.
+    static function bearingDegrees(fromX as Number, fromY as Number,
+                                   toX as Number, toY as Number) as Float {
+        var dx = (toX - fromX).toFloat();
+        var dy = (toY - fromY).toFloat();
         return (Math.atan2(dx, dy) * 180.0 / Math.PI).toFloat();
     }
 
-    static function distanceMeters(lat1 as Float, lon1 as Float,
-                                   lat2 as Float, lon2 as Float) as Float {
-        var metersPerDegLat = 111320.0;
-        var metersPerDegLon = 111320.0 * Math.cos(lat1 * Math.PI / 180.0);
-        var dx = (lon2 - lon1) * metersPerDegLon;
-        var dy = (lat2 - lat1) * metersPerDegLat;
+    static function distanceMeters(x1 as Number, y1 as Number,
+                                   x2 as Number, y2 as Number) as Float {
+        var dx = (x2 - x1).toFloat();
+        var dy = (y2 - y1).toFloat();
         return Math.sqrt(dx * dx + dy * dy).toFloat();
     }
 }

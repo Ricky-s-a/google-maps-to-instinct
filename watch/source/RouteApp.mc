@@ -1,14 +1,59 @@
 import Toybox.Application;
+import Toybox.Communications;
 import Toybox.Lang;
+import Toybox.System;
 import Toybox.WatchUi;
 
+// Receives routes from the Android companion app over the Connect
+// IQ phone-app message channel. Messages queued while the app is
+// not running are delivered when it opens, so sharing a destination
+// before opening Maps Route on the watch still works.
 class RouteApp extends Application.AppBase {
+    private var _view as RouteView;
+    private var _receiver as RouteReceiver;
+
     function initialize() {
         AppBase.initialize();
+        _view = new RouteView();
+        _receiver = new RouteReceiver(method(:sendAck), method(:onRouteReceived));
+        if (Communications has :registerForPhoneAppMessages) {
+            Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
+        }
     }
 
     function getInitialView() as [Views] or [Views, InputDelegates] {
-        var view = new RouteView();
-        return [view, new RouteDelegate(view)];
+        return [_view, new RouteDelegate(_view)];
+    }
+
+    function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {
+        _receiver.handleMessage(msg.data);
+    }
+
+    function onRouteReceived(data as RouteData) as Void {
+        _view.setRouteData(data);
+    }
+
+    // Acknowledgements go back to the phone app so it can send the
+    // next chunk (or stop, on the final one).
+    function sendAck(ack as Array<Number>) as Void {
+        if (Communications has :transmit) {
+            Communications.transmit(ack as Array<Application.PropertyValueType>,
+                                    null, new AckListener());
+        }
+    }
+}
+
+class AckListener extends Communications.ConnectionListener {
+    function initialize() {
+        ConnectionListener.initialize();
+    }
+
+    function onComplete() as Void {
+    }
+
+    function onError() as Void {
+        // The phone re-sends the chunk when no acknowledgement
+        // arrives, and the receiver deduplicates by chunk index.
+        System.println("Ack transmit failed; phone will retry");
     }
 }

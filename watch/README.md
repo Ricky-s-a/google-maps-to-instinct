@@ -1,9 +1,19 @@
 # Watch app (Connect IQ)
 
-Prototype for issues #1, #4 and #5: draws a sample route polyline (3px)
-over a thin road underlay (1px), plus the current GPS position and
-heading, on the Instinct 2X (176x176 monochrome).
-Up/down buttons zoom (200m / 400m / 800m / 1600m across the screen).
+Draws the route polyline (3px) over a thin road underlay (1px),
+plus the current GPS position and heading, on the Instinct 2X
+(176x176 monochrome). Up/down buttons zoom
+(200m / 400m / 800m / 1600m across the screen).
+
+Routes arrive from the Android companion app over Connect IQ phone
+messages (issue #3): `source/RouteReceiver.mc` reassembles the
+chunked integer-meter payload (acknowledging every chunk so the
+phone can send the next one), `source/RouteData.mc` validates and
+holds it, and the view swaps it in. Messages queued while the app
+is not running are delivered when it opens. Until the first route
+arrives, a built-in sample route near Kanamachi is shown. The
+received route is kept in memory only; reopening the app shows the
+sample again until the phone sends a new route.
 
 Turn vibration (issue #4): route vertices where the bearing changes
 by at least 30 degrees (with both adjacent segments at least 20m
@@ -15,16 +25,13 @@ than 100m away from it and come back. Detection lives in
 `Turn alert: left/right` to the console, which is how firing is
 confirmed in the simulator (vibration cannot be felt there).
 
-The sample route and sample roads are hardcoded in
-`source/RouteView.mc`; they will be replaced by coordinates sent from
-the Android companion app (issue #3), with the underlay coming from
-OpenStreetMap Overpass via the Android side (issue #5, `setRoads()`).
 
 Note: if GPS puts you far from the sample route (more than twice the
 visible width beyond the route), the view centers on the route
 instead of your position, so a sideload check away from Kanamachi
 still shows the line; the position marker only appears when it falls
-inside the visible area.
+inside the visible area. The same applies to a received route when
+GPS is far from it.
 
 ## Build
 
@@ -70,8 +77,10 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 
 `source/TurnDetectorTest.mc` holds Run No Evil tests for turn
 detection (sample-route turn count, left/right direction,
-alert-once-until-re-armed, straight/gentle/short-segment routes).
-They are excluded from normal builds:
+alert-once-until-re-armed, straight/gentle/short-segment routes)
+and `source/RouteReceiverTest.mc` covers chunk reassembly
+(single/multi-chunk, duplicates, out-of-order restart, invalid
+payloads). Test functions are excluded from normal builds:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
@@ -86,7 +95,10 @@ monkeydo bin/route-test.prg instinct2x -t
   (`monkeyc -w -l 2`; only warning is the pre-existing launcher
   icon size mismatch).
 - Simulator verified: route line display, zoom in/out
-  (200m-1600m), and the 9 Run No Evil tests above, including a
-  `Turn alert: left` firing through `RouteView.onPosition`.
-- Not yet verified on a real device: actual vibration feel,
-  GPS-driven alerts while walking, and sideload launch.
+  (200m-1600m), and the Run No Evil tests above (15 tests),
+  including a `Turn alert: left` firing through
+  `RouteView.onPosition` and chunked route reassembly.
+- Real device verified (2026-12-21): sideload launch, sample
+  route display, and zoom.
+- Not yet verified: real phone-to-watch route transfer, actual
+  vibration feel, and GPS-driven alerts while walking.
