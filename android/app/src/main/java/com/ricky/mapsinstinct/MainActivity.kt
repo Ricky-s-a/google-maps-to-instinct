@@ -162,12 +162,16 @@ class MainActivity : Activity() {
                     }
                 }
                 // The underlay is best-effort: a slow or failing Overpass
-                // request must not lose the route itself.
-                val roads = runCatching { OverpassRoads().fetchRoads(simplified) }
-                    .getOrDefault(emptyList())
+                // request must not lose the route itself. The failure
+                // reason travels with the send so the final status can
+                // say why there is no underlay (issue #21).
+                val roadResult = OverpassRoads().fetchRoadsResult(simplified)
                 runOnUiThread {
                     if (generation == processingGeneration) {
-                        sender.send(route, simplified, roads) { message ->
+                        sender.send(
+                            route, simplified, roadResult.roads,
+                            roadResult.failureReason,
+                        ) { message ->
                             if (generation == processingGeneration) {
                                 status.text = message
                             }

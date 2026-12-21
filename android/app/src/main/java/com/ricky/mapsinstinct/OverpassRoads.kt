@@ -1,12 +1,15 @@
 package com.ricky.mapsinstinct
 
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /** One OpenStreetMap way (a road/path) drawn as a thin line under the route. */
 data class RoadWay(val highway: String, val points: List<GeoPoint>)
@@ -34,48 +37,91 @@ data class BoundingBox(
 }
 
 /**
+ * Result of an underlay fetch. [failureReason] is null when the request
+ * succeeded (even if zero roads came back, which is a valid answer for
+ * e.g. a park), and a short human-readable reason ("timeout",
+ * "HTTP 502", "network error") when every endpoint failed. The caller
+ * shows it in the status text so a missing underlay is never silent
+ * (issue #21).
+ */
+data class RoadFetchResult(
+    val roads: List<RoadWay>,
+    val failureReason: String?,
+)
+
+/**
  * Surrounding roads from the OpenStreetMap Overpass API (free, no key),
  * drawn on the watch as thin vector lines under the thick route line.
  *
- * The query covers the route's bounding box plus padding. As the box
- * grows (long routes), minor highway classes are dropped so the public
- * server is not asked for a whole city's footpaths and the payload stays
- * small enough for the watch. Ways are simplified and capped to a total
- * point budget, keeping major roads first.
+ * The query follows the route corridor: the route is split into
+ * roughly 1 km chunks and each chunk contributes its bounding box
+ * (plus padding) to one union query, instead of one box around the
+ * whole route. A diagonal route therefore does not ask the public
+ * server for the whole rectangle around it. As the route grows, minor
+ * highway classes are dropped so the payload stays small enough for
+ * the watch. Ways are simplified and capped to a total point budget,
+ * keeping major roads first.
  *
- * Personal-use frequency only; do not hammer the public endpoint.
- * One request per shared destination, no retries.
+ * Personal-use frequency only; do not hammer the public endpoints.
+ * One request per shared destination, with a single retry against a
+ * mirror endpoint when the first attempt fails (the main instance
+ * intermittently answers 502 / times out; see issue #21).
  */
 class OverpassRoads(
-    private val endpoint: String = "https://overpass-api.de/api/interpreter",
+    private val endpoints: List<String> = DEFAULT_ENDPOINTS,
 ) {
 
-    /** Blocking; call from a background thread. */
-    fun fetchRoads(
+    /** Blocking; call from a background thread. Never throws. */
+    fun fetchRoadsResult(
         routePoints: List<GeoPoint>,
         paddingMeters: Double = DEFAULT_PADDING_METERS,
-    ): List<RoadWay> {
-        val query = buildQuery(boundingBox(routePoints, paddingMeters))
+    ): RoadFetchResult {
+        val query = buildQuery(routePoints, paddingMeters)
+        var lastFailure: String? = null
+        for (endpoint in endpoints) {
+            try {
+                return RoadFetchResult(simplifyRoads(parseResponse(postQuery(endpoint, query))), null)
+            } catch (e: Exception) {
+                lastFailure = failureReason(e)
+            }
+        }
+        return RoadFetchResult(emptyList(), lastFailure ?: "unknown error")
+    }
+
+    private fun postQuery(endpoint: String, query: String): String {
         val conn = URL(endpoint).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 30_000
+        conn.connectTimeout = 8_000
+        conn.readTimeout = 20_000
         conn.setRequestProperty("User-Agent", "google-maps-to-instinct/0.1")
         conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
         conn.doOutput = true
         try {
             val body = "data=" + URLEncoder.encode(query, "UTF-8")
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            check(conn.responseCode == 200) { "Overpass HTTP ${conn.responseCode}" }
-            val json = conn.inputStream.bufferedReader().use { it.readText() }
-            return simplifyRoads(parseResponse(json))
+            if (conn.responseCode != 200) throw OverpassHttpException(conn.responseCode)
+            return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
         }
     }
 
+    class OverpassHttpException(val statusCode: Int) :
+        IOException("Overpass HTTP $statusCode")
+
     companion object {
+        val DEFAULT_ENDPOINTS = listOf(
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+        )
+
         const val DEFAULT_PADDING_METERS = 250.0
+
+        /** Route chunk length for the corridor segment boxes. */
+        const val SEGMENT_LENGTH_METERS = 1_000.0
+
+        /** Cap on union terms, so a very long route keeps a sane query. */
+        const val MAX_SEGMENTS = 40
         const val SIMPLIFY_TOLERANCE_METERS = 5.0
 
         /** Total underlay points sent to the watch; route itself is separate. */
@@ -109,29 +155,105 @@ class OverpassRoads(
         }
 
         /**
-         * Highway classes to request for a box of this size. Small areas get
-         * every walkable way; large areas only major roads, so a long route
-         * does not pull down (or try to draw) tens of thousands of paths.
+         * Highway classes to request for a route of this length. Short
+         * routes get every walkable way except service roads and paths
+         * (driveways / informal trails: many elements, little value as
+         * an underlay, and they were a large share of the response that
+         * timed out in issue #21). Longer routes keep residential
+         * streets, which the old bounding-box rule dropped entirely
+         * past 6 km, because the corridor query only asks for the
+         * route's surroundings.
          */
-        fun highwayClassesFor(box: BoundingBox): List<String> {
-            val maxDimension = max(box.widthMeters, box.heightMeters)
+        fun highwayClassesForRouteLength(routeLengthMeters: Double): List<String> {
             return when {
-                maxDimension <= 2_000.0 -> HIGHWAY_PRIORITY
-                maxDimension <= 6_000.0 -> HIGHWAY_PRIORITY - setOf(
-                    "living_street", "footway", "path", "service",
+                routeLengthMeters <= 3_000.0 ->
+                    HIGHWAY_PRIORITY - setOf("path", "service")
+                routeLengthMeters <= 8_000.0 -> HIGHWAY_PRIORITY - setOf(
+                    "living_street", "pedestrian", "cycleway",
+                    "footway", "path", "service",
                 )
-                else -> listOf("motorway", "trunk", "primary", "secondary", "tertiary")
+                else -> listOf(
+                    "motorway", "trunk", "primary", "secondary", "tertiary",
+                    "unclassified", "residential",
+                )
             }
         }
 
-        fun buildQuery(box: BoundingBox): String {
-            val classes = highwayClassesFor(box).joinToString("|")
+        /** Approximate route length in meters (equirectangular). */
+        fun routeLengthMeters(points: List<GeoPoint>): Double {
+            var total = 0.0
+            for (i in 1 until points.size) {
+                total += distanceMeters(points[i - 1], points[i])
+            }
+            return total
+        }
+
+        private fun distanceMeters(a: GeoPoint, b: GeoPoint): Double {
+            val dy = (b.lat - a.lat) * BoundingBox.METERS_PER_DEG_LAT
+            val dx = (b.lon - a.lon) * BoundingBox.METERS_PER_DEG_LAT *
+                cos(Math.toRadians((a.lat + b.lat) / 2.0))
+            return sqrt(dx * dx + dy * dy)
+        }
+
+        /**
+         * Corridor segment boxes: the route split into chunks of about
+         * [SEGMENT_LENGTH_METERS] (longer when needed to stay within
+         * [MAX_SEGMENTS]), each chunk's bounding box padded by
+         * [paddingMeters]. Consecutive chunks share their boundary
+         * point, so the corridor has no gaps.
+         */
+        fun segmentBoxes(
+            points: List<GeoPoint>,
+            paddingMeters: Double = DEFAULT_PADDING_METERS,
+        ): List<BoundingBox> {
+            require(points.isNotEmpty()) { "route points must not be empty" }
+            if (points.size == 1) return listOf(boundingBox(points, paddingMeters))
+            val chunkLength = max(
+                SEGMENT_LENGTH_METERS,
+                routeLengthMeters(points) / MAX_SEGMENTS,
+            )
+            val boxes = mutableListOf<BoundingBox>()
+            var chunk = mutableListOf(points.first())
+            var chunkMeters = 0.0
+            for (i in 1 until points.size) {
+                chunkMeters += distanceMeters(points[i - 1], points[i])
+                chunk.add(points[i])
+                if (chunkMeters >= chunkLength && i < points.size - 1) {
+                    boxes.add(boundingBox(chunk, paddingMeters))
+                    chunk = mutableListOf(points[i])
+                    chunkMeters = 0.0
+                }
+            }
+            boxes.add(boundingBox(chunk, paddingMeters))
+            return boxes
+        }
+
+        /**
+         * One union query over the corridor segment boxes. `out geom qt;`
+         * keeps the response ordering cheap for the server; duplicate
+         * ways matched by several boxes are returned once.
+         */
+        fun buildQuery(
+            routePoints: List<GeoPoint>,
+            paddingMeters: Double = DEFAULT_PADDING_METERS,
+        ): String {
+            val classes = highwayClassesForRouteLength(routeLengthMeters(routePoints))
+                .joinToString("|")
             fun coord(value: Double) = String.format(Locale.US, "%.6f", value)
-            return "[out:json][timeout:25];" +
+            val terms = segmentBoxes(routePoints, paddingMeters).joinToString("") { box ->
                 "way[\"highway\"~\"^($classes)$\"]" +
-                "(${coord(box.south)},${coord(box.west)}," +
-                "${coord(box.north)},${coord(box.east)});" +
-                "out geom;"
+                    "(${coord(box.south)},${coord(box.west)}," +
+                    "${coord(box.north)},${coord(box.east)});"
+            }
+            return "[out:json][timeout:15];($terms);out geom qt;"
+        }
+
+        /** Short status-text reason for a failed fetch attempt. */
+        fun failureReason(error: Exception): String = when (error) {
+            is OverpassHttpException -> "HTTP ${error.statusCode}"
+            is SocketTimeoutException -> "timeout"
+            is IOException -> "network error"
+            else -> error.message?.take(60) ?: "unknown error"
         }
 
         /**
