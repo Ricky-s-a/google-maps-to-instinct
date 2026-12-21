@@ -91,7 +91,8 @@ class MainActivity : Activity() {
                 val destination = resolveDestination(shared)
                     ?: error("No coordinates found in shared text")
                 val origin = currentLocation() ?: error("Current location unavailable")
-                val route = OsrmRouter().fetchRoute(origin, destination)
+                val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                    .fetchRoute(origin, destination)
                 val simplified = PolylineSimplifier.simplify(route.points)
                 runOnUiThread { status.text = "Fetching surrounding roads..." }
                 // The underlay is best-effort: a slow or failing Overpass
