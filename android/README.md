@@ -9,9 +9,12 @@ route -> simplify polyline -> send to the Instinct watch app.
 - Destination extraction from shared text / resolved short links: implemented, unit-tested
 - OSRM routing (foot profile, public server) + Douglas-Peucker simplification: implemented, unit-tested
 - Watch send: **stub only** (`StubGarminRouteSender`). The Connect IQ Mobile SDK
-  for Android is on Maven Central (`com.garmin.connectiq:ciq-companion-app-sdk:2.4.0`,
-  already declared in `app/build.gradle.kts`) and traffic goes through Garmin
-  Connect Mobile. Wiring needs the watch app UUID from `../watch/manifest.xml`
+  for Android is on Maven Central (`com.garmin.connectiq:ciq-companion-app-sdk:2.4.0`)
+  and traffic goes through Garmin Connect Mobile. The dependency is
+  intentionally not declared yet: nothing uses it while the sender is a stub,
+  and the `@aar` notation does not resolve transitive dependencies, so it
+  should be added (and its transitive dependencies verified) when the sender
+  is wired. Wiring also needs the watch app UUID from `../watch/manifest.xml`
   and on-device verification.
 
 ## Build
@@ -32,5 +35,7 @@ then share a place from Google Maps and pick "Send route to Instinct".
 ## Notes
 
 - OSRM public server is for personal-use frequency only.
-- Short links (`maps.app.goo.gl`) are resolved by following one redirect;
-  if Google changes the format, extraction may need updating.
+- Short links (`maps.app.goo.gl`) are resolved by following the redirect
+  chain (up to 5 hops). If the final URL is a place-name query with no
+  coordinates, resolution fails (no geocoding yet). If Google changes the
+  format, extraction may need updating.

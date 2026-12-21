@@ -17,7 +17,10 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    // Connect IQ Mobile SDK for Android (Maven Central). Sender impl is still a stub; see GarminRouteSender.
-    implementation("com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar")
+    // Connect IQ Mobile SDK for Android is intentionally not declared yet:
+    // the sender is still a stub (see GarminRouteSender), and the @aar
+    // notation does not resolve the SDK's transitive dependencies. Re-add
+    // com.garmin.connectiq:ciq-companion-app-sdk when wiring the sender,
+    // and verify its transitive dependencies then.
     testImplementation("junit:junit:4.13.2")
 }

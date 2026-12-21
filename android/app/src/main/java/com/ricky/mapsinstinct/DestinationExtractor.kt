@@ -7,9 +7,9 @@ import java.nio.charset.StandardCharsets
  * Extracts a destination coordinate from text shared by Google Maps.
  *
  * Supported shapes (in priority order):
- *  - ".../@35.6812,139.7671,17z..."          (map viewport)
- *  - "...?q=35.6812,139.7671" / "?api=1&query=35.6812%2C139.7671"
  *  - "...!3d35.6812!4d139.7671..."           (place data segment)
+ *  - "...?q=35.6812,139.7671" / "?api=1&query=35.6812%2C139.7671"
+ *  - ".../@35.6812,139.7671,17z..."          (map viewport)
  *  - "35.6812, 139.7671"                      (bare coordinate pair)
  * Short links (maps.app.goo.gl / goo.gl/maps) contain no coordinate; the caller
  * must resolve the redirect first (see [findShortLink]) and re-run extraction

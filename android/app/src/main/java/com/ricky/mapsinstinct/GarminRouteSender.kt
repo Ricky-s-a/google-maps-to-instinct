@@ -4,7 +4,8 @@ package com.ricky.mapsinstinct
  * Sends a simplified route to the watch app.
  *
  * The Connect IQ Mobile SDK for Android is on Maven Central
- * (com.garmin.connectiq:ciq-companion-app-sdk, declared in app/build.gradle.kts),
+ * (com.garmin.connectiq:ciq-companion-app-sdk; not yet declared in
+ * app/build.gradle.kts, see the note there),
  * and all traffic goes through Garmin Connect Mobile on the phone.
  * The concrete sender is NOT wired yet: it needs the watch app's UUID from
  * watch/manifest.xml and on-device verification. Until then this stub reports
