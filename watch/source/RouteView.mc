@@ -327,19 +327,31 @@ class RouteView extends WatchUi.View {
     }
 
     // North indicator badge layout: [centerX, centerY, tipX,
-    // tipY]. The badge is a 28px circle centered at (28, 28),
-    // clear of the cut-off top-left corner, with the "N" in
-    // the middle and the arrow tip on the rim pointing toward
-    // north on the rotated map. The previous layout put the
-    // "N" beyond a 10px arrow from (16, 16), which clipped at
-    // the screen edge on the real device.
+    // tipY]. The Instinct 2X display is not a full square: its
+    // corners are cut off, so a badge centered at (28, 28) sat
+    // on the chamfer and the "N" clipped on the real device
+    // (photo, 2026-12-22). Center the 26px badge at (38, 38),
+    // inside the safe area, with the "N" in the middle and the
+    // arrow tip on the rim pointing toward north on the
+    // rotated map.
     static function northIndicatorLayout(mapHeading as Float)
             as Array<Number> {
-        var centerX = 28;
-        var centerY = 28;
-        var tipX = centerX + (-Math.sin(mapHeading) * 13).toNumber();
-        var tipY = centerY + (-Math.cos(mapHeading) * 13).toNumber();
+        var centerX = 38;
+        var centerY = 38;
+        var tipX = centerX + (-Math.sin(mapHeading) * 12).toNumber();
+        var tipY = centerY + (-Math.cos(mapHeading) * 12).toNumber();
         return [centerX, centerY, tipX, tipY];
+    }
+
+    // Bottom label layout: [modeX, labelY, scaleX]. The mode
+    // label (N-UP/HDG/PAN) and the zoom scale sit above the
+    // cut-off bottom corners: at x=4 only the last letter of
+    // "HDG" was visible on the real device. Keep the mode
+    // label at x=32 and both labels 30px above the bottom.
+    static function bottomLabelLayout(width as Number,
+                                      height as Number)
+            as Array<Number> {
+        return [32, height - 30, width / 2];
     }
 
     // World offset (meters east/north of the view center) to
@@ -538,13 +550,15 @@ class RouteView extends WatchUi.View {
             dc.drawText(width / 2, 8, Graphics.FONT_XTINY, "GPS...", Graphics.TEXT_JUSTIFY_CENTER);
         }
 
-        // Zoom scale label
+        // Zoom scale and mode labels, inside the safe area
+        // above the cut-off bottom corners.
+        var bottom = bottomLabelLayout(width, height);
         var label = zoomLabel(_zoomLevels[_zoomIndex]);
-        dc.drawText(width / 2, height - 22, Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(bottom[2], bottom[1], Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
 
         // Mode label, bottom left: PAN while panning, HDG in
         // heading-up, N-UP in north-up.
-        dc.drawText(4, height - 22, Graphics.FONT_XTINY,
+        dc.drawText(bottom[0], bottom[1], Graphics.FONT_XTINY,
                     _panMode ? "PAN" : (_headingUp ? "HDG" : "N-UP"),
                     Graphics.TEXT_JUSTIFY_LEFT);
 
@@ -560,9 +574,9 @@ class RouteView extends WatchUi.View {
             var tipX = layout[2];
             var tipY = layout[3];
             dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
-            dc.fillCircle(badgeX, badgeY, 14);
+            dc.fillCircle(badgeX, badgeY, 13);
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-            dc.drawCircle(badgeX, badgeY, 14);
+            dc.drawCircle(badgeX, badgeY, 13);
             // Arrow from just outside the "N" to the rim, with a
             // small filled head at the tip.
             var dirX = -sinH;
@@ -647,8 +661,8 @@ class RouteView extends WatchUi.View {
         var remainingWidth = dc.getTextWidthInPixels(
             remainingText, Graphics.FONT_XTINY);
         var layout = subdisplayRemainingLayout(centerX, remainingWidth);
-        drawFlagIcon(dc, layout[0], centerY + 6);
-        dc.drawText(layout[1], centerY + 5, Graphics.FONT_XTINY,
+        drawFlagIcon(dc, layout[0], centerY + 5);
+        dc.drawText(layout[1], centerY + 4, Graphics.FONT_XTINY,
                     remainingText, Graphics.TEXT_JUSTIFY_LEFT);
     }
 
@@ -676,33 +690,35 @@ class RouteView extends WatchUi.View {
         dc.setPenWidth(1);
     }
 
-    // Destination flag for the subdisplay, 6px wide and 10px
+    // Destination flag for the subdisplay, 5px wide and 10px
     // tall with its top-left at (x, y): a pole with a filled
-    // triangular flag. Shrunk from 9x13 so it stays inside the
-    // 62px circle next to a 40-45px wide distance value.
+    // triangular flag. Shrunk so it stays inside the 62px
+    // circle next to a 40-45px wide distance value; at 6px
+    // wide its pole still touched the circle edge on the
+    // real device (photo, 2026-12-22).
     private function drawFlagIcon(dc as Graphics.Dc, x as Number,
                                   y as Number) as Void {
         dc.setPenWidth(2);
         dc.drawLine(x, y, x, y + 10);
         dc.setPenWidth(1);
-        dc.fillPolygon([[x, y], [x + 6, y + 2], [x, y + 5]]);
+        dc.fillPolygon([[x, y], [x + 5, y + 2], [x, y + 5]]);
     }
 
     // Layout of the subdisplay lower row: [flagX, textX] for a
-    // 6px flag, a 3px gap, and a distance value textWidth px
+    // 5px flag, a 2px gap, and a distance value textWidth px
     // wide, centered as a unit on centerX. The flag pole is
-    // clamped to centerX - 25 so it stays inside the 62px
-    // circle (radius 31; the chord at the flag bottom, 16px
-    // below center, is about 53px wide) even for the widest
-    // value, "9.8km" at 45px.
+    // clamped to centerX - 22: on the real device the pole at
+    // centerX - 24 was partly hidden behind the subdisplay
+    // rim next to a "690m" value (photo, 2026-12-22), even
+    // though the geometric chord of the 62px circle is wider.
     static function subdisplayRemainingLayout(centerX as Number,
                                               textWidth as Number)
             as Array<Number> {
-        var flagX = centerX - (6 + 3 + textWidth) / 2;
-        if (flagX < centerX - 25) {
-            flagX = centerX - 25;
+        var flagX = centerX - (5 + 2 + textWidth) / 2;
+        if (flagX < centerX - 22) {
+            flagX = centerX - 22;
         }
-        return [flagX, flagX + 9];
+        return [flagX, flagX + 7];
     }
 
     // Which way a map flag flies: right (1) normally, left (-1)

@@ -239,20 +239,20 @@ function testNextTurnDirection(logger as Test.Logger) as Boolean {
 
 (:test)
 function testSubdisplayRemainingLayout(logger as Test.Logger) as Boolean {
-    // Flag (6px) + gap (3px) + value, centered as a unit on the
+    // Flag (5px) + gap (2px) + value, centered as a unit on the
     // 62px circle center (x = 100 here). Value widths measured
     // in the simulator: "990m" is 40px, "9.8km" is 45px in
     // FONT_XTINY. The flag pole must stay at or inside
-    // centerX - 25 so it is not hidden by the circle edge.
+    // centerX - 22 so it is not hidden by the circle edge.
     var narrow = RouteView.subdisplayRemainingLayout(100, 20);
     var typical = RouteView.subdisplayRemainingLayout(100, 40);
     var widest = RouteView.subdisplayRemainingLayout(100, 45);
     logger.debug("narrow=" + narrow + " typical=" + typical
                  + " widest=" + widest);
-    return narrow[0] == 86 && narrow[1] == 95
-        && typical[0] == 76 && typical[1] == 85
-        && widest[0] == 75 && widest[1] == 84
-        && typical[0] >= 75 && widest[0] >= 75;
+    return narrow[0] == 87 && narrow[1] == 94
+        && typical[0] == 78 && typical[1] == 85
+        && widest[0] == 78 && widest[1] == 85
+        && typical[0] >= 78 && widest[0] >= 78;
 }
 
 (:test)

@@ -139,15 +139,16 @@ function testHeadingDeadband(logger as Test.Logger) as Boolean {
 (:test)
 function testNorthIndicatorLayoutInsideScreen(logger as Test.Logger)
         as Boolean {
-    // The badge center is fixed and the arrow tip stays on the
-    // 28px badge rim for every map heading, so the "N" and the
-    // arrow never clip at the top-left screen edge.
+    // The badge center is fixed inside the safe area (the
+    // display corners are cut off) and the arrow tip stays on
+    // the 26px badge rim for every map heading, so the "N"
+    // and the arrow never clip at the top-left chamfer.
     var deg = Math.PI / 180.0;
     for (var a = 0; a < 360; a += 15) {
         var layout = RouteView.northIndicatorLayout(a * deg);
-        if (layout[0] != 28 || layout[1] != 28
-                || layout[2] < 15 || layout[2] > 41
-                || layout[3] < 15 || layout[3] > 41) {
+        if (layout[0] != 38 || layout[1] != 38
+                || layout[2] < 26 || layout[2] > 50
+                || layout[3] < 26 || layout[3] > 50) {
             logger.debug("layout out of bounds at " + a + ": " + layout);
             return false;
         }
@@ -156,6 +157,31 @@ function testNorthIndicatorLayoutInsideScreen(logger as Test.Logger)
     // to the left.
     var north = RouteView.northIndicatorLayout(0.0);
     var east = RouteView.northIndicatorLayout(Math.PI / 2.0);
-    return north[2] == 28 && north[3] == 15
-        && east[2] == 15 && east[3] == 28;
+    return north[2] == 38 && north[3] == 26
+        && east[2] == 26 && east[3] == 38;
+}
+
+(:test)
+function testBottomLabelLayoutSafeArea(logger as Test.Logger)
+        as Boolean {
+    // 176x176 display with cut-off corners: the mode label
+    // starts clear of the bottom-left chamfer and both bottom
+    // labels sit above the bottom edge.
+    var layout = RouteView.bottomLabelLayout(176, 176);
+    logger.debug("bottom layout = " + layout);
+    return layout[0] >= 32 && layout[1] == 146
+        && layout[2] == 88;
+}
+
+(:test)
+function testSubdisplayRemainingLayoutFlagInside(logger as Test.Logger)
+        as Boolean {
+    // The flag pole stays at least 9px inside the 62px
+    // subdisplay rim for typical ("690m", about 40px) and
+    // widest ("9.8km", 45px) remaining-distance values.
+    var typical = RouteView.subdisplayRemainingLayout(100, 40);
+    var widest = RouteView.subdisplayRemainingLayout(100, 45);
+    logger.debug("typical = " + typical + " widest = " + widest);
+    return typical[0] >= 78 && typical[1] == typical[0] + 7
+        && widest[0] >= 78 && widest[1] == widest[0] + 7;
 }
