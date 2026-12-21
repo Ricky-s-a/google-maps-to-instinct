@@ -33,8 +33,10 @@ class RouteApp extends Application.AppBase {
         _view.setRouteData(data);
     }
 
-    // Acknowledgements go back to the phone app so it can send the
-    // next chunk (or stop, on the final one).
+    // Acknowledgements go back to the phone app as a bonus signal
+    // (confirmation / missing-chunk rewind). The phone does not
+    // wait for them: Garmin Connect Mobile may never deliver them
+    // (issue #24).
     function sendAck(ack as Array<Number>) as Void {
         if (Communications has :transmit) {
             Communications.transmit(ack as Array<Application.PropertyValueType>,
@@ -52,8 +54,8 @@ class AckListener extends Communications.ConnectionListener {
     }
 
     function onError() as Void {
-        // The phone re-sends the chunk when no acknowledgement
-        // arrives, and the receiver deduplicates by chunk index.
-        System.println("Ack transmit failed; phone will retry");
+        // Not fatal: the phone treats mailbox delivery as success
+        // and only uses acknowledgements when they arrive.
+        System.println("Ack transmit failed; phone does not require it");
     }
 }

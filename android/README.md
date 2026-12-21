@@ -23,11 +23,15 @@ watch app.
   (UUID from `../watch/manifest.xml`; a sideloaded build counts),
   prompts the watch to open Maps Route, then sends the route and
   road underlay as integer-meter coordinates in chunks of 240 ints,
-  stop-and-wait on watch acknowledgements with bounded retries
-  (`RoutePayload.kt` documents the wire format; the watch side is
+  strictly in order with 400 ms pacing between mailbox deliveries
+  and bounded retries on send failures. Watch acknowledgements are
+  only a bonus signal (confirmation / missing-chunk rewind): Garmin
+  Connect Mobile has a known bug where they never reach the phone,
+  so delivery of every chunk counts as success (issue #24;
+  `RoutePayload.kt` documents the wire format, `TransferSequencer.kt`
+  the sequencing, and the watch side is
   `../watch/source/RouteReceiver.mc`). Progress and failures are
-  shown in the app status text. Not yet verified with a real
-  phone-to-watch transfer.
+  shown in the app status text.
 
 ## API key
 

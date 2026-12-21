@@ -8,10 +8,12 @@ import Toybox.Lang;
 // Acknowledgement: [version, transferId, chunkIndex,
 //                   nextExpectedIndex, complete]
 //
-// The phone is stop-and-wait: it sends the next chunk only after
-// the acknowledgement for the previous one, and re-sends a chunk
-// whose acknowledgement is lost. Duplicates are therefore normal
-// and simply re-acknowledged. An acknowledgement with
+// The phone sends chunks strictly in order with pacing and does
+// not wait for acknowledgements (Garmin Connect Mobile may never
+// deliver them to the phone, issue #24); acknowledgements are a
+// bonus signal for confirmation / missing-chunk rewind. Re-sends
+// still happen after send failures, so duplicates are normal and
+// simply re-acknowledged. An acknowledgement with
 // nextExpectedIndex = -1 tells the phone the assembled stream
 // failed validation. If the watch app restarted mid-transfer, the
 // next chunk arrives out of sequence and the acknowledgement asks

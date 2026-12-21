@@ -7,8 +7,9 @@ plus the current GPS position and heading, on the Instinct 2X
 
 Routes arrive from the Android companion app over Connect IQ phone
 messages (issue #3): `source/RouteReceiver.mc` reassembles the
-chunked integer-meter payload (acknowledging every chunk so the
-phone can send the next one), `source/RouteData.mc` validates and
+chunked integer-meter payload (acknowledging every chunk as a bonus
+signal; the phone sends in order with pacing and does not wait for
+acknowledgements, issue #24), `source/RouteData.mc` validates and
 holds it, and the view swaps it in. Messages queued while the app
 is not running are delivered when it opens. Until the first route
 arrives, a built-in sample route near Kanamachi is shown. The

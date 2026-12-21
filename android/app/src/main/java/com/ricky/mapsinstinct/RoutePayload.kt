@@ -26,9 +26,11 @@ import kotlin.math.roundToInt
  *
  * where complete is 1 on the final acknowledgement and
  * nextExpectedIndex is -1 if the assembled stream failed validation.
- * The sender is stop-and-wait: it only sends the next chunk after the
- * watch acknowledges the previous one, and re-sends a chunk whose
- * acknowledgement does not arrive (the watch deduplicates by index).
+ * Acknowledgements are only a bonus signal (issue #24): Garmin
+ * Connect Mobile may never deliver them to the phone, so the sender
+ * sends chunks in order with pacing and treats mailbox delivery of
+ * every chunk as success (see TransferSequencer). The watch
+ * deduplicates by index, so re-sends are harmless.
  */
 object RoutePayload {
     const val VERSION = 1

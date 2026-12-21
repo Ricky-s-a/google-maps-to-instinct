@@ -18,8 +18,9 @@ The official Google Maps Connect IQ app does not support the Instinct series. Th
 
 Prototype. Watch route display, turn vibration, road underlay and
 the Android share/OSRM/Overpass pipeline are implemented; the
-Android -> watch send (Connect IQ Mobile SDK, chunked with
-watch acknowledgements) is implemented and simulator-tested,
+Android -> watch send (Connect IQ Mobile SDK, chunked in order
+with pacing; watch acknowledgements are a bonus signal only,
+issue #24) is implemented and simulator-tested,
 with real phone-to-watch transfer verification still pending.
 See issues for the roadmap.
 
