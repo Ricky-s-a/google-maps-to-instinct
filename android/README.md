@@ -11,10 +11,13 @@ watch app.
 - Google Routes API routing (WALK) + Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
-  (route bounding box + 250 m padding; minor highway classes dropped as
-  the box grows), simplified to a 1,500-point total budget, major roads
-  first. Implemented, unit-tested. Best-effort: if Overpass fails or is
-  slow, the route is still sent without an underlay.
+  (corridor query: the route split into ~1 km segment boxes with 250 m
+  padding, one union request; minor highway classes dropped as the
+  route grows), simplified to a 1,500-point total budget, major roads
+  first. Implemented, unit-tested. Best-effort: if Overpass fails, one
+  retry goes to a mirror endpoint, and if that also fails the route is
+  still sent without an underlay and the final status says why
+  (timeout / HTTP error / network error, issue #21).
 - Watch send (issue #3): implemented with the Connect IQ Mobile SDK
   for Android (`com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar`,
   no transitive runtime dependencies). Traffic goes through Garmin
@@ -61,8 +64,9 @@ open-app prompt on the watch if it appears.
 ## Notes
 
 - One Google Routes API request and one Overpass request per shared
-  destination, no retries. The Overpass public server is for
-  personal-use frequency only.
+  destination (plus a single mirror-endpoint retry when the Overpass
+  request fails). The Overpass public servers are for personal-use
+  frequency only.
 - Short links (`maps.app.goo.gl`) are resolved by following the redirect
   chain (up to 5 hops). If the final URL is a place-name query with no
   coordinates, resolution fails (no geocoding yet). If Google changes the

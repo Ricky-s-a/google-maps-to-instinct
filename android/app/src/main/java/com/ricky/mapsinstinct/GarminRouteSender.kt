@@ -21,8 +21,25 @@ interface GarminRouteSender {
         route: Route,
         simplified: List<GeoPoint>,
         roads: List<RoadWay>,
+        /** Why the road underlay is missing, or null when it was fetched. */
+        underlayFailure: String?,
         onResult: (String) -> Unit,
     )
+}
+
+/**
+ * Underlay part of the final status text. Distinguishes a fetched
+ * underlay, a successful fetch with no roads nearby, and a failed
+ * fetch with its reason (issue #21).
+ */
+internal fun underlayStatus(
+    roadCount: Int,
+    roadPointCount: Int,
+    underlayFailure: String?,
+): String = when {
+    roadCount > 0 -> "$roadCount roads ($roadPointCount points)"
+    underlayFailure != null -> "no road underlay: $underlayFailure"
+    else -> "no roads found nearby"
 }
 
 /**
@@ -54,6 +71,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     private class Transfer(
         val route: Route,
         val encoded: RoutePayload.EncodedTransfer,
+        val underlayFailure: String?,
         val onResult: (String) -> Unit,
     ) {
         var connectIQ: ConnectIQ? = null
@@ -72,12 +90,18 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         route: Route,
         simplified: List<GeoPoint>,
         roads: List<RoadWay>,
+        underlayFailure: String?,
         onResult: (String) -> Unit,
     ) {
         val transfer = try {
             val transferId =
                 ((System.currentTimeMillis() and 0x7fff_ffffL).toInt()).coerceAtLeast(1)
-            Transfer(route, RoutePayload.encode(route, simplified, roads, transferId), onResult)
+            Transfer(
+                route,
+                RoutePayload.encode(route, simplified, roads, transferId),
+                underlayFailure,
+                onResult,
+            )
         } catch (e: Exception) {
             postResult(onResult, "Error: could not encode route (${e.message})")
             return
@@ -413,11 +437,9 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
 
     private fun successMessage(transfer: Transfer, watchConfirmed: Boolean): String {
         val encoded = transfer.encoded
-        val underlay = if (encoded.roadCount == 0) {
-            "no road underlay"
-        } else {
-            "${encoded.roadCount} roads (${encoded.roadPointCount} points)"
-        }
+        val underlay = underlayStatus(
+            encoded.roadCount, encoded.roadPointCount, transfer.underlayFailure,
+        )
         val confirmation = if (watchConfirmed) {
             "confirmed by watch"
         } else {

@@ -3,7 +3,10 @@ package com.ricky.mapsinstinct
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
+import java.net.SocketTimeoutException
 
 class OverpassRoadsTest {
 
@@ -19,27 +22,186 @@ class OverpassRoadsTest {
         assertTrue(139.8700 - box.west > 35.7600 - box.south)
     }
 
-    @Test fun buildQueryUsesSouthWestNorthEastOrder() {
-        val box = BoundingBox(south = 35.76, west = 139.86, north = 35.77, east = 139.88)
-        val query = OverpassRoads.buildQuery(box)
-        assertTrue(query.startsWith("[out:json][timeout:25];way[\"highway\"~\"^("))
-        assertTrue(query.contains("](35.760000,139.860000,35.770000,139.880000);out geom;"))
+    @Test fun buildQueryIsCorridorUnionOverSegmentBoxes() {
+        // ~2.2 km diagonal route: split into segment boxes, one union query.
+        val route = listOf(
+            GeoPoint(35.7600, 139.8700),
+            GeoPoint(35.7675, 139.8775),
+            GeoPoint(35.7750, 139.8850),
+        )
+        val query = OverpassRoads.buildQuery(route)
+        assertTrue(query.startsWith("[out:json][timeout:15];(way[\"highway\"~\"^("))
+        assertTrue(query.endsWith(");out geom qt;"))
+        // More than one segment term, each south,west,north,east.
+        assertTrue(query.split("way[").size > 2)
+        assertTrue(query.contains("(35.757754,139.8672"))
+        // Short routes drop service/path but keep footway (issue #21).
+        assertFalse(query.contains("service"))
+        assertFalse(query.contains("|path"))
+        assertTrue(query.contains("footway"))
+        assertTrue(query.contains("residential"))
     }
 
-    @Test fun smallBoxRequestsWalkableWaysLargeBoxOnlyMajorRoads() {
-        val small = BoundingBox(south = 35.760, west = 139.870, north = 35.765, east = 139.875)
-        val smallClasses = OverpassRoads.highwayClassesFor(small)
-        assertTrue("residential" in smallClasses)
-        assertTrue("footway" in smallClasses)
+    @Test fun highwayClassesByRouteLength() {
+        val short = OverpassRoads.highwayClassesForRouteLength(1_000.0)
+        assertTrue("residential" in short)
+        assertTrue("footway" in short)
+        assertFalse("service" in short)
+        assertFalse("path" in short)
 
-        // Roughly 11 km tall: only major roads, no residential/footway flood.
-        val large = BoundingBox(south = 35.70, west = 139.80, north = 35.80, east = 139.90)
-        val largeClasses = OverpassRoads.highwayClassesFor(large)
+        val medium = OverpassRoads.highwayClassesForRouteLength(5_000.0)
+        assertTrue("residential" in medium)
+        assertFalse("footway" in medium)
+
+        // Long routes still keep residential streets along the corridor;
+        // the old bounding-box rule dropped them past 6 km.
+        val long = OverpassRoads.highwayClassesForRouteLength(15_000.0)
         assertEquals(
-            listOf("motorway", "trunk", "primary", "secondary", "tertiary"),
-            largeClasses,
+            listOf(
+                "motorway", "trunk", "primary", "secondary", "tertiary",
+                "unclassified", "residential",
+            ),
+            long,
         )
-        assertFalse(OverpassRoads.buildQuery(large).contains("residential"))
+    }
+
+    @Test fun segmentBoxesSplitLongRouteAndCapCount() {
+        // ~11 km straight north: about one box per kilometre.
+        val route = (0..10).map { GeoPoint(35.7000 + it * 0.01, 139.8700) }
+        val boxes = OverpassRoads.segmentBoxes(route)
+        assertTrue(boxes.size in 8..12)
+        // Corridor covers the whole route extent.
+        assertTrue(boxes.first().south < 35.7000)
+        assertTrue(boxes.last().north > 35.8000)
+        // Consecutive boxes overlap (shared boundary point + padding).
+        for (i in 1 until boxes.size) {
+            assertTrue(boxes[i].south <= boxes[i - 1].north)
+        }
+
+        // ~110 km: capped at MAX_SEGMENTS union terms.
+        val veryLong = (0..100).map { GeoPoint(35.0000 + it * 0.01, 139.8700) }
+        assertTrue(
+            OverpassRoads.segmentBoxes(veryLong).size <= OverpassRoads.MAX_SEGMENTS,
+        )
+    }
+
+    @Test fun failureReasonDistinguishesTimeoutHttpAndNetwork() {
+        assertEquals(
+            "Overpass timeout",
+            OverpassRoads.failureReason(SocketTimeoutException()),
+        )
+        assertEquals(
+            "Overpass error (HTTP 502)",
+            OverpassRoads.failureReason(OverpassRoads.OverpassHttpException(502)),
+        )
+        assertEquals("network error", OverpassRoads.failureReason(IOException("boom")))
+        // Raw exception messages never reach the status text: this is
+        // the exact leak from the 2026-12-21 real-device report.
+        assertEquals(
+            "unknown error",
+            OverpassRoads.failureReason(
+                RuntimeException(
+                    "Value <?xml of type java.lang.String cannot be " +
+                        "converted to JSONObject",
+                ),
+            ),
+        )
+    }
+
+    // The XML/HTML error page Overpass mirrors serve with HTTP 200
+    // when their database is broken (seen on the real device and
+    // reproduced against overpass.kumi.systems on 2026-12-21).
+    private val xmlRuntimeError = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"
+            "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+        <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+        <head><title>OSM3S Response</title></head>
+        <body>
+        <p><strong style="color:#FF0000">Error</strong>: runtime error:
+        open64: 2 No such file or directory /opt/osm/db//osm3s_osm_base</p>
+        </body></html>
+    """.trimIndent()
+
+    private val oneRoadJson = """
+        {"version":0.6,"elements":[
+          {"type":"way","id":2,"tags":{"highway":"residential"},
+           "geometry":[{"lat":35.7600,"lon":139.8700},
+                       {"lat":35.7610,"lon":139.8710}]}
+        ]}
+    """.trimIndent()
+
+    @Test fun parseResponseRejectsXmlErrorPage() {
+        try {
+            OverpassRoads.parseResponse(xmlRuntimeError)
+            fail("XML error page must be a failed attempt, not empty roads")
+        } catch (e: OverpassRoads.OverpassResponseException) {
+            assertEquals("Overpass server error", e.reason)
+        }
+    }
+
+    @Test fun parseResponseRejectsRemarkRuntimeError() {
+        // Server-side query timeout: JSON body, failure in "remark".
+        val json = """{"version":0.6,"remark":"runtime error: Query """ +
+            """timed out in \"query\" at line 1 after 15 seconds.","elements":[]}"""
+        try {
+            OverpassRoads.parseResponse(json)
+            fail("remark runtime error must be a failed attempt")
+        } catch (e: OverpassRoads.OverpassResponseException) {
+            assertEquals("Overpass timeout", e.reason)
+        }
+    }
+
+    @Test fun xmlErrorOnFirstEndpointRetriesMirror() {
+        val tried = mutableListOf<String>()
+        val result = OverpassRoads(
+            endpoints = listOf("https://main.example/api", "https://mirror.example/api"),
+            queryPoster = { endpoint, _, _ ->
+                tried.add(endpoint)
+                if (endpoint.contains("main")) xmlRuntimeError else oneRoadJson
+            },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(
+            listOf("https://main.example/api", "https://mirror.example/api"),
+            tried,
+        )
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+    }
+
+    @Test fun xmlErrorOnEveryEndpointShowsFriendlyReason() {
+        val result = OverpassRoads(
+            endpoints = listOf("https://a.example/api", "https://b.example/api"),
+            queryPoster = { _, _, _ -> xmlRuntimeError },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(emptyList<RoadWay>(), result.roads)
+        assertEquals("Overpass server error", result.failureReason)
+        assertEquals(
+            "no road underlay: Overpass server error",
+            underlayStatus(0, 0, result.failureReason),
+        )
+    }
+
+    @Test fun fetchFailureIsReportedNotSwallowed() {
+        // Nothing listens on 127.0.0.1:1, so every endpoint fails fast.
+        val result = OverpassRoads(
+            endpoints = listOf("http://127.0.0.1:1/a", "http://127.0.0.1:1/b"),
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.77, 139.88)))
+        assertEquals(emptyList<RoadWay>(), result.roads)
+        assertEquals("network error", result.failureReason)
+    }
+
+    @Test fun underlayStatusDistinguishesFetchedEmptyAndFailed() {
+        assertEquals("12 roads (340 points)", underlayStatus(12, 340, null))
+        assertEquals("no roads found nearby", underlayStatus(0, 0, null))
+        assertEquals(
+            "no road underlay: Overpass timeout",
+            underlayStatus(0, 0, "Overpass timeout"),
+        )
+        assertEquals(
+            "no road underlay: Overpass error (HTTP 502)",
+            underlayStatus(0, 0, "Overpass error (HTTP 502)"),
+        )
     }
 
     @Test fun parseResponseReadsWayGeometryAndSkipsOtherElements() {
@@ -103,5 +265,114 @@ class OverpassRoadsTest {
         // Original response order is preserved among the kept roads.
         assertEquals(kept.map { it.highway }.sortedBy { roads.indexOfFirst { r -> r.highway == it } },
             kept.map { it.highway })
+    }
+
+    @Test fun triesEndpointsInOrderAndStopsAtFirstSuccess() {
+        val tried = mutableListOf<String>()
+        val result = OverpassRoads(
+            endpoints = listOf(
+                "https://a.example/api", "https://b.example/api",
+                "https://c.example/api", "https://d.example/api",
+            ),
+            queryPoster = { endpoint, _, _ ->
+                tried.add(endpoint)
+                if (endpoint.contains("c.example")) {
+                    oneRoadJson
+                } else {
+                    throw IOException("down")
+                }
+            },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        // a and b fail, c succeeds, d is never asked.
+        assertEquals(
+            listOf(
+                "https://a.example/api", "https://b.example/api",
+                "https://c.example/api",
+            ),
+            tried,
+        )
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+    }
+
+    @Test fun allEndpointsFailingShowsFriendlyReason() {
+        val tried = mutableListOf<String>()
+        val result = OverpassRoads(
+            endpoints = listOf(
+                "https://a.example/api", "https://b.example/api",
+                "https://c.example/api", "https://d.example/api",
+            ),
+            queryPoster = { endpoint, _, _ ->
+                tried.add(endpoint)
+                throw OverpassRoads.OverpassHttpException(502)
+            },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(4, tried.size)
+        assertEquals(emptyList<RoadWay>(), result.roads)
+        assertEquals("Overpass error (HTTP 502)", result.failureReason)
+    }
+
+    @Test fun attemptBudgetsShareTheTotalBudget() {
+        // Every endpoint hangs for its full attempt budget; the total
+        // must stay within TOTAL_BUDGET_MS instead of stacking four
+        // full timeouts.
+        var fakeNowMs = 0L
+        val budgets = mutableListOf<Long>()
+        val queries = mutableListOf<String>()
+        val result = OverpassRoads(
+            endpoints = listOf(
+                "https://a.example/api", "https://b.example/api",
+                "https://c.example/api", "https://d.example/api",
+            ),
+            queryPoster = { _, query, timeoutMs ->
+                budgets.add(timeoutMs)
+                queries.add(query)
+                fakeNowMs += timeoutMs
+                throw SocketTimeoutException()
+            },
+            nowMs = { fakeNowMs },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(4, budgets.size)
+        assertTrue(budgets.sum() <= OverpassRoads.TOTAL_BUDGET_MS)
+        assertTrue(budgets.all { it <= OverpassRoads.MAX_ATTEMPT_BUDGET_MS })
+        // Even split of what remains: 40 s over 4 endpoints = 10 s each.
+        assertEquals(listOf(10_000L, 10_000L, 10_000L, 10_000L), budgets)
+        // The server-side timeout follows the attempt budget.
+        assertTrue(queries.all { it.startsWith("[out:json][timeout:10];") })
+        assertEquals("Overpass timeout", result.failureReason)
+    }
+
+    @Test fun fastFailureLeavesMoreBudgetForLaterEndpoints() {
+        var fakeNowMs = 0L
+        val budgets = mutableListOf<Long>()
+        OverpassRoads(
+            endpoints = listOf(
+                "https://a.example/api", "https://b.example/api",
+                "https://c.example/api", "https://d.example/api",
+            ),
+            queryPoster = { endpoint, _, timeoutMs ->
+                budgets.add(timeoutMs)
+                // First endpoint fails fast (502 after 1 s); the rest hang.
+                fakeNowMs += if (endpoint.contains("a.example")) 1_000L else timeoutMs
+                throw IOException("down")
+            },
+            nowMs = { fakeNowMs },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        // 39 s left over 3 endpoints = 13 s for the second attempt.
+        assertEquals(10_000L, budgets[0])
+        assertEquals(13_000L, budgets[1])
+        assertTrue(fakeNowMs <= OverpassRoads.TOTAL_BUDGET_MS)
+    }
+
+    @Test fun defaultEndpointsAreTheCheckedPublicInstances() {
+        assertEquals(
+            listOf(
+                "https://overpass-api.de/api/interpreter",
+                "https://overpass.private.coffee/api/interpreter",
+                "https://overpass.openstreetmap.fr/api/interpreter",
+                "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+            ),
+            OverpassRoads.DEFAULT_ENDPOINTS,
+        )
     }
 }
