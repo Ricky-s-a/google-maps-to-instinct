@@ -89,6 +89,18 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 # then launch "Maps Route" from the watch app list.
 ```
 
+On Linux, `deploy-route.sh` does the copy, `sync`, and unmount in
+one command (issue #32). Connect the watch over USB and answer Yes
+to "Use mass storage?" on the watch first:
+
+```sh
+cp bin/route.prg /tmp/route.prg
+watch/deploy-route.sh
+# Source and mount point can be overridden:
+#   watch/deploy-route.sh path/to/route.prg
+#   ROUTE_PRG=path/to/route.prg GARMIN_MOUNT=/run/media/$USER/GARMIN watch/deploy-route.sh
+```
+
 ## Unit tests
 
 `source/TurnDetectorTest.mc` holds Run No Evil tests for turn
