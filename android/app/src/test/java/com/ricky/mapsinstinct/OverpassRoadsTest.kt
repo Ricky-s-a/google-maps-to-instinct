@@ -7,6 +7,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.Collections
 
 class OverpassRoadsTest {
 
@@ -313,12 +314,12 @@ class OverpassRoadsTest {
     }
 
     @Test fun attemptBudgetsShareTheTotalBudget() {
-        // Every endpoint hangs for its full attempt budget; the total
-        // must stay within TOTAL_BUDGET_MS instead of stacking four
-        // full timeouts.
+        // Every endpoint hangs for its full attempt budget; the
+        // whole fetch must stay within TOTAL_BUDGET_MS instead of
+        // stacking full timeouts (issue #35).
         var fakeNowMs = 0L
-        val budgets = mutableListOf<Long>()
-        val queries = mutableListOf<String>()
+        val budgets = Collections.synchronizedList(mutableListOf<Long>())
+        val queries = Collections.synchronizedList(mutableListOf<String>())
         val result = OverpassRoads(
             endpoints = listOf(
                 "https://a.example/api", "https://b.example/api",
@@ -332,19 +333,20 @@ class OverpassRoadsTest {
             },
             nowMs = { fakeNowMs },
         ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
-        assertEquals(4, budgets.size)
-        assertTrue(budgets.sum() <= OverpassRoads.TOTAL_BUDGET_MS)
         assertTrue(budgets.all { it <= OverpassRoads.MAX_ATTEMPT_BUDGET_MS })
-        // Even split of what remains: 40 s over 4 endpoints = 10 s each.
-        assertEquals(listOf(10_000L, 10_000L, 10_000L, 10_000L), budgets)
+        assertTrue(fakeNowMs <= OverpassRoads.TOTAL_BUDGET_MS)
+        // 24 s total, 12 s per attempt: two hanging attempts use
+        // the budget; no third attempt starts.
+        assertEquals(listOf(12_000L, 12_000L), budgets.toList())
         // The server-side timeout follows the attempt budget.
-        assertTrue(queries.all { it.startsWith("[out:json][timeout:10];") })
+        assertTrue(queries.all { it.startsWith("[out:json][timeout:12];") })
         assertEquals("Overpass timeout", result.failureReason)
+        assertEquals(2, result.attempts.size)
     }
 
     @Test fun fastFailureLeavesMoreBudgetForLaterEndpoints() {
         var fakeNowMs = 0L
-        val budgets = mutableListOf<Long>()
+        val budgets = Collections.synchronizedList(mutableListOf<Long>())
         OverpassRoads(
             endpoints = listOf(
                 "https://a.example/api", "https://b.example/api",
@@ -358,10 +360,59 @@ class OverpassRoadsTest {
             },
             nowMs = { fakeNowMs },
         ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
-        // 39 s left over 3 endpoints = 13 s for the second attempt.
-        assertEquals(10_000L, budgets[0])
-        assertEquals(13_000L, budgets[1])
+        assertEquals(12_000L, budgets[0])
+        assertEquals(12_000L, budgets[1])
         assertTrue(fakeNowMs <= OverpassRoads.TOTAL_BUDGET_MS)
+    }
+
+    @Test fun fastSuccessCostsExactlyOneRequest() {
+        val tried = Collections.synchronizedList(mutableListOf<String>())
+        val result = OverpassRoads(
+            endpoints = listOf(
+                "https://a.example/api", "https://b.example/api",
+            ),
+            queryPoster = { endpoint, _, _ ->
+                tried.add(endpoint)
+                oneRoadJson
+            },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(listOf("https://a.example/api"), tried.toList())
+        assertEquals(1, result.attempts.size)
+        assertEquals("ok", result.attempts[0].outcome)
+        assertEquals("a.example", result.attempts[0].endpointHost)
+    }
+
+    @Test fun slowAttemptIsHedgedByNextMirror() {
+        // The first mirror hangs; after the hedge delay the second
+        // mirror is asked alongside it and its success wins without
+        // waiting for the first attempt (issue #35).
+        val tried = Collections.synchronizedList(mutableListOf<String>())
+        val startedAtMs = System.currentTimeMillis()
+        val result = OverpassRoads(
+            endpoints = listOf(
+                "https://slow.example/api", "https://fast.example/api",
+                "https://c.example/api",
+            ),
+            queryPoster = { endpoint, _, _ ->
+                tried.add(endpoint)
+                if (endpoint.contains("slow.example")) {
+                    Thread.sleep(2_000)
+                    throw IOException("too late")
+                }
+                oneRoadJson
+            },
+            hedgeDelayMs = 50,
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        val elapsedMs = System.currentTimeMillis() - startedAtMs
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+        assertTrue(elapsedMs < 1_500)
+        assertEquals(
+            listOf("https://slow.example/api", "https://fast.example/api"),
+            tried.toList(),
+        )
+        assertTrue(result.attempts.any { it.outcome == "abandoned" })
+        assertTrue(result.attempts.any { it.outcome == "ok" })
     }
 
     @Test fun defaultEndpointsAreTheCheckedPublicInstances() {

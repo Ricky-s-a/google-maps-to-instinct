@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.garmin.android.connectiq.ConnectIQ
 import com.garmin.android.connectiq.IQApp
 import com.garmin.android.connectiq.IQDevice
@@ -25,6 +26,10 @@ interface GarminRouteSender {
         underlayFailure: String?,
         /** Activity the watch records while navigating (issue #23). */
         activityType: ActivityType,
+        /** Phases measured before sending (issue #35). */
+        priorTimings: List<PhaseTiming> = emptyList(),
+        /** Monotonic start of the whole share, for the total. */
+        shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
         onResult: (String) -> Unit,
     )
 }
@@ -88,8 +93,14 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         val route: Route,
         val encoded: RoutePayload.EncodedTransfer,
         val underlayFailure: String?,
+        val priorTimings: List<PhaseTiming>,
+        val shareStartedAtMs: Long,
         val onResult: (String) -> Unit,
     ) {
+        // Timing marks (issue #35), monotonic milliseconds.
+        val sendCalledAtMs: Long = SystemClock.elapsedRealtime()
+        var firstChunkAtMs: Long = 0L
+        var graceStartedAtMs: Long = 0L
         var connectIQ: ConnectIQ? = null
         var candidates: List<IQDevice> = emptyList()
         var candidateIndex: Int = 0
@@ -108,6 +119,8 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         roads: List<RoadWay>,
         underlayFailure: String?,
         activityType: ActivityType,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
         onResult: (String) -> Unit,
     ) {
         val transfer = try {
@@ -117,6 +130,8 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                 route,
                 RoutePayload.encode(route, simplified, roads, transferId, activityType),
                 underlayFailure,
+                priorTimings,
+                shareStartedAtMs,
                 onResult,
             )
         } catch (e: Exception) {
@@ -440,6 +455,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     sendChunkLocked(transfer, action.index)
                 }
             is TransferSequencer.Action.WaitGrace -> {
+                transfer.graceStartedAtMs = SystemClock.elapsedRealtime()
                 postResult(transfer.onResult, "Confirming with watch...")
                 scheduleTimeoutLocked(transfer, action.delayMs) {
                     executeActionLocked(transfer, transfer.sequencer.onGraceTimeout())
@@ -482,6 +498,9 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         if (budgetAction is TransferSequencer.Action.Fail) {
             executeActionLocked(transfer, budgetAction)
             return
+        }
+        if (transfer.firstChunkAtMs == 0L) {
+            transfer.firstChunkAtMs = SystemClock.elapsedRealtime()
         }
         postResult(
             transfer.onResult,
@@ -587,10 +606,52 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         cancelTimeoutLocked(transfer)
         if (active === transfer) active = null
         shutdownLocked(transfer)
-        postResult(transfer.onResult, message)
+        postResult(transfer.onResult, message + "\n" + timingSummary(transfer))
         // If shutdown does not call back (e.g. init never completed),
         // still start a pending transfer shortly after.
         handler.postDelayed({ synchronized(lock) { startPendingLocked() } }, 1_000)
+    }
+
+    /**
+     * Phase timings for the final status (issue #35): the phases
+     * measured before sending, plus connect (SDK init, device and
+     * app lookup, open prompt), send (first chunk to last mailbox
+     * delivery) and ack wait (grace actually waited; 0 when a
+     * complete ACK finished the transfer early).
+     */
+    private fun timingSummary(transfer: Transfer): String {
+        val nowMs = SystemClock.elapsedRealtime()
+        val phases = transfer.priorTimings.toMutableList()
+        if (transfer.firstChunkAtMs > 0L) {
+            phases.add(
+                PhaseTiming(
+                    "connect",
+                    transfer.firstChunkAtMs - transfer.sendCalledAtMs,
+                ),
+            )
+            val sendEndMs = if (transfer.graceStartedAtMs > 0L) {
+                transfer.graceStartedAtMs
+            } else {
+                nowMs
+            }
+            phases.add(
+                PhaseTiming(
+                    "send (${transfer.encoded.chunks.size} chunks)",
+                    sendEndMs - transfer.firstChunkAtMs,
+                ),
+            )
+            phases.add(
+                PhaseTiming(
+                    "ack wait",
+                    if (transfer.graceStartedAtMs > 0L) {
+                        nowMs - transfer.graceStartedAtMs
+                    } else {
+                        0L
+                    },
+                ),
+            )
+        }
+        return formatTimingSummary(phases, nowMs - transfer.shareStartedAtMs)
     }
 
     private fun startPendingLocked() {

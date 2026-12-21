@@ -206,14 +206,39 @@ class MainActivity : Activity() {
 
     private fun startProcessing(shared: String, activityType: ActivityType) {
         val generation = ++processingGeneration
+        val shareStartedAtMs = SystemClock.elapsedRealtime()
         status.text = "Resolving destination..."
         thread {
             try {
+                // Destination resolution (possibly a short-link
+                // redirect chain) and the current-location fix are
+                // independent; run them in parallel instead of
+                // paying both waits in sequence (issue #35).
+                val resolveStartedAtMs = SystemClock.elapsedRealtime()
+                val originRef = AtomicReference<GeoPoint?>(null)
+                val originError = AtomicReference<Exception?>(null)
+                val originThread = thread {
+                    try {
+                        originRef.set(currentLocation())
+                    } catch (e: Exception) {
+                        originError.set(e)
+                    }
+                }
                 val destination = resolveDestination(shared)
+                originThread.join()
+                originError.get()?.let { throw it }
+                val resolvedDestination = destination
                     ?: error("No coordinates found in shared text")
-                val origin = currentLocation() ?: error("Current location unavailable")
+                val origin = originRef.get()
+                    ?: error("Current location unavailable")
+                val resolveMs =
+                    SystemClock.elapsedRealtime() - resolveStartedAtMs
+
+                val routeStartedAtMs = SystemClock.elapsedRealtime()
                 val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
-                    .fetchRoute(origin, destination)
+                    .fetchRoute(origin, resolvedDestination)
+                val routeMs =
+                    SystemClock.elapsedRealtime() - routeStartedAtMs
                 val simplified = PolylineSimplifier.simplify(route.points)
                 if (generation != processingGeneration) return@thread
                 runOnUiThread {
@@ -226,11 +251,24 @@ class MainActivity : Activity() {
                 // reason travels with the send so the final status can
                 // say why there is no underlay (issue #21).
                 val roadResult = OverpassRoads().fetchRoadsResult(simplified)
+                val roadsLabel = if (roadResult.attempts.size > 1) {
+                    "roads [" + roadResult.attempts.joinToString(", ") {
+                        "${it.endpointHost} ${formatSeconds(it.elapsedMs)} ${it.outcome}"
+                    } + "]"
+                } else {
+                    "roads"
+                }
+                val priorTimings = listOf(
+                    PhaseTiming("resolve", resolveMs),
+                    PhaseTiming("route", routeMs),
+                    PhaseTiming(roadsLabel, roadResult.elapsedMs),
+                )
                 runOnUiThread {
                     if (generation == processingGeneration) {
                         sender.send(
                             route, simplified, roadResult.roads,
                             roadResult.failureReason, activityType,
+                            priorTimings, shareStartedAtMs,
                         ) { message ->
                             if (generation == processingGeneration) {
                                 status.text = message

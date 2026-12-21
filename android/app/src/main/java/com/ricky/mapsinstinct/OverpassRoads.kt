@@ -7,7 +7,10 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.URI
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -49,6 +52,18 @@ data class BoundingBox(
 data class RoadFetchResult(
     val roads: List<RoadWay>,
     val failureReason: String?,
+    /** Per-endpoint attempts, for the timing summary (issue #35). */
+    val attempts: List<RoadAttempt> = emptyList(),
+    /** Wall time of the whole fetch, including hedged attempts. */
+    val elapsedMs: Long = 0L,
+)
+
+/** One Overpass endpoint attempt: host, duration, short outcome. */
+data class RoadAttempt(
+    val endpointHost: String,
+    val elapsedMs: Long,
+    /** "ok", a failure reason, or "abandoned" (a hedge won first). */
+    val outcome: String,
 )
 
 /**
@@ -65,10 +80,13 @@ data class RoadFetchResult(
  * keeping major roads first.
  *
  * Personal-use frequency only; do not hammer the public endpoints.
- * One request per shared destination, retrying against mirror
- * endpoints when an attempt fails (the main instance intermittently
- * answers 502 / times out, and on 2026-12-21 both configured
- * instances were down at once; see issue #21). Attempts share one
+ * Normally one request per shared destination. When an attempt
+ * fails, the next mirror starts at once; when an attempt is merely
+ * slow (still running after [HEDGE_DELAY_MS]), the next mirror
+ * starts alongside it as a hedge, at most [MAX_CONCURRENT_ATTEMPTS]
+ * at a time, and the first success wins (issue #35: sequential
+ * retries made a hanging main instance cost its full timeout
+ * before a healthy mirror was even asked). Attempts share one
  * total time budget so a full outage cannot stall the share flow
  * for minutes.
  */
@@ -81,6 +99,7 @@ class OverpassRoads(
         { endpoint, query, timeoutMs -> postQuery(endpoint, query, timeoutMs) },
     private val totalBudgetMs: Long = TOTAL_BUDGET_MS,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val hedgeDelayMs: Long = HEDGE_DELAY_MS,
 ) {
 
     /** Blocking; call from a background thread. Never throws. */
@@ -88,35 +107,150 @@ class OverpassRoads(
         routePoints: List<GeoPoint>,
         paddingMeters: Double = DEFAULT_PADDING_METERS,
     ): RoadFetchResult {
-        val deadlineMs = nowMs() + totalBudgetMs
+        val startedMs = nowMs()
+        val deadlineMs = startedMs + totalBudgetMs
+        val outcomes = LinkedBlockingQueue<AttemptOutcome>()
+        val attempts = mutableListOf<RoadAttempt>()
+        val running = mutableMapOf<Int, Thread>()
+        var nextIndex = 0
+        var lastStartMs = startedMs
         var lastFailure: String? = null
-        for ((index, endpoint) in endpoints.withIndex()) {
+
+        fun startAttempt(index: Int) {
+            val endpoint = endpoints[index]
             val remainingMs = deadlineMs - nowMs()
-            // Too little budget left for another attempt to be useful;
-            // send the route without an underlay instead of stalling.
-            if (remainingMs < MIN_ATTEMPT_BUDGET_MS) break
-            // Split what is left evenly over the endpoints still to
-            // try: a fast failure (502 in ~1 s) leaves more for the
-            // rest, while four hanging endpoints cost about
-            // totalBudgetMs in all, not four full timeouts.
-            val attemptBudgetMs = minOf(
-                MAX_ATTEMPT_BUDGET_MS,
-                remainingMs / (endpoints.size - index),
-            )
+            // Cap one attempt, but let it use the whole remaining
+            // budget: a hedged mirror may succeed while the first
+            // attempt is still hanging, so splitting the budget
+            // evenly (the old sequential scheme) only starved both.
             // Ask the server to give up around when we do, so an
             // abandoned attempt does not keep a public worker busy.
+            val attemptBudgetMs = minOf(MAX_ATTEMPT_BUDGET_MS, remainingMs)
             val serverTimeoutSeconds =
                 maxOf(1L, (attemptBudgetMs + 999) / 1_000).toInt()
             val query = buildQuery(routePoints, paddingMeters, serverTimeoutSeconds)
-            try {
-                val body = queryPoster(endpoint, query, attemptBudgetMs)
-                return RoadFetchResult(simplifyRoads(parseResponse(body)), null)
-            } catch (e: Exception) {
-                lastFailure = failureReason(e)
+            val attemptStartedMs = nowMs()
+            lastStartMs = attemptStartedMs
+            val thread = Thread {
+                val outcome = try {
+                    val body = queryPoster(endpoint, query, attemptBudgetMs)
+                    AttemptOutcome(
+                        index, endpoint, nowMs() - attemptStartedMs,
+                        simplifyRoads(parseResponse(body)), null,
+                    )
+                } catch (e: Exception) {
+                    AttemptOutcome(
+                        index, endpoint, nowMs() - attemptStartedMs,
+                        null, failureReason(e),
+                    )
+                }
+                outcomes.put(outcome)
             }
+            // Daemon: an abandoned attempt (its hedge won) must not
+            // keep the process alive; its socket timeout ends it.
+            thread.isDaemon = true
+            running[index] = thread
+            thread.start()
         }
-        return RoadFetchResult(emptyList(), lastFailure ?: "Overpass timeout")
+
+        while (true) {
+            val remainingMs = deadlineMs - nowMs()
+            if (running.isEmpty()) {
+                if (nextIndex >= endpoints.size ||
+                    remainingMs < MIN_ATTEMPT_BUDGET_MS
+                ) {
+                    break
+                }
+                startAttempt(nextIndex)
+                nextIndex += 1
+                continue
+            }
+            // Wake up when an attempt finishes, when the next hedge
+            // is due, or when the budget runs out.
+            val hedgeDueInMs = if (nextIndex < endpoints.size &&
+                running.size < MAX_CONCURRENT_ATTEMPTS
+            ) {
+                maxOf(0L, lastStartMs + hedgeDelayMs - nowMs())
+            } else {
+                Long.MAX_VALUE
+            }
+            val waitMs = minOf(remainingMs, hedgeDueInMs)
+            if (waitMs <= 0L) {
+                if (remainingMs <= 0L) break
+                startAttempt(nextIndex)
+                nextIndex += 1
+                continue
+            }
+            val outcome = outcomes.poll(waitMs, TimeUnit.MILLISECONDS)
+            if (outcome == null) {
+                // Hedge delay elapsed with an attempt still running:
+                // ask the next mirror alongside it.
+                if (nextIndex < endpoints.size &&
+                    running.size < MAX_CONCURRENT_ATTEMPTS &&
+                    deadlineMs - nowMs() >= MIN_ATTEMPT_BUDGET_MS
+                ) {
+                    startAttempt(nextIndex)
+                    nextIndex += 1
+                }
+                continue
+            }
+            running.remove(outcome.index)
+            attempts.add(
+                RoadAttempt(
+                    endpointHost(outcome.endpoint),
+                    outcome.elapsedMs,
+                    if (outcome.roads != null) "ok" else outcome.failureReason ?: "error",
+                ),
+            )
+            if (outcome.roads != null) {
+                // First success wins; record still-running hedges as
+                // abandoned so the timing summary shows they ran.
+                for ((index, _) in running) {
+                    attempts.add(
+                        RoadAttempt(
+                            endpointHost(endpoints[index]),
+                            nowMs() - startedMs,
+                            "abandoned",
+                        ),
+                    )
+                }
+                return RoadFetchResult(
+                    outcome.roads, null,
+                    attempts,
+                    nowMs() - startedMs,
+                )
+            }
+            lastFailure = outcome.failureReason
+        }
+        // Budget exhausted or every endpoint failed. Attempts still
+        // running at the deadline count as abandoned.
+        for ((index, _) in running) {
+            attempts.add(
+                RoadAttempt(
+                    endpointHost(endpoints[index]),
+                    nowMs() - startedMs,
+                    "abandoned",
+                ),
+            )
+        }
+        return RoadFetchResult(
+            emptyList(),
+            lastFailure ?: "Overpass timeout",
+            attempts,
+            nowMs() - startedMs,
+        )
     }
+
+    private data class AttemptOutcome(
+        val index: Int,
+        val endpoint: String,
+        val elapsedMs: Long,
+        val roads: List<RoadWay>?,
+        val failureReason: String?,
+    )
+
+    private fun endpointHost(endpoint: String): String =
+        runCatching { URI(endpoint).host }.getOrNull() ?: endpoint
 
     class OverpassHttpException(val statusCode: Int) :
         IOException("Overpass HTTP $statusCode")
@@ -164,11 +298,27 @@ class OverpassRoads(
             "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         )
 
-        /** Overall cap for trying every endpoint, in milliseconds. */
-        const val TOTAL_BUDGET_MS = 40_000L
+        /**
+         * Overall cap for the whole fetch, in milliseconds. Was
+         * 40 s sequential; hedging plus this shorter cap bounds a
+         * full outage at 24 s while a healthy mirror is asked
+         * within [HEDGE_DELAY_MS] of a hanging attempt (issue #35).
+         */
+        const val TOTAL_BUDGET_MS = 24_000L
 
         /** Per-attempt cap; healthy corridor queries answer in ~1-3 s. */
-        const val MAX_ATTEMPT_BUDGET_MS = 15_000L
+        const val MAX_ATTEMPT_BUDGET_MS = 12_000L
+
+        /**
+         * Start the next mirror alongside a still-running attempt
+         * after this long. Healthy queries answer in ~1-3 s, so a
+         * fast success still costs exactly one request; only a
+         * slow/hanging endpoint triggers the extra request.
+         */
+        const val HEDGE_DELAY_MS = 4_000L
+
+        /** Hedging cap, to bound load on the public endpoints. */
+        const val MAX_CONCURRENT_ATTEMPTS = 2
 
         /** Below this, another attempt is not worth starting. */
         const val MIN_ATTEMPT_BUDGET_MS = 2_000L
