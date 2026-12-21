@@ -65,16 +65,22 @@ data class RoadFetchResult(
  * keeping major roads first.
  *
  * Personal-use frequency only; do not hammer the public endpoints.
- * One request per shared destination, with a single retry against a
- * mirror endpoint when the first attempt fails (the main instance
- * intermittently answers 502 / times out; see issue #21).
+ * One request per shared destination, retrying against mirror
+ * endpoints when an attempt fails (the main instance intermittently
+ * answers 502 / times out, and on 2026-12-21 both configured
+ * instances were down at once; see issue #21). Attempts share one
+ * total time budget so a full outage cannot stall the share flow
+ * for minutes.
  */
 class OverpassRoads(
     private val endpoints: List<String> = DEFAULT_ENDPOINTS,
     // Injectable so tests can script endpoint responses (including the
     // XML error pages Overpass serves with HTTP 200) without network.
-    private val queryPoster: (endpoint: String, query: String) -> String =
-        { endpoint, query -> postQuery(endpoint, query) },
+    // The third argument is this attempt's share of the time budget.
+    private val queryPoster: (endpoint: String, query: String, timeoutMs: Long) -> String =
+        { endpoint, query, timeoutMs -> postQuery(endpoint, query, timeoutMs) },
+    private val totalBudgetMs: Long = TOTAL_BUDGET_MS,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
 
     /** Blocking; call from a background thread. Never throws. */
@@ -82,16 +88,34 @@ class OverpassRoads(
         routePoints: List<GeoPoint>,
         paddingMeters: Double = DEFAULT_PADDING_METERS,
     ): RoadFetchResult {
-        val query = buildQuery(routePoints, paddingMeters)
+        val deadlineMs = nowMs() + totalBudgetMs
         var lastFailure: String? = null
-        for (endpoint in endpoints) {
+        for ((index, endpoint) in endpoints.withIndex()) {
+            val remainingMs = deadlineMs - nowMs()
+            // Too little budget left for another attempt to be useful;
+            // send the route without an underlay instead of stalling.
+            if (remainingMs < MIN_ATTEMPT_BUDGET_MS) break
+            // Split what is left evenly over the endpoints still to
+            // try: a fast failure (502 in ~1 s) leaves more for the
+            // rest, while four hanging endpoints cost about
+            // totalBudgetMs in all, not four full timeouts.
+            val attemptBudgetMs = minOf(
+                MAX_ATTEMPT_BUDGET_MS,
+                remainingMs / (endpoints.size - index),
+            )
+            // Ask the server to give up around when we do, so an
+            // abandoned attempt does not keep a public worker busy.
+            val serverTimeoutSeconds =
+                maxOf(1L, (attemptBudgetMs + 999) / 1_000).toInt()
+            val query = buildQuery(routePoints, paddingMeters, serverTimeoutSeconds)
             try {
-                return RoadFetchResult(simplifyRoads(parseResponse(queryPoster(endpoint, query))), null)
+                val body = queryPoster(endpoint, query, attemptBudgetMs)
+                return RoadFetchResult(simplifyRoads(parseResponse(body)), null)
             } catch (e: Exception) {
                 lastFailure = failureReason(e)
             }
         }
-        return RoadFetchResult(emptyList(), lastFailure ?: "unknown error")
+        return RoadFetchResult(emptyList(), lastFailure ?: "Overpass timeout")
     }
 
     class OverpassHttpException(val statusCode: Int) :
@@ -113,10 +137,41 @@ class OverpassRoads(
             "google-maps-to-instinct/0.1 " +
                 "(+https://github.com/Ricky-s-a/google-maps-to-instinct)"
 
+        /**
+         * Public instances with global coverage, tried in order
+         * (OSM wiki "Public Overpass API instances", checked
+         * 2026-12-21). Personal-use frequency only for all of them:
+         * - overpass-api.de: main FOSSGIS instance.
+         * - overpass.private.coffee: formerly overpass.kumi.systems
+         *   (the old hostname points at the same service, so it is
+         *   not a separate candidate); no rate limit published,
+         *   notify before large-scale use.
+         * - overpass.openstreetmap.fr: global data, welcome for any
+         *   purpose up to 1,000 queries/day per project, so revisit
+         *   before any wider distribution.
+         * - maps.mail.ru (VK Maps): no request limits published, but
+         *   listed as temporarily suspended since 2026-03-16 and
+         *   answering 504 when checked, hence last.
+         * Excluded after checking: overpass.nchc.org.tw and
+         * overpass.osm.jp (hostnames do not resolve),
+         * overpass.openstreetmap.ru (timed out, policy unknown),
+         * z/lz4.overpass-api.de (same service as the main instance).
+         */
         val DEFAULT_ENDPOINTS = listOf(
             "https://overpass-api.de/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter",
+            "https://overpass.openstreetmap.fr/api/interpreter",
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         )
+
+        /** Overall cap for trying every endpoint, in milliseconds. */
+        const val TOTAL_BUDGET_MS = 40_000L
+
+        /** Per-attempt cap; healthy corridor queries answer in ~1-3 s. */
+        const val MAX_ATTEMPT_BUDGET_MS = 15_000L
+
+        /** Below this, another attempt is not worth starting. */
+        const val MIN_ATTEMPT_BUDGET_MS = 2_000L
 
         const val DEFAULT_PADDING_METERS = 250.0
 
@@ -239,6 +294,7 @@ class OverpassRoads(
         fun buildQuery(
             routePoints: List<GeoPoint>,
             paddingMeters: Double = DEFAULT_PADDING_METERS,
+            serverTimeoutSeconds: Int = 15,
         ): String {
             val classes = highwayClassesForRouteLength(routeLengthMeters(routePoints))
                 .joinToString("|")
@@ -248,7 +304,7 @@ class OverpassRoads(
                     "(${coord(box.south)},${coord(box.west)}," +
                     "${coord(box.north)},${coord(box.east)});"
             }
-            return "[out:json][timeout:15];($terms);out geom qt;"
+            return "[out:json][timeout:$serverTimeoutSeconds];($terms);out geom qt;"
         }
 
         /**
@@ -265,12 +321,16 @@ class OverpassRoads(
             else -> "unknown error"
         }
 
-        /** Blocking POST of one query; throws on non-200. */
-        private fun postQuery(endpoint: String, query: String): String {
+        /**
+         * Blocking POST of one query; throws on non-200.
+         * [timeoutMs] is this attempt's share of the total budget:
+         * the read timeout takes most of it, connecting a slice.
+         */
+        private fun postQuery(endpoint: String, query: String, timeoutMs: Long): String {
             val conn = URL(endpoint).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 20_000
+            conn.connectTimeout = minOf(5_000L, maxOf(1_000L, timeoutMs / 3)).toInt()
+            conn.readTimeout = timeoutMs.coerceIn(1_000L, Int.MAX_VALUE.toLong()).toInt()
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Accept", "application/json")
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
