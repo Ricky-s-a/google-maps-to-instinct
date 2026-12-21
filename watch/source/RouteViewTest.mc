@@ -245,14 +245,42 @@ function testRecordingIndicatorAndOverlayLayout(
 }
 
 (:test)
-function testBackExitsWhenNotRecording(logger as Test.Logger)
-        as Boolean {
+function testBackOpensExitConfirmationWhenIdle(
+        logger as Test.Logger) as Boolean {
     var view = new RouteView();
-    // No session: Back is not handled, so the system exits the
-    // app exactly as before issue #23, and no overlay is open.
-    var ok = !view.isRecordingActive()
+    // No session: Back opens the exit confirmation instead of
+    // exiting at once, defaulting to Cancel so Enter (SET)
+    // right after a stray Back stays in the app.
+    var opened = !view.isRecordingActive()
         && !view.isOverlayOpen()
-        && !view.onBackButton();
-    logger.debug("back-when-idle ok = " + ok);
+        && view.onBackButton()
+        && view.isExitConfirmOpen()
+        && view.isOverlayOpen()
+        && RouteView.exitConfirmItems().size() == 2
+        && RouteView.exitConfirmItems()[0].equals("Exit")
+        && RouteView.exitConfirmItems()[1].equals("Cancel")
+        && view.exitConfirmIndex()
+            == RouteView.exitConfirmDefaultIndex()
+        && RouteView.exitConfirmItems()[view.exitConfirmIndex()]
+            .equals("Cancel");
+    // Selecting the default (Cancel) closes it and stays.
+    view.overlaySelect();
+    var cancelledBySelect = !view.isExitConfirmOpen()
+        && !view.isOverlayOpen();
+    // Reopen, move to Exit and back to Cancel (wrapping), then
+    // Back itself cancels the confirmation. Exit is never
+    // selected here: it would terminate the test runner.
+    view.onBackButton();
+    view.overlayMove(1);
+    var wrappedToExit = view.exitConfirmIndex() == 0;
+    view.overlayMove(-1);
+    var backToCancel = view.exitConfirmIndex()
+        == RouteView.exitConfirmDefaultIndex();
+    var cancelledByBack = view.onBackButton()
+        && !view.isExitConfirmOpen()
+        && !view.isOverlayOpen();
+    var ok = opened && cancelledBySelect && wrappedToExit
+        && backToCancel && cancelledByBack;
+    logger.debug("exit confirmation ok = " + ok);
     return ok;
 }

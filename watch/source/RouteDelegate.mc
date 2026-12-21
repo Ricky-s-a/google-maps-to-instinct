@@ -12,8 +12,9 @@ import Toybox.WatchUi;
 //   Down    zoom out        pan down        move selection down
 //   Enter   heading-up /    pan right       select item
 //           north-up toggle
-//   Back    exit app        pan left        close menu / cancel
-//                                           confirmation
+//   Back    exit            pan left        close menu / cancel
+//           confirmation                    confirmation
+//           (default Cancel)
 //   Menu (hold Up)
 //           enter pan mode  leave pan mode  (ignored)
 //           (recording active: open the recording menu instead;
@@ -21,10 +22,12 @@ import Toybox.WatchUi;
 //            after 20s idle)
 //
 // Recording starts automatically when a route with an activity
-// type arrives (issue #23). While a recording is active, Back in
-// normal mode opens the save/discard confirmation instead of
-// exiting, so a stray press cannot lose the activity; pause,
-// resume, lap, and finish live in the Menu overlay.
+// type arrives (issue #23). Back in normal mode never exits at
+// once: while a recording is active it opens the save/discard
+// confirmation, so a stray press cannot lose the activity, and
+// while idle it opens an Exit/Cancel confirmation defaulting to
+// Cancel. Pause, resume, lap, and finish live in the Menu
+// overlay.
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
@@ -71,8 +74,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
             _view.panScreen(-1, 0);
             return true;
         }
-        // Handles overlay close/cancel and, while recording, the
-        // finish confirmation; false exits the app as before.
+        // Handles overlay close/cancel and opens the finish
+        // (recording) or exit (idle) confirmation; never exits
+        // at once, so a stray press is harmless.
         return _view.onBackButton();
     }
 

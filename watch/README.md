@@ -34,7 +34,9 @@ While recording, holding Menu opens a menu (Pan / Pause or
 Resume / Lap / Finish; Up/Down move, Enter selects, Back
 closes) instead of entering pan directly, and Back opens the
 Save / Discard / Cancel confirmation instead of exiting, so a
-stray press cannot lose the activity. The timer pauses during
+stray press cannot lose the activity. With no recording active,
+Back likewise opens an Exit / Cancel confirmation defaulting
+to Cancel instead of exiting at once. The timer pauses during
 the confirmation. A route re-sent during an active recording
 only swaps the displayed route; the running session keeps its
 type and timer. Protocol version 1 chunks from an old phone app
