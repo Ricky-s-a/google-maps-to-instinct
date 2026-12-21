@@ -6,12 +6,14 @@ import Toybox.Position;
 import Toybox.System;
 import Toybox.WatchUi;
 
-// Draws the route polyline over a thin road underlay, plus the
+// Draws the route polyline over a thin road underlay, with flag
+// markers at the start (hollow) and goal (filled), plus the
 // current GPS position and heading. Zoom levels are meters across
 // the screen width. Until the first route arrives from the Android
 // companion app (issue #3), a built-in sample route is shown. The
 // top-right circular subdisplay shows the distance to the next
-// turn and the remaining distance to the destination (issue #10).
+// turn (with a direction arrow) and the remaining distance to
+// the destination, marked with a flag (issues #10, #19).
 class RouteView extends WatchUi.View {
     private var _data as RouteData;
     private var _zoomLevels as Array<Float> = zoomLevels();
@@ -225,14 +227,23 @@ class RouteView extends WatchUi.View {
         }
         dc.setPenWidth(1);
 
-        // Destination marker
+        // Start and goal flags, drawn after the route line so
+        // they are not buried under it (issue #19 feedback). The
+        // start flag is hollow and the goal flag filled, so the
+        // two ends are distinguishable on the monochrome screen.
+        // The goal is drawn last so it wins if a loop route puts
+        // both flags on the same spot.
+        var startX = halfWidth
+            + ((_data.routeX(0) - centerX) / metersPerPixel).toNumber();
+        var startY = halfHeight
+            - ((_data.routeY(0) - centerY) / metersPerPixel).toNumber();
+        drawRouteFlag(dc, startX, startY, false, width);
         var destIndex = _data.routePointCount - 1;
         var destX = halfWidth
             + ((_data.routeX(destIndex) - centerX) / metersPerPixel).toNumber();
         var destY = halfHeight
             - ((_data.routeY(destIndex) - centerY) / metersPerPixel).toNumber();
-        dc.drawCircle(destX, destY, 5);
-        dc.fillCircle(destX, destY, 2);
+        drawRouteFlag(dc, destX, destY, true, width);
 
         // Current position + heading arrow, drawn only when it falls
         // inside the visible area (it is off screen when the view is
@@ -285,27 +296,137 @@ class RouteView extends WatchUi.View {
 
         var nextTurnText = "--";
         var remainingText = "--";
+        var nextDirection = 0;
         if (_position != null) {
             var gps = gpsMeters();
             var nextTurn = _turnDetector.nextTurnMeters(gps[0], gps[1]);
             if (nextTurn != null) {
                 nextTurnText = formatDistance(nextTurn);
             }
+            nextDirection = _turnDetector.nextTurnDirection(gps[0], gps[1]);
             remainingText = formatDistance(
                 _turnDetector.remainingMeters(gps[0], gps[1]));
         }
-        // "NEXT" + next-turn distance over a divider, remaining
-        // distance below it. A "GOAL" label does not fit the 62px
-        // circle next to the value (measured 86px in FONT_XTINY),
-        // so the order is the label: next turn on top, remaining
-        // distance at the bottom.
-        dc.drawText(centerX, centerY - 27, Graphics.FONT_XTINY, "NEXT",
+        // Icons instead of text labels (issue #19): a bent arrow
+        // (pointing the way the next turn goes, straight when no
+        // turn remains) over the next-turn distance, and a flag
+        // next to the remaining distance below the divider. Text
+        // labels do not fit: measured in the simulator, values
+        // are up to 45px wide ("9.8km") and FONT_XTINY/FONT_TINY
+        // are both 23px tall on this device, so label rows plus
+        // value rows overflow the 62px circle.
+        drawTurnArrow(dc, centerX, centerY - 29, nextDirection);
+        dc.drawText(centerX, centerY - 18, Graphics.FONT_TINY, nextTurnText,
                     Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(centerX, centerY - 12, Graphics.FONT_TINY, nextTurnText,
-                    Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawLine(centerX - 18, centerY + 8, centerX + 18, centerY + 8);
-        dc.drawText(centerX, centerY + 9, Graphics.FONT_XTINY, remainingText,
-                    Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawLine(centerX - 18, centerY + 4, centerX + 18, centerY + 4);
+        // Center the flag and the remaining distance as one unit
+        // using the measured text width (40px for "990m", 45px
+        // for "9.8km" in FONT_XTINY, measured in the simulator).
+        // The previous fixed flag position sat at the circle
+        // edge and was partly hidden on the real device.
+        var remainingWidth = dc.getTextWidthInPixels(
+            remainingText, Graphics.FONT_XTINY);
+        var layout = subdisplayRemainingLayout(centerX, remainingWidth);
+        drawFlagIcon(dc, layout[0], centerY + 6);
+        dc.drawText(layout[1], centerY + 5, Graphics.FONT_XTINY,
+                    remainingText, Graphics.TEXT_JUSTIFY_LEFT);
+    }
+
+    // Bent navigation arrow, 18px wide and 11px tall with its top
+    // at topY: the stem rises and bends left (-1) or right (1)
+    // with an arrowhead at the tip, matching the turn vibration
+    // direction. Direction 0 (no turn left, or no GPS fix yet)
+    // draws a straight up arrow.
+    private function drawTurnArrow(dc as Graphics.Dc, centerX as Number,
+                                   topY as Number, direction as Number) as Void {
+        dc.setPenWidth(3);
+        if (direction == 0) {
+            dc.drawLine(centerX, topY + 11, centerX, topY + 2);
+            dc.fillPolygon([[centerX - 5, topY + 6], [centerX + 5, topY + 6],
+                            [centerX, topY]]);
+        } else {
+            var stemX = centerX - direction * 7;
+            var tipX = centerX + direction * 9;
+            dc.drawLine(stemX, topY + 11, stemX, topY + 4);
+            dc.drawLine(stemX, topY + 4, tipX - direction * 4, topY + 4);
+            dc.fillPolygon([[tipX, topY + 4],
+                            [tipX - direction * 6, topY],
+                            [tipX - direction * 6, topY + 8]]);
+        }
+        dc.setPenWidth(1);
+    }
+
+    // Destination flag for the subdisplay, 6px wide and 10px
+    // tall with its top-left at (x, y): a pole with a filled
+    // triangular flag. Shrunk from 9x13 so it stays inside the
+    // 62px circle next to a 40-45px wide distance value.
+    private function drawFlagIcon(dc as Graphics.Dc, x as Number,
+                                  y as Number) as Void {
+        dc.setPenWidth(2);
+        dc.drawLine(x, y, x, y + 10);
+        dc.setPenWidth(1);
+        dc.fillPolygon([[x, y], [x + 6, y + 2], [x, y + 5]]);
+    }
+
+    // Layout of the subdisplay lower row: [flagX, textX] for a
+    // 6px flag, a 3px gap, and a distance value textWidth px
+    // wide, centered as a unit on centerX. The flag pole is
+    // clamped to centerX - 25 so it stays inside the 62px
+    // circle (radius 31; the chord at the flag bottom, 16px
+    // below center, is about 53px wide) even for the widest
+    // value, "9.8km" at 45px.
+    static function subdisplayRemainingLayout(centerX as Number,
+                                              textWidth as Number)
+            as Array<Number> {
+        var flagX = centerX - (6 + 3 + textWidth) / 2;
+        if (flagX < centerX - 25) {
+            flagX = centerX - 25;
+        }
+        return [flagX, flagX + 9];
+    }
+
+    // Which way a map flag flies: right (1) normally, left (-1)
+    // near the right screen edge so the flag is not cut off or
+    // hidden under the subdisplay.
+    static function flagDirection(x as Number, width as Number) as Number {
+        return x > width - 18 ? -1 : 1;
+    }
+
+    // Start/goal flag on the map: a 14px pole standing on the
+    // route point with a 10px triangular flag at the top. The
+    // goal flag is filled; the start flag is hollow (white fill
+    // with a black outline, which also knocks out the route
+    // line behind it). Fixed pixel size, so it stays visible at
+    // every zoom level from 200m to 3200m.
+    private function drawRouteFlag(dc as Graphics.Dc, x as Number,
+                                   y as Number, filled as Boolean,
+                                   width as Number) as Void {
+        if (x < -12 || x >= width + 12 || y < -16 || y >= dc.getHeight() + 4) {
+            return;
+        }
+        var direction = flagDirection(x, width);
+        var tipX = x + direction * 10;
+        var triangle = [[x, y - 14], [tipX, y - 11], [x, y - 7]];
+        if (filled) {
+            dc.fillPolygon(triangle);
+        } else {
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+            dc.fillPolygon(triangle);
+            dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x, y - 14, tipX, y - 11);
+            dc.drawLine(tipX, y - 11, x, y - 7);
+        }
+        dc.setPenWidth(2);
+        dc.drawLine(x, y, x, y - 14);
+        dc.setPenWidth(1);
+        if (filled) {
+            dc.fillCircle(x, y, 2);
+        } else {
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+            dc.fillCircle(x, y, 3);
+            dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+            dc.drawCircle(x, y, 3);
+        }
     }
 
     // Compact distance for the 62px subdisplay: whole meters

@@ -219,3 +219,48 @@ function testZoomOutReaches3200AndStops(logger as Test.Logger) as Boolean {
     logger.debug("after zoomIn x6 = " + view.currentZoomMeters());
     return view.currentZoomMeters() == 200.0;
 }
+
+(:test)
+function testNextTurnDirection(logger as Test.Logger) as Boolean {
+    var detector = new TurnDetector(RouteData.sample());
+    // From the start the next turn is the first vertex, a left
+    // turn; standing on it, the next is the second vertex, a
+    // right turn. Past the last turn there is no direction (0,
+    // drawn as a straight arrow in the subdisplay).
+    var fromStart = detector.nextTurnDirection(0.0, 0.0);
+    var fromFirstTurn = detector.nextTurnDirection(126.0, 78.0);
+    var fromGoal = detector.nextTurnDirection(614.0, 646.0);
+    logger.debug("fromStart=" + fromStart + " fromFirstTurn=" + fromFirstTurn
+                 + " fromGoal=" + fromGoal);
+    var straight = new TurnDetector(straightRouteData());
+    return fromStart == -1 && fromFirstTurn == 1 && fromGoal == 0
+        && straight.nextTurnDirection(0.0, 0.0) == 0;
+}
+
+(:test)
+function testSubdisplayRemainingLayout(logger as Test.Logger) as Boolean {
+    // Flag (6px) + gap (3px) + value, centered as a unit on the
+    // 62px circle center (x = 100 here). Value widths measured
+    // in the simulator: "990m" is 40px, "9.8km" is 45px in
+    // FONT_XTINY. The flag pole must stay at or inside
+    // centerX - 25 so it is not hidden by the circle edge.
+    var narrow = RouteView.subdisplayRemainingLayout(100, 20);
+    var typical = RouteView.subdisplayRemainingLayout(100, 40);
+    var widest = RouteView.subdisplayRemainingLayout(100, 45);
+    logger.debug("narrow=" + narrow + " typical=" + typical
+                 + " widest=" + widest);
+    return narrow[0] == 86 && narrow[1] == 95
+        && typical[0] == 76 && typical[1] == 85
+        && widest[0] == 75 && widest[1] == 84
+        && typical[0] >= 75 && widest[0] >= 75;
+}
+
+(:test)
+function testFlagDirectionFlipsNearRightEdge(logger as Test.Logger) as Boolean {
+    // Map flags fly right normally and flip left near the right
+    // edge of the 176px screen so they are not cut off.
+    return RouteView.flagDirection(20, 176) == 1
+        && RouteView.flagDirection(150, 176) == 1
+        && RouteView.flagDirection(170, 176) == -1
+        && RouteView.flagDirection(175, 176) == -1;
+}

@@ -135,6 +135,21 @@ class TurnDetector {
         return null;
     }
 
+    // Direction of the next turn ahead of the position: -1 for
+    // left, 1 for right, 0 when no turn remains. Used by the
+    // subdisplay turn arrow (issue #19); same next-turn selection
+    // as nextTurnMeters().
+    function nextTurnDirection(xMeters as Float, yMeters as Float) as Number {
+        var progress = progressMeters(xMeters, yMeters);
+        for (var i = 0; i < _turnIndices.size(); i += 1) {
+            var turnProgress = _cumulativeMeters[_turnIndices[i]];
+            if (turnProgress > progress + NEXT_TURN_EPSILON_METERS) {
+                return _turnDirections[i];
+            }
+        }
+        return 0;
+    }
+
     // Returns -1 (left), 1 (right) when a new turn alert fires for
     // this position (meters from the route origin), otherwise 0.
     // When several turns trigger at once only the nearest is
