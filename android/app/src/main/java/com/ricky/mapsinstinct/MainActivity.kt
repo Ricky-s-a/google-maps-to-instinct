@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Looper
 import android.os.SystemClock
+import android.util.TypedValue
+import android.view.WindowInsets
 import android.widget.TextView
 import java.net.HttpURLConnection
 import java.net.URL
@@ -38,9 +40,55 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = ConnectIqGarminRouteSender(this)
-        status = TextView(this).apply { textSize = 18f; setPadding(48, 48, 48, 48) }
+        status = TextView(this).apply {
+            textSize = 18f
+            text = "Starting..."
+            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX)
+            // targetSdk 35 enforces edge-to-edge on Android 15+: the content
+            // view is laid out from the top of the screen, behind the status
+            // bar and the framework ActionBar. Without insets padding the
+            // status text is drawn underneath the opaque action bar and the
+            // screen looks blank (seen on a real Pixel 9a, issue #17).
+            setOnApplyWindowInsetsListener { view, insets ->
+                val (insetTop, insetBottom) = systemBarInsets(insets)
+                view.setPadding(
+                    BASE_PADDING_PX,
+                    edgeToEdgePaddingPx(
+                        BASE_PADDING_PX,
+                        insetTop,
+                        actionBarHeightPx(),
+                        Build.VERSION.SDK_INT,
+                    ),
+                    BASE_PADDING_PX,
+                    edgeToEdgePaddingPx(BASE_PADDING_PX, insetBottom, 0, Build.VERSION.SDK_INT),
+                )
+                insets
+            }
+        }
         setContentView(status)
         handleIntent(intent)
+    }
+
+    /** Status/navigation bar insets as (top, bottom) in pixels. */
+    private fun systemBarInsets(insets: WindowInsets): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            bars.top to bars.bottom
+        } else {
+            @Suppress("DEPRECATION")
+            insets.systemWindowInsetTop to insets.systemWindowInsetBottom
+        }
+    }
+
+    private fun actionBarHeightPx(): Int {
+        val value = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.actionBarSize, value, true)) {
+            TypedValue.complexToDimensionPixelSize(value.data, resources.displayMetrics)
+        } else {
+            (56 * resources.displayMetrics.density).toInt()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -278,8 +326,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private companion object {
-        const val REQUEST_LOCATION_PERMISSION = 1
+    companion object {
+        private const val REQUEST_LOCATION_PERMISSION = 1
+        private const val BASE_PADDING_PX = 48
+
+        /**
+         * Top/bottom padding for the status text. On Android 15+ (API 35,
+         * where edge-to-edge is enforced for targetSdk 35) the content sits
+         * behind the system bars and the action bar, so both heights are
+         * added. Below that the system already reserves the space.
+         */
+        internal fun edgeToEdgePaddingPx(
+            basePx: Int,
+            systemBarInsetPx: Int,
+            actionBarHeightPx: Int,
+            sdkInt: Int,
+        ): Int {
+            return if (sdkInt >= 35) {
+                basePx + systemBarInsetPx + actionBarHeightPx
+            } else {
+                basePx
+            }
+        }
         const val FRESH_LOCATION_MAX_AGE_NANOS = 2 * 60 * 1_000_000_000L
         const val FRESH_LOCATION_TIMEOUT_SECONDS = 15L
     }
