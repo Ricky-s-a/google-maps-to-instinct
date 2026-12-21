@@ -1,7 +1,9 @@
+import Toybox.Attention;
 import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Position;
+import Toybox.System;
 import Toybox.WatchUi;
 
 // Prototype: draws a sample route polyline, the current GPS position,
@@ -23,9 +25,11 @@ class RouteView extends WatchUi.View {
     private var _zoomIndex as Number = 1;
     private var _position as Position.Location?;
     private var _heading as Float?;
+    private var _turnDetector as TurnDetector;
 
     function initialize() {
         View.initialize();
+        _turnDetector = new TurnDetector(_route);
     }
 
     function onShow() as Void {
@@ -39,7 +43,37 @@ class RouteView extends WatchUi.View {
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
         _heading = info.heading;
+        if (_position != null) {
+            var degrees = (_position as Position.Location).toDegrees();
+            var direction = _turnDetector.checkPosition(degrees[0].toFloat(),
+                                                        degrees[1].toFloat());
+            if (direction != 0) {
+                vibrateForTurn(direction);
+            }
+        }
         WatchUi.requestUpdate();
+    }
+
+    // Turn alert patterns (issue #4): a left turn is two short
+    // pulses, a right turn is one long pulse, so the direction is
+    // distinguishable without looking at the screen. The println
+    // makes alert firing visible in the simulator console, where
+    // vibration itself cannot be felt.
+    private function vibrateForTurn(direction as Number) as Void {
+        System.println("Turn alert: " + (direction < 0 ? "left" : "right"));
+        if (Attention has :vibrate) {
+            if (direction < 0) {
+                Attention.vibrate([
+                    new Attention.VibeProfile(100, 200),
+                    new Attention.VibeProfile(0, 150),
+                    new Attention.VibeProfile(100, 200)
+                ]);
+            } else {
+                Attention.vibrate([
+                    new Attention.VibeProfile(100, 600)
+                ]);
+            }
+        }
     }
 
     function zoomIn() as Void {

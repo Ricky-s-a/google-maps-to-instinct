@@ -4,6 +4,16 @@ Prototype for issue #1: draws a sample route polyline, the current GPS
 position, and heading on the Instinct 2X (176x176 monochrome).
 Up/down buttons zoom (200m / 400m / 800m / 1600m across the screen).
 
+Turn vibration (issue #4): route vertices where the bearing changes
+by at least 30 degrees (with both adjacent segments at least 20m
+long) count as turns. Coming within 50m of a turn vibrates once:
+two short pulses for a left turn, one long pulse for a right turn.
+The same turn does not vibrate again until you have moved more
+than 100m away from it and come back. Detection lives in
+`source/TurnDetector.mc`; alert firing also prints
+`Turn alert: left/right` to the console, which is how firing is
+confirmed in the simulator (vibration cannot be felt there).
+
 The sample route is hardcoded in `source/RouteView.mc`; it will be
 replaced by coordinates sent from the Android companion app (issue #3).
 
@@ -53,9 +63,27 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 # then launch "Maps Route" from the watch app list.
 ```
 
+## Unit tests
+
+`source/TurnDetectorTest.mc` holds Run No Evil tests for turn
+detection (sample-route turn count, left/right direction,
+alert-once-until-re-armed, straight/gentle/short-segment routes).
+They are excluded from normal builds:
+
+```sh
+monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
+  -y developer_key.der -w -l 2 -t
+# With the simulator running:
+monkeydo bin/route-test.prg instinct2x -t
+```
+
 ## Status
 
-- Code written against Connect IQ SDK 8.4.0 APIs
-- Not yet compiled: device definitions require Garmin developer login,
-  which was not available in the build environment used for this
-  prototype. First build + on-device check is the next step.
+- Builds with Connect IQ SDK 8.4.0 for instinct2x
+  (`monkeyc -w -l 2`; only warning is the pre-existing launcher
+  icon size mismatch).
+- Simulator verified: route line display, zoom in/out
+  (200m-1600m), and the 9 Run No Evil tests above, including a
+  `Turn alert: left` firing through `RouteView.onPosition`.
+- Not yet verified on a real device: actual vibration feel,
+  GPS-driven alerts while walking, and sideload launch.
