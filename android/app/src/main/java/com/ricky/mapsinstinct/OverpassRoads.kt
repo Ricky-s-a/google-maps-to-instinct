@@ -1,5 +1,6 @@
 package com.ricky.mapsinstinct
 
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -39,8 +40,9 @@ data class BoundingBox(
 /**
  * Result of an underlay fetch. [failureReason] is null when the request
  * succeeded (even if zero roads came back, which is a valid answer for
- * e.g. a park), and a short human-readable reason ("timeout",
- * "HTTP 502", "network error") when every endpoint failed. The caller
+ * e.g. a park), and a short human-readable reason ("Overpass timeout",
+ * "Overpass error (HTTP 502)", "network error") when every endpoint
+ * failed. The caller
  * shows it in the status text so a missing underlay is never silent
  * (issue #21).
  */
@@ -69,6 +71,10 @@ data class RoadFetchResult(
  */
 class OverpassRoads(
     private val endpoints: List<String> = DEFAULT_ENDPOINTS,
+    // Injectable so tests can script endpoint responses (including the
+    // XML error pages Overpass serves with HTTP 200) without network.
+    private val queryPoster: (endpoint: String, query: String) -> String =
+        { endpoint, query -> postQuery(endpoint, query) },
 ) {
 
     /** Blocking; call from a background thread. Never throws. */
@@ -80,7 +86,7 @@ class OverpassRoads(
         var lastFailure: String? = null
         for (endpoint in endpoints) {
             try {
-                return RoadFetchResult(simplifyRoads(parseResponse(postQuery(endpoint, query))), null)
+                return RoadFetchResult(simplifyRoads(parseResponse(queryPoster(endpoint, query))), null)
             } catch (e: Exception) {
                 lastFailure = failureReason(e)
             }
@@ -88,28 +94,25 @@ class OverpassRoads(
         return RoadFetchResult(emptyList(), lastFailure ?: "unknown error")
     }
 
-    private fun postQuery(endpoint: String, query: String): String {
-        val conn = URL(endpoint).openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 20_000
-        conn.setRequestProperty("User-Agent", "google-maps-to-instinct/0.1")
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-        conn.doOutput = true
-        try {
-            val body = "data=" + URLEncoder.encode(query, "UTF-8")
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode != 200) throw OverpassHttpException(conn.responseCode)
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     class OverpassHttpException(val statusCode: Int) :
         IOException("Overpass HTTP $statusCode")
 
+    /**
+     * HTTP 200 but not usable JSON. Overpass serves its runtime errors
+     * (query timeout, broken mirror database, ...) as an XML/HTML page
+     * with status 200 even for `[out:json]` queries, and can also embed
+     * a "remark" runtime error in a JSON body. [reason] is the short
+     * status-text classification; the raw body never reaches the UI.
+     */
+    class OverpassResponseException(val reason: String) : IOException(reason)
+
     companion object {
+        // Identifies the app (with a contact/repo URL) as the public
+        // Overpass usage policy asks.
+        const val USER_AGENT =
+            "google-maps-to-instinct/0.1 " +
+                "(+https://github.com/Ricky-s-a/google-maps-to-instinct)"
+
         val DEFAULT_ENDPOINTS = listOf(
             "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
@@ -248,12 +251,58 @@ class OverpassRoads(
             return "[out:json][timeout:15];($terms);out geom qt;"
         }
 
-        /** Short status-text reason for a failed fetch attempt. */
+        /**
+         * Short status-text reason for a failed fetch attempt. Never
+         * the raw exception message: a JSON parse failure on an XML
+         * error page used to surface as "Value <?xml of type
+         * java.lang.String cannot be converted to ..." (issue #21).
+         */
         fun failureReason(error: Exception): String = when (error) {
-            is OverpassHttpException -> "HTTP ${error.statusCode}"
-            is SocketTimeoutException -> "timeout"
+            is OverpassResponseException -> error.reason
+            is OverpassHttpException -> "Overpass error (HTTP ${error.statusCode})"
+            is SocketTimeoutException -> "Overpass timeout"
             is IOException -> "network error"
-            else -> error.message?.take(60) ?: "unknown error"
+            else -> "unknown error"
+        }
+
+        /** Blocking POST of one query; throws on non-200. */
+        private fun postQuery(endpoint: String, query: String): String {
+            val conn = URL(endpoint).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 8_000
+            conn.readTimeout = 20_000
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            conn.doOutput = true
+            try {
+                val body = "data=" + URLEncoder.encode(query, "UTF-8")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val status = conn.responseCode
+                // Drain the body either way; on error it is an XML/HTML
+                // page we classify by status only, never show raw.
+                val stream = if (status == 200) conn.inputStream else conn.errorStream
+                val response = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                if (status != 200) throw OverpassHttpException(status)
+                return response
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        /**
+         * Classifies an Overpass error body (XML/HTML page, or the
+         * "remark" text of a JSON response) into a short reason.
+         */
+        fun responseErrorReason(body: String): String {
+            val text = body.lowercase()
+            return when {
+                "rate_limited" in text || "too many requests" in text ->
+                    "Overpass rate limited"
+                "timed out" in text || "timeout" in text -> "Overpass timeout"
+                "runtime error" in text -> "Overpass server error"
+                else -> "Overpass error"
+            }
         }
 
         /**
@@ -262,7 +311,24 @@ class OverpassRoads(
          * Non-way elements and ways with fewer than 2 usable points are skipped.
          */
         fun parseResponse(json: String): List<RoadWay> {
-            val elements = JSONObject(json).optJSONArray("elements") ?: return emptyList()
+            // Overpass error pages are XML/HTML with HTTP 200, even for
+            // [out:json] queries; treat them as a failed attempt so the
+            // caller retries against the mirror endpoint.
+            if (!json.trimStart().startsWith("{")) {
+                throw OverpassResponseException(responseErrorReason(json))
+            }
+            val root = try {
+                JSONObject(json)
+            } catch (e: JSONException) {
+                throw OverpassResponseException("Overpass error")
+            }
+            // A query that hits the server timeout can still return
+            // JSON, with the failure in "remark" and partial/no data.
+            val remark = root.optString("remark")
+            if (remark.contains("runtime error", ignoreCase = true)) {
+                throw OverpassResponseException(responseErrorReason(remark))
+            }
+            val elements = root.optJSONArray("elements") ?: return emptyList()
             val roads = mutableListOf<RoadWay>()
             for (i in 0 until elements.length()) {
                 val element = elements.optJSONObject(i) ?: continue

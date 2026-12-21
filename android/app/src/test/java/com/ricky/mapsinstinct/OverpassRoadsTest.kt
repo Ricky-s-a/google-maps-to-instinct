@@ -3,6 +3,7 @@ package com.ricky.mapsinstinct
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -85,12 +86,100 @@ class OverpassRoadsTest {
     }
 
     @Test fun failureReasonDistinguishesTimeoutHttpAndNetwork() {
-        assertEquals("timeout", OverpassRoads.failureReason(SocketTimeoutException()))
         assertEquals(
-            "HTTP 502",
+            "Overpass timeout",
+            OverpassRoads.failureReason(SocketTimeoutException()),
+        )
+        assertEquals(
+            "Overpass error (HTTP 502)",
             OverpassRoads.failureReason(OverpassRoads.OverpassHttpException(502)),
         )
         assertEquals("network error", OverpassRoads.failureReason(IOException("boom")))
+        // Raw exception messages never reach the status text: this is
+        // the exact leak from the 2026-12-21 real-device report.
+        assertEquals(
+            "unknown error",
+            OverpassRoads.failureReason(
+                RuntimeException(
+                    "Value <?xml of type java.lang.String cannot be " +
+                        "converted to JSONObject",
+                ),
+            ),
+        )
+    }
+
+    // The XML/HTML error page Overpass mirrors serve with HTTP 200
+    // when their database is broken (seen on the real device and
+    // reproduced against overpass.kumi.systems on 2026-12-21).
+    private val xmlRuntimeError = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"
+            "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+        <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+        <head><title>OSM3S Response</title></head>
+        <body>
+        <p><strong style="color:#FF0000">Error</strong>: runtime error:
+        open64: 2 No such file or directory /opt/osm/db//osm3s_osm_base</p>
+        </body></html>
+    """.trimIndent()
+
+    private val oneRoadJson = """
+        {"version":0.6,"elements":[
+          {"type":"way","id":2,"tags":{"highway":"residential"},
+           "geometry":[{"lat":35.7600,"lon":139.8700},
+                       {"lat":35.7610,"lon":139.8710}]}
+        ]}
+    """.trimIndent()
+
+    @Test fun parseResponseRejectsXmlErrorPage() {
+        try {
+            OverpassRoads.parseResponse(xmlRuntimeError)
+            fail("XML error page must be a failed attempt, not empty roads")
+        } catch (e: OverpassRoads.OverpassResponseException) {
+            assertEquals("Overpass server error", e.reason)
+        }
+    }
+
+    @Test fun parseResponseRejectsRemarkRuntimeError() {
+        // Server-side query timeout: JSON body, failure in "remark".
+        val json = """{"version":0.6,"remark":"runtime error: Query """ +
+            """timed out in \"query\" at line 1 after 15 seconds.","elements":[]}"""
+        try {
+            OverpassRoads.parseResponse(json)
+            fail("remark runtime error must be a failed attempt")
+        } catch (e: OverpassRoads.OverpassResponseException) {
+            assertEquals("Overpass timeout", e.reason)
+        }
+    }
+
+    @Test fun xmlErrorOnFirstEndpointRetriesMirror() {
+        val tried = mutableListOf<String>()
+        val result = OverpassRoads(
+            endpoints = listOf("https://main.example/api", "https://mirror.example/api"),
+            queryPoster = { endpoint, _ ->
+                tried.add(endpoint)
+                if (endpoint.contains("main")) xmlRuntimeError else oneRoadJson
+            },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(
+            listOf("https://main.example/api", "https://mirror.example/api"),
+            tried,
+        )
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+    }
+
+    @Test fun xmlErrorOnEveryEndpointShowsFriendlyReason() {
+        val result = OverpassRoads(
+            endpoints = listOf("https://a.example/api", "https://b.example/api"),
+            queryPoster = { _, _ -> xmlRuntimeError },
+        ).fetchRoadsResult(listOf(GeoPoint(35.76, 139.87), GeoPoint(35.765, 139.875)))
+        assertEquals(emptyList<RoadWay>(), result.roads)
+        assertEquals("Overpass server error", result.failureReason)
+        assertEquals(
+            "no road underlay: Overpass server error",
+            underlayStatus(0, 0, result.failureReason),
+        )
     }
 
     @Test fun fetchFailureIsReportedNotSwallowed() {
@@ -105,8 +194,14 @@ class OverpassRoadsTest {
     @Test fun underlayStatusDistinguishesFetchedEmptyAndFailed() {
         assertEquals("12 roads (340 points)", underlayStatus(12, 340, null))
         assertEquals("no roads found nearby", underlayStatus(0, 0, null))
-        assertEquals("no road underlay: timeout", underlayStatus(0, 0, "timeout"))
-        assertEquals("no road underlay: HTTP 502", underlayStatus(0, 0, "HTTP 502"))
+        assertEquals(
+            "no road underlay: Overpass timeout",
+            underlayStatus(0, 0, "Overpass timeout"),
+        )
+        assertEquals(
+            "no road underlay: Overpass error (HTTP 502)",
+            underlayStatus(0, 0, "Overpass error (HTTP 502)"),
+        )
     }
 
     @Test fun parseResponseReadsWayGeometryAndSkipsOtherElements() {
