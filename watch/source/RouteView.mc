@@ -1,0 +1,165 @@
+import Toybox.Graphics;
+import Toybox.Lang;
+import Toybox.Math;
+import Toybox.Position;
+import Toybox.WatchUi;
+
+// Prototype: draws a sample route polyline, the current GPS position,
+// and heading. Zoom levels are meters across the screen width.
+// The sample route will later be replaced by coordinates sent from
+// the Android companion app (issue #3).
+class RouteView extends WatchUi.View {
+    // Sample route near Kanamachi, Tokyo: [lat, lon] pairs.
+    private var _route as Array<Array<Float>> = [
+        [35.7638, 139.8698],
+        [35.7645, 139.8712],
+        [35.7659, 139.8718],
+        [35.7664, 139.8735],
+        [35.7678, 139.8741],
+        [35.7682, 139.8760],
+        [35.7696, 139.8766]
+    ];
+    private var _zoomLevels as Array<Float> = [200.0, 400.0, 800.0, 1600.0];
+    private var _zoomIndex as Number = 1;
+    private var _position as Position.Location?;
+    private var _heading as Float?;
+
+    function initialize() {
+        View.initialize();
+    }
+
+    function onShow() as Void {
+        Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPosition));
+    }
+
+    function onHide() as Void {
+        Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPosition));
+    }
+
+    function onPosition(info as Position.Info) as Void {
+        _position = info.position;
+        _heading = info.heading;
+        WatchUi.requestUpdate();
+    }
+
+    function zoomIn() as Void {
+        if (_zoomIndex > 0) {
+            _zoomIndex -= 1;
+            WatchUi.requestUpdate();
+        }
+    }
+
+    function zoomOut() as Void {
+        if (_zoomIndex < _zoomLevels.size() - 1) {
+            _zoomIndex += 1;
+            WatchUi.requestUpdate();
+        }
+    }
+
+    // Convert lat/lon to screen coordinates relative to a center point.
+    // Equirectangular approximation, fine at walking scale.
+    private function toScreen(lat as Float, lon as Float, centerLat as Float, centerLon as Float,
+                              metersPerPixel as Float, width as Number, height as Number) as Array<Number> {
+        var metersPerDegLat = 111320.0;
+        var metersPerDegLon = 111320.0 * Math.cos(centerLat * Math.PI / 180.0);
+        var dx = (lon - centerLon) * metersPerDegLon;
+        var dy = (lat - centerLat) * metersPerDegLat;
+        var x = width / 2 + (dx / metersPerPixel).toNumber();
+        var y = height / 2 - (dy / metersPerPixel).toNumber();
+        return [x, y];
+    }
+
+    function onUpdate(dc as Graphics.Dc) as Void {
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.clear();
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+
+        var width = dc.getWidth();
+        var height = dc.getHeight();
+        var metersPerPixel = _zoomLevels[_zoomIndex] / width;
+
+        // Route center (bounding-box midpoint), used as the fallback
+        // center so the line stays on screen when GPS is far away
+        // (e.g. a sideload check away from the sample route).
+        var minLat = _route[0][0];
+        var maxLat = _route[0][0];
+        var minLon = _route[0][1];
+        var maxLon = _route[0][1];
+        for (var j = 1; j < _route.size(); j += 1) {
+            if (_route[j][0] < minLat) { minLat = _route[j][0]; }
+            if (_route[j][0] > maxLat) { maxLat = _route[j][0]; }
+            if (_route[j][1] < minLon) { minLon = _route[j][1]; }
+            if (_route[j][1] > maxLon) { maxLon = _route[j][1]; }
+        }
+        var routeCenterLat = (minLat + maxLat) / 2.0;
+        var routeCenterLon = (minLon + maxLon) / 2.0;
+
+        // Center on the current position, unless it is far from the
+        // route (more than twice the visible width beyond the route
+        // extent), in which case center on the route so the line
+        // does not leave the screen. The route radius term keeps the
+        // view GPS-centered while actually on the route, even at
+        // the closest zoom.
+        var metersPerDegLat = 111320.0;
+        var metersPerDegLon = 111320.0 * Math.cos(routeCenterLat * Math.PI / 180.0);
+        var halfWidthMeters = (maxLon - minLon) / 2.0 * metersPerDegLon;
+        var halfHeightMeters = (maxLat - minLat) / 2.0 * metersPerDegLat;
+        var routeRadiusMeters = Math.sqrt(halfWidthMeters * halfWidthMeters
+                                          + halfHeightMeters * halfHeightMeters);
+        var centerLat = routeCenterLat;
+        var centerLon = routeCenterLon;
+        var gpsLat = 0.0;
+        var gpsLon = 0.0;
+        if (_position != null) {
+            var degrees = (_position as Position.Location).toDegrees();
+            gpsLat = degrees[0].toFloat();
+            gpsLon = degrees[1].toFloat();
+            var dxMeters = (gpsLon - routeCenterLon) * metersPerDegLon;
+            var dyMeters = (gpsLat - routeCenterLat) * metersPerDegLat;
+            var distanceMeters = Math.sqrt(dxMeters * dxMeters + dyMeters * dyMeters);
+            if (distanceMeters <= _zoomLevels[_zoomIndex] * 2.0 + routeRadiusMeters) {
+                centerLat = gpsLat;
+                centerLon = gpsLon;
+            }
+        }
+
+        // Route line
+        dc.setPenWidth(3);
+        for (var i = 1; i < _route.size(); i += 1) {
+            var a = toScreen(_route[i - 1][0], _route[i - 1][1], centerLat, centerLon, metersPerPixel, width, height);
+            var b = toScreen(_route[i][0], _route[i][1], centerLat, centerLon, metersPerPixel, width, height);
+            dc.drawLine(a[0], a[1], b[0], b[1]);
+        }
+        dc.setPenWidth(1);
+
+        // Destination marker
+        var dest = _route[_route.size() - 1];
+        var destPt = toScreen(dest[0], dest[1], centerLat, centerLon, metersPerPixel, width, height);
+        dc.drawCircle(destPt[0], destPt[1], 5);
+        dc.fillCircle(destPt[0], destPt[1], 2);
+
+        // Current position + heading arrow, drawn only when it falls
+        // inside the visible area (it is off screen when the view is
+        // centered on a far-away route).
+        if (_position != null) {
+            var posPt = toScreen(gpsLat, gpsLon, centerLat, centerLon, metersPerPixel, width, height);
+            if (posPt[0] >= 0 && posPt[0] < width && posPt[1] >= 0 && posPt[1] < height) {
+                dc.fillCircle(posPt[0], posPt[1], 4);
+                if (_heading != null) {
+                    var h = _heading as Float;
+                    var tipX = posPt[0] + (Math.sin(h) * 14).toNumber();
+                    var tipY = posPt[1] - (Math.cos(h) * 14).toNumber();
+                    dc.setPenWidth(2);
+                    dc.drawLine(posPt[0], posPt[1], tipX, tipY);
+                    dc.setPenWidth(1);
+                }
+            }
+        } else {
+            dc.drawText(width / 2, 8, Graphics.FONT_XTINY, "GPS...", Graphics.TEXT_JUSTIFY_CENTER);
+        }
+
+        // Zoom scale label
+        var label = _zoomLevels[_zoomIndex].toNumber().toString() + "m";
+        dc.drawText(width / 2, height - 22, Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
+    }
+}
