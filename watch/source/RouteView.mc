@@ -14,7 +14,7 @@ import Toybox.WatchUi;
 // turn and the remaining distance to the destination (issue #10).
 class RouteView extends WatchUi.View {
     private var _data as RouteData;
-    private var _zoomLevels as Array<Float> = [200.0, 400.0, 800.0, 1600.0];
+    private var _zoomLevels as Array<Float> = zoomLevels();
     private var _zoomIndex as Number = 1;
     private var _position as Position.Location?;
     private var _heading as Float?;
@@ -107,6 +107,22 @@ class RouteView extends WatchUi.View {
         }
     }
 
+    // Zoom levels in meters across the screen width (issue #20:
+    // 3200m added so a long route overall shape and the current
+    // position within it can be grasped; road detail is expected
+    // to crush at that scale).
+    static function zoomLevels() as Array<Float> {
+        return [200.0, 400.0, 800.0, 1600.0, 3200.0];
+    }
+
+    function currentZoomMeters() as Float {
+        return _zoomLevels[_zoomIndex];
+    }
+
+    static function zoomLabel(meters as Float) as String {
+        return meters.toNumber().toString() + "m";
+    }
+
     function onUpdate(dc as Graphics.Dc) as Void {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
         dc.clear();
@@ -167,11 +183,18 @@ class RouteView extends WatchUi.View {
                     || (prevX >= width && x >= width)
                     || (prevY < 0 && y < 0)
                     || (prevY >= height && y >= height);
-                if (!offScreen) {
+                // At wide zooms (3200m across 176px) many segments
+                // collapse onto a single pixel; drawing them is
+                // wasted work, and skipping keeps the last drawn
+                // point as the segment start.
+                if (!offScreen && (x != prevX || y != prevY)) {
                     dc.drawLine(prevX, prevY, x, y);
+                    prevX = x;
+                    prevY = y;
+                } else if (offScreen) {
+                    prevX = x;
+                    prevY = y;
                 }
-                prevX = x;
-                prevY = y;
             }
             roadOffset += length * 2;
         }
@@ -191,11 +214,14 @@ class RouteView extends WatchUi.View {
                 || (routePrevX >= width && x >= width)
                 || (routePrevY < 0 && y < 0)
                 || (routePrevY >= height && y >= height);
-            if (!offScreen) {
+            if (!offScreen && (x != routePrevX || y != routePrevY)) {
                 dc.drawLine(routePrevX, routePrevY, x, y);
+                routePrevX = x;
+                routePrevY = y;
+            } else if (offScreen) {
+                routePrevX = x;
+                routePrevY = y;
             }
-            routePrevX = x;
-            routePrevY = y;
         }
         dc.setPenWidth(1);
 
@@ -230,7 +256,7 @@ class RouteView extends WatchUi.View {
         }
 
         // Zoom scale label
-        var label = _zoomLevels[_zoomIndex].toNumber().toString() + "m";
+        var label = zoomLabel(_zoomLevels[_zoomIndex]);
         dc.drawText(width / 2, height - 22, Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
 
         drawSubdisplay(dc);
