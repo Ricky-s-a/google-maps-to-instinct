@@ -27,7 +27,17 @@ class RouteReceiverCollector {
 function ackEquals(ack as Array<Number>, transferId as Number,
                    chunkIndex as Number, nextExpected as Number,
                    complete as Number) as Boolean {
-    return ack.size() == 5 && ack[0] == 1 && ack[1] == transferId
+    return ackEqualsVersion(ack, 1, transferId, chunkIndex,
+                            nextExpected, complete);
+}
+
+function ackEqualsVersion(ack as Array<Number>, version as Number,
+                          transferId as Number,
+                          chunkIndex as Number,
+                          nextExpected as Number,
+                          complete as Number) as Boolean {
+    return ack.size() == 5 && ack[0] == version
+        && ack[1] == transferId
         && ack[2] == chunkIndex && ack[3] == nextExpected
         && ack[4] == complete;
 }
@@ -64,6 +74,25 @@ function chunkOf(stream as Array<Number>, transferId as Number,
     return chunk;
 }
 
+// Protocol version 2 chunk: 6-int header with the activity code
+// (issue #23) before the stream ints.
+function chunkOfV2(stream as Array<Number>, transferId as Number,
+                   chunkIndex as Number, activityCode as Number)
+        as Array<Number> {
+    var totalChunks = (stream.size() + 239) / 240;
+    var from = chunkIndex * 240;
+    var to = from + 240;
+    if (to > stream.size()) {
+        to = stream.size();
+    }
+    var chunk = [2, transferId, chunkIndex, totalChunks,
+                 stream.size(), activityCode];
+    for (var i = from; i < to; i += 1) {
+        chunk.add(stream[i]);
+    }
+    return chunk;
+}
+
 (:test)
 function testSingleChunkRouteReceived(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
@@ -76,6 +105,8 @@ function testSingleChunkRouteReceived(logger as Test.Logger) as Boolean {
     return collector.routes.size() == 1
         && collector.routes[0].routePointCount == 7
         && collector.routes[0].roadCount == 10
+        // Version 1 chunk: no activity code, no recording.
+        && collector.routes[0].activityCode == 0
         && ackEquals(collector.lastAck(), 42, 0, 1, 1);
 }
 
@@ -138,7 +169,7 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
                                      collector.method(:onRoute));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
-    receiver.handleMessage([2, 1, 0, 1, 10, 1, 2, 3, 4, 5]);
+    receiver.handleMessage([3, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
     receiver.handleMessage([1, 1, 0]);
     return collector.acks.size() == 0 && collector.routes.size() == 0;
 }
@@ -156,4 +187,57 @@ function testNewTransferReplacesUnfinished(logger as Test.Logger) as Boolean {
     return collector.routes.size() == 1
         && collector.routes[0].routePointCount == 7
         && ackEquals(collector.lastAck(), 21, 0, 1, 1);
+}
+
+(:test)
+function testVersion2ChunkCarriesActivityCode(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = twoChunkStream();
+    // Activity code 4 = hike, present in both chunk headers.
+    receiver.handleMessage(chunkOfV2(stream, 31, 0, 4));
+    var firstAckOk = ackEqualsVersion(collector.lastAck(), 2, 31,
+                                      0, 1, 0);
+    receiver.handleMessage(chunkOfV2(stream, 31, 1, 4));
+    var doneOk = collector.routes.size() == 1
+        && collector.routes[0].activityCode == 4
+        && ackEqualsVersion(collector.lastAck(), 2, 31, 1, 2, 1);
+    // Duplicate after completion still acknowledges as version 2.
+    receiver.handleMessage(chunkOfV2(stream, 31, 1, 4));
+    logger.debug("v2 activity code routes="
+                 + collector.routes.size());
+    return firstAckOk && doneOk
+        && ackEqualsVersion(collector.lastAck(), 2, 31, 1, 2, 1)
+        && collector.routes.size() == 1;
+}
+
+(:test)
+function testVersion2UnknownActivityCodeDegradesToNone(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    // A newer phone app may send codes this watch does not know:
+    // keep the route, record nothing.
+    var stream = RouteData.sample().stream;
+    receiver.handleMessage(chunkOfV2(stream, 32, 0, 99));
+    logger.debug("unknown code routes=" + collector.routes.size());
+    return collector.routes.size() == 1
+        && collector.routes[0].activityCode == 0
+        && ackEqualsVersion(collector.lastAck(), 2, 32, 0, 1, 1);
+}
+
+(:test)
+function testVersion2NoRecordingCode(logger as Test.Logger)
+        as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = RouteData.sample().stream;
+    receiver.handleMessage(chunkOfV2(stream, 33, 0, 0));
+    return collector.routes.size() == 1
+        && collector.routes[0].activityCode == 0
+        && ackEqualsVersion(collector.lastAck(), 2, 33, 0, 1, 1);
 }
