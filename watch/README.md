@@ -5,10 +5,13 @@ with flag markers at the start (hollow) and goal (filled), plus
 the current GPS position and heading, on the Instinct 2X
 (176x176 monochrome). Up/down buttons zoom
 (200m / 400m / 800m / 1600m / 3200m across the screen).
-Enter toggles heading-up (map rotates so the smoothed GPS
-heading points up, with a north indicator top-left) and
-north-up (issue #22); GPS heading below 0.5 m/s is ignored so
-the map does not wander while standing still. Holding Menu
+Enter toggles heading-up (map rotates so the smoothed heading
+points up, with a north indicator badge top-left) and
+north-up (issue #22). The heading comes from GPS at 0.5 m/s
+and above and from the compass below that, so the map still
+rotates while standing still at a corner; compass jitter is
+held back by a small deadband, and source switches turn the
+map over a few updates instead of snapping. Holding Menu
 (Up) enters pan mode (issue #28): Up/Down/Enter/Back pan the
 view up/down/right/left in screen direction by a quarter of
 the visible width per press, with a center cross and a PAN

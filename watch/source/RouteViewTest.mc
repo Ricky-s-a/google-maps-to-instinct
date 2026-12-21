@@ -90,3 +90,72 @@ function testHeadingUpToggle(logger as Test.Logger) as Boolean {
     view.toggleHeadingUp();
     return !before && after && !view.isHeadingUp();
 }
+
+(:test)
+function testHeadingSourceSwitching(logger as Test.Logger) as Boolean {
+    // Moving: GPS wins, compass is the fallback.
+    // Standing still: compass only, never the wandering GPS
+    // heading, and nothing when the compass has no reading.
+    // Speed unknown (before the first fix): compass first.
+    var ok = RouteView.headingSource(1.2, true, true) == 1
+        && RouteView.headingSource(1.2, false, true) == 2
+        && RouteView.headingSource(1.2, false, false) == 0
+        && RouteView.headingSource(0.0, true, true) == 2
+        && RouteView.headingSource(0.49, true, false) == 0
+        && RouteView.headingSource(null, true, true) == 2
+        && RouteView.headingSource(null, true, false) == 1
+        && RouteView.headingSource(null, false, false) == 0;
+    logger.debug("heading source switching ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testSmoothHeadingCapped(logger as Test.Logger) as Boolean {
+    var deg = Math.PI / 180.0;
+    // A 180-degree source-switch jump is capped at 25 degrees
+    // per update instead of snapping halfway around.
+    var capped = RouteView.smoothHeadingCapped(0.0, Math.PI, 0.4,
+                                               25.0 * deg);
+    // A small correction passes through uncapped.
+    var small = RouteView.smoothHeadingCapped(0.0, 10.0 * deg, 0.4,
+                                              25.0 * deg);
+    logger.debug("capped = " + (capped / deg)
+                 + " small = " + (small / deg));
+    return approx(capped, 25.0 * deg) && approx(small, 4.0 * deg);
+}
+
+(:test)
+function testHeadingDeadband(logger as Test.Logger) as Boolean {
+    var deg = Math.PI / 180.0;
+    // Compass jitter within the 2-degree deadband is ignored,
+    // a real turn past it applies, including across north.
+    return !RouteView.shouldApplyHeading(0.0, 1.5 * deg, 2.0 * deg)
+        && RouteView.shouldApplyHeading(0.0, 3.0 * deg, 2.0 * deg)
+        && RouteView.shouldApplyHeading(-1.0 * deg, 2.0 * deg,
+                                        2.0 * deg)
+        && !RouteView.shouldApplyHeading(10.0 * deg, 10.0 * deg, 0.0);
+}
+
+(:test)
+function testNorthIndicatorLayoutInsideScreen(logger as Test.Logger)
+        as Boolean {
+    // The badge center is fixed and the arrow tip stays on the
+    // 28px badge rim for every map heading, so the "N" and the
+    // arrow never clip at the top-left screen edge.
+    var deg = Math.PI / 180.0;
+    for (var a = 0; a < 360; a += 15) {
+        var layout = RouteView.northIndicatorLayout(a * deg);
+        if (layout[0] != 28 || layout[1] != 28
+                || layout[2] < 15 || layout[2] > 41
+                || layout[3] < 15 || layout[3] > 41) {
+            logger.debug("layout out of bounds at " + a + ": " + layout);
+            return false;
+        }
+    }
+    // Heading north: north points up. Heading east: north is
+    // to the left.
+    var north = RouteView.northIndicatorLayout(0.0);
+    var east = RouteView.northIndicatorLayout(Math.PI / 2.0);
+    return north[2] == 28 && north[3] == 15
+        && east[2] == 15 && east[3] == 28;
+}

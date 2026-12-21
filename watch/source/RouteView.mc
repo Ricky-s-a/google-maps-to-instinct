@@ -3,6 +3,7 @@ import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Position;
+import Toybox.Sensor;
 import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
@@ -23,11 +24,17 @@ class RouteView extends WatchUi.View {
     private var _heading as Float?;
     private var _turnDetector as TurnDetector;
     // Heading-up (issue #22): when on, the map rotates so the
-    // smoothed GPS heading points up. North-up is the default so
-    // the familiar orientation is one Enter press away either way.
+    // smoothed heading points up. The heading comes from GPS
+    // while moving and from the compass while standing still
+    // (real-device feedback: rotation matters most when stopped
+    // at a corner deciding which way to turn). North-up is the
+    // default so the familiar orientation is one Enter press
+    // away either way.
     private var _headingUp as Boolean = false;
     private var _mapHeading as Float = 0.0;
     private var _hasMapHeading as Boolean = false;
+    private var _speed as Float?;
+    private var _compassHeading as Float?;
     // Pan (issue #28): world-meter offset added to the view
     // center while panning, so the route ahead can be inspected.
     // Exiting pan mode (Menu hold again, or 20s without a press)
@@ -56,30 +63,85 @@ class RouteView extends WatchUi.View {
 
     function onShow() as Void {
         Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPosition));
+        // Compass heading for standing-still rotation. Sensor
+        // events arrive about once a second.
+        Sensor.enableSensorEvents(method(:onSensor));
     }
 
     function onHide() as Void {
         Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPosition));
+        Sensor.enableSensorEvents(null);
         stopPanTimer();
+    }
+
+    function onSensor(info as Sensor.Info) as Void {
+        if (info.heading == null) {
+            return;
+        }
+        _compassHeading = info.heading;
+        if (headingSource(_speed, false, true) == 2
+                && applyHeading(info.heading as Float, 0.4, 0.035)) {
+            WatchUi.requestUpdate();
+        }
+    }
+
+    // Which heading drives the map: 0 = none (keep the last
+    // heading), 1 = GPS, 2 = compass. GPS heading is only
+    // meaningful while moving, so at walking speed and above it
+    // wins; below that the compass takes over so the map still
+    // rotates while standing still. With no compass reading at
+    // low speed the heading stays fixed instead of chasing the
+    // wandering GPS heading. Before the first speed reading the
+    // compass wins when available, with GPS as the fallback.
+    static function headingSource(speed as Float?,
+                                  hasGpsHeading as Boolean,
+                                  hasCompassHeading as Boolean)
+            as Number {
+        if (speed != null && (speed as Float) >= 0.5) {
+            return hasGpsHeading ? 1 : (hasCompassHeading ? 2 : 0);
+        }
+        if (speed != null) {
+            return hasCompassHeading ? 2 : 0;
+        }
+        return hasCompassHeading ? 2 : (hasGpsHeading ? 1 : 0);
+    }
+
+    // Feeds one heading reading into the smoothed map heading.
+    // The deadband ignores compass jitter of a couple of
+    // degrees, and the per-update step cap keeps a source
+    // switch (GPS <-> compass) or a magnetometer jump from
+    // snapping the map around in one frame. Returns whether
+    // the map heading actually moved.
+    private function applyHeading(nextHeading as Float, alpha as Float,
+                                  deadband as Float) as Boolean {
+        _heading = nextHeading;
+        if (!_hasMapHeading) {
+            _mapHeading = normalizeAngle(nextHeading);
+            _hasMapHeading = true;
+            return true;
+        }
+        if (!shouldApplyHeading(_mapHeading, nextHeading, deadband)) {
+            return false;
+        }
+        _mapHeading = smoothHeadingCapped(_mapHeading, nextHeading,
+                                          alpha, 0.44);
+        return true;
+    }
+
+    static function shouldApplyHeading(previous as Float, next as Float,
+                                       deadband as Float) as Boolean {
+        return normalizeAngle(next - previous).abs() > deadband;
     }
 
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
-        // GPS heading is only meaningful while moving; below
-        // walking speed it wanders, so keep the last heading
-        // (and the smoothed map heading) instead of chasing it.
-        // A null speed is treated as moving, matching the
-        // previous always-update behavior.
-        var moving = info.speed == null || (info.speed as Float) >= 0.5;
-        if (info.heading != null && moving) {
-            _heading = info.heading;
-            if (_hasMapHeading) {
-                _mapHeading = smoothHeading(_mapHeading,
-                                            info.heading as Float, 0.35);
-            } else {
-                _mapHeading = normalizeAngle(info.heading as Float);
-                _hasMapHeading = true;
-            }
+        _speed = info.speed;
+        var source = headingSource(_speed, info.heading != null,
+                                   _compassHeading != null);
+        if (source == 1) {
+            applyHeading(info.heading as Float, 0.35, 0.0);
+        } else if (source == 2) {
+            applyHeading(_compassHeading as Float, 0.4, 0.035);
         }
         if (_position != null) {
             var gps = gpsMeters();
@@ -248,6 +310,38 @@ class RouteView extends WatchUi.View {
                               + normalizeAngle(next - previous) * alpha);
     }
 
+    // smoothHeading with the rotation per update capped at
+    // maxStep radians (about 25 degrees), so switching heading
+    // source or a compass jump turns the map over a few updates
+    // instead of snapping.
+    static function smoothHeadingCapped(previous as Float, next as Float,
+                                        alpha as Float,
+                                        maxStep as Float) as Float {
+        var step = normalizeAngle(next - previous) * alpha;
+        if (step > maxStep) {
+            step = maxStep;
+        } else if (step < -maxStep) {
+            step = -maxStep;
+        }
+        return normalizeAngle(previous + step);
+    }
+
+    // North indicator badge layout: [centerX, centerY, tipX,
+    // tipY]. The badge is a 28px circle centered at (28, 28),
+    // clear of the cut-off top-left corner, with the "N" in
+    // the middle and the arrow tip on the rim pointing toward
+    // north on the rotated map. The previous layout put the
+    // "N" beyond a 10px arrow from (16, 16), which clipped at
+    // the screen edge on the real device.
+    static function northIndicatorLayout(mapHeading as Float)
+            as Array<Number> {
+        var centerX = 28;
+        var centerY = 28;
+        var tipX = centerX + (-Math.sin(mapHeading) * 13).toNumber();
+        var tipY = centerY + (-Math.cos(mapHeading) * 13).toNumber();
+        return [centerX, centerY, tipX, tipY];
+    }
+
     // World offset (meters east/north of the view center) to
     // screen offset in meters (right/down), for a map rotated so
     // headingRad points up. Heading 0 is north-up: east is right,
@@ -315,8 +409,9 @@ class RouteView extends WatchUi.View {
         }
         // One rotation for roads, route, flags and the position
         // marker (issues #22, #28): heading-up rotates by the
-        // smoothed GPS heading, north-up is heading 0, and pan
-        // only shifts the center above. The subdisplay is drawn
+        // smoothed heading (GPS while moving, compass while
+        // standing still), north-up is heading 0, and pan only
+        // shifts the center above. The subdisplay is drawn
         // unrotated at the end.
         var mapHeading = _headingUp ? _mapHeading : 0.0;
         var cosH = Math.cos(mapHeading);
@@ -454,16 +549,38 @@ class RouteView extends WatchUi.View {
                     Graphics.TEXT_JUSTIFY_LEFT);
 
         if (_headingUp) {
-            // North indicator, top left (the subdisplay owns the
-            // top right): an arrow pointing toward north on the
-            // rotated map, so orientation is never lost.
-            var northX = 16 + (-sinH * 10).toNumber();
-            var northY = 16 + (-cosH * 10).toNumber();
+            // North indicator badge, top left (the subdisplay
+            // owns the top right): a white circle with "N" in
+            // the middle and an arrow on the rim pointing toward
+            // north on the rotated map, so orientation is never
+            // lost and nothing clips at the screen edge.
+            var layout = northIndicatorLayout(mapHeading);
+            var badgeX = layout[0];
+            var badgeY = layout[1];
+            var tipX = layout[2];
+            var tipY = layout[3];
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+            dc.fillCircle(badgeX, badgeY, 14);
+            dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+            dc.drawCircle(badgeX, badgeY, 14);
+            // Arrow from just outside the "N" to the rim, with a
+            // small filled head at the tip.
+            var dirX = -sinH;
+            var dirY = -cosH;
             dc.setPenWidth(2);
-            dc.drawLine(16, 16, northX, northY);
+            dc.drawLine(badgeX + (dirX * 7).toNumber(),
+                        badgeY + (dirY * 7).toNumber(), tipX, tipY);
             dc.setPenWidth(1);
-            dc.drawText(northX, northY - 8, Graphics.FONT_XTINY, "N",
-                        Graphics.TEXT_JUSTIFY_CENTER);
+            dc.fillPolygon([
+                [tipX, tipY],
+                [tipX + (-dirX * 5 - dirY * 3).toNumber(),
+                 tipY + (-dirY * 5 + dirX * 3).toNumber()],
+                [tipX + (-dirX * 5 + dirY * 3).toNumber(),
+                 tipY + (-dirY * 5 - dirX * 3).toNumber()]
+            ]);
+            dc.drawText(badgeX, badgeY, Graphics.FONT_XTINY, "N",
+                        Graphics.TEXT_JUSTIFY_CENTER
+                        | Graphics.TEXT_JUSTIFY_VCENTER);
         }
 
         if (_panMode) {
