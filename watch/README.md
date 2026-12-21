@@ -7,6 +7,12 @@ Up/down buttons zoom (200m / 400m / 800m / 1600m across the screen).
 The sample route is hardcoded in `source/RouteView.mc`; it will be
 replaced by coordinates sent from the Android companion app (issue #3).
 
+Note: if GPS puts you far from the sample route (more than twice the
+visible width beyond the route), the view centers on the route
+instead of your position, so a sideload check away from Kanamachi
+still shows the line; the position marker only appears when it falls
+inside the visible area.
+
 ## Build
 
 Requirements: JDK 17+, Connect IQ SDK, a developer signing key, and

@@ -78,13 +78,49 @@ class RouteView extends WatchUi.View {
         var height = dc.getHeight();
         var metersPerPixel = _zoomLevels[_zoomIndex] / width;
 
-        // Center on current position when available, else route start.
-        var centerLat = _route[0][0];
-        var centerLon = _route[0][1];
+        // Route center (bounding-box midpoint), used as the fallback
+        // center so the line stays on screen when GPS is far away
+        // (e.g. a sideload check away from the sample route).
+        var minLat = _route[0][0];
+        var maxLat = _route[0][0];
+        var minLon = _route[0][1];
+        var maxLon = _route[0][1];
+        for (var j = 1; j < _route.size(); j += 1) {
+            if (_route[j][0] < minLat) { minLat = _route[j][0]; }
+            if (_route[j][0] > maxLat) { maxLat = _route[j][0]; }
+            if (_route[j][1] < minLon) { minLon = _route[j][1]; }
+            if (_route[j][1] > maxLon) { maxLon = _route[j][1]; }
+        }
+        var routeCenterLat = (minLat + maxLat) / 2.0;
+        var routeCenterLon = (minLon + maxLon) / 2.0;
+
+        // Center on the current position, unless it is far from the
+        // route (more than twice the visible width beyond the route
+        // extent), in which case center on the route so the line
+        // does not leave the screen. The route radius term keeps the
+        // view GPS-centered while actually on the route, even at
+        // the closest zoom.
+        var metersPerDegLat = 111320.0;
+        var metersPerDegLon = 111320.0 * Math.cos(routeCenterLat * Math.PI / 180.0);
+        var halfWidthMeters = (maxLon - minLon) / 2.0 * metersPerDegLon;
+        var halfHeightMeters = (maxLat - minLat) / 2.0 * metersPerDegLat;
+        var routeRadiusMeters = Math.sqrt(halfWidthMeters * halfWidthMeters
+                                          + halfHeightMeters * halfHeightMeters);
+        var centerLat = routeCenterLat;
+        var centerLon = routeCenterLon;
+        var gpsLat = 0.0;
+        var gpsLon = 0.0;
         if (_position != null) {
             var degrees = (_position as Position.Location).toDegrees();
-            centerLat = degrees[0].toFloat();
-            centerLon = degrees[1].toFloat();
+            gpsLat = degrees[0].toFloat();
+            gpsLon = degrees[1].toFloat();
+            var dxMeters = (gpsLon - routeCenterLon) * metersPerDegLon;
+            var dyMeters = (gpsLat - routeCenterLat) * metersPerDegLat;
+            var distanceMeters = Math.sqrt(dxMeters * dxMeters + dyMeters * dyMeters);
+            if (distanceMeters <= _zoomLevels[_zoomIndex] * 2.0 + routeRadiusMeters) {
+                centerLat = gpsLat;
+                centerLon = gpsLon;
+            }
         }
 
         // Route line
@@ -102,18 +138,21 @@ class RouteView extends WatchUi.View {
         dc.drawCircle(destPt[0], destPt[1], 5);
         dc.fillCircle(destPt[0], destPt[1], 2);
 
-        // Current position + heading arrow
+        // Current position + heading arrow, drawn only when it falls
+        // inside the visible area (it is off screen when the view is
+        // centered on a far-away route).
         if (_position != null) {
-            var cx = width / 2;
-            var cy = height / 2;
-            dc.fillCircle(cx, cy, 4);
-            if (_heading != null) {
-                var h = _heading as Float;
-                var tipX = cx + (Math.sin(h) * 14).toNumber();
-                var tipY = cy - (Math.cos(h) * 14).toNumber();
-                dc.setPenWidth(2);
-                dc.drawLine(cx, cy, tipX, tipY);
-                dc.setPenWidth(1);
+            var posPt = toScreen(gpsLat, gpsLon, centerLat, centerLon, metersPerPixel, width, height);
+            if (posPt[0] >= 0 && posPt[0] < width && posPt[1] >= 0 && posPt[1] < height) {
+                dc.fillCircle(posPt[0], posPt[1], 4);
+                if (_heading != null) {
+                    var h = _heading as Float;
+                    var tipX = posPt[0] + (Math.sin(h) * 14).toNumber();
+                    var tipY = posPt[1] - (Math.cos(h) * 14).toNumber();
+                    dc.setPenWidth(2);
+                    dc.drawLine(posPt[0], posPt[1], tipX, tipY);
+                    dc.setPenWidth(1);
+                }
             }
         } else {
             dc.drawText(width / 2, 8, Graphics.FONT_XTINY, "GPS...", Graphics.TEXT_JUSTIFY_CENTER);
