@@ -27,13 +27,19 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
-    private val sender: GarminRouteSender = StubGarminRouteSender()
+    // Created in onCreate: the activity is not attached yet during
+    // field initialization, so applicationContext is unavailable.
+    private lateinit var sender: ConnectIqGarminRouteSender
+
+    /** Incremented per share so stale background work cannot send. */
+    @Volatile private var processingGeneration = 0
 
     /** Shared text waiting for the location-permission result, if any. */
     private var pendingSharedText: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        sender = ConnectIqGarminRouteSender(this)
         status = TextView(this).apply {
             textSize = 18f
             text = "Starting..."
@@ -132,23 +138,48 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onDestroy() {
+        processingGeneration += 1
+        if (::sender.isInitialized) sender.cancel()
+        super.onDestroy()
+    }
+
     private fun startProcessing(shared: String) {
+        val generation = ++processingGeneration
         status.text = "Resolving destination..."
         thread {
             try {
                 val destination = resolveDestination(shared)
                     ?: error("No coordinates found in shared text")
                 val origin = currentLocation() ?: error("Current location unavailable")
-                val route = OsrmRouter().fetchRoute(origin, destination)
+                val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                    .fetchRoute(origin, destination)
                 val simplified = PolylineSimplifier.simplify(route.points)
-                runOnUiThread { status.text = "Fetching surrounding roads..." }
+                if (generation != processingGeneration) return@thread
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text = "Fetching surrounding roads..."
+                    }
+                }
                 // The underlay is best-effort: a slow or failing Overpass
                 // request must not lose the route itself.
                 val roads = runCatching { OverpassRoads().fetchRoads(simplified) }
                     .getOrDefault(emptyList())
-                runOnUiThread { sender.send(route, simplified, roads) { status.text = it } }
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        sender.send(route, simplified, roads) { message ->
+                            if (generation == processingGeneration) {
+                                status.text = message
+                            }
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                runOnUiThread { status.text = "Error: ${e.message}" }
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
             }
         }
     }

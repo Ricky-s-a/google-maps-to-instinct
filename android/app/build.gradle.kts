@@ -1,3 +1,14 @@
+import java.security.MessageDigest
+import java.util.Properties
+
+// API keys live in android/secrets.properties (gitignored, never commit).
+// Copy secrets.properties.example and fill in your own key.
+val secrets = Properties().apply {
+    val file = rootProject.file("secrets.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+val googleRoutesApiKey = secrets.getProperty("GOOGLE_ROUTES_API_KEY", "")
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -11,18 +22,38 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "GOOGLE_ROUTES_API_KEY", "\"$googleRoutesApiKey\"")
     }
     buildTypes { release { isMinifyEnabled = false } }
+    buildFeatures { buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    // Connect IQ Mobile SDK for Android is intentionally not declared yet:
-    // the sender is still a stub (see GarminRouteSender), and the @aar
-    // notation does not resolve the SDK's transitive dependencies. Re-add
-    // com.garmin.connectiq:ciq-companion-app-sdk when wiring the sender,
-    // and verify its transitive dependencies then.
+    // Connect IQ Mobile SDK for Android. The @aar notation is Garmin's
+    // documented form; the AAR declares no transitive runtime
+    // dependencies (verified via the debugRuntimeClasspath report).
+    implementation("com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar")
     testImplementation("junit:junit:4.13.2")
     // Real org.json for unit tests; the android.jar stub throws "Stub!".
     testImplementation("org.json:json:20240303")
 }
+
+// Re-generate BuildConfig when the (gitignored) secrets file appears or
+// changes, so adding an API key after a key-less build takes effect
+// without a manual clean.
+val secretsFile = rootProject.file("secrets.properties")
+tasks.matching { it.name.startsWith("generate") && it.name.endsWith("BuildConfig") }
+    .configureEach {
+        // Hash only, so the key itself is not stored in Gradle metadata.
+        inputs.property(
+            "secretsPropertiesHash",
+            if (secretsFile.exists()) {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(secretsFile.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+            } else {
+                ""
+            },
+        )
+    }

@@ -1,0 +1,162 @@
+package com.ricky.mapsinstinct
+
+import kotlin.math.cos
+import kotlin.math.roundToInt
+
+/**
+ * Wire format for phone -> watch route transfer (protocol version 1).
+ *
+ * Coordinates travel as integer meters east/north of the route start
+ * (the origin), which keeps every value a plain Int and lets the watch
+ * draw and detect turns without floating-point lat/lon math. The full
+ * payload is one flat Int stream:
+ *
+ *   [routePointCount, roadCount, roadPointCount, distanceMeters,
+ *    originLatMicrodegrees, originLonMicrodegrees,
+ *    roadLengths..., routeXY..., roadXY...]
+ *
+ * The stream is split into chunks of at most [CHUNK_INTS] ints. Each
+ * chunk message is:
+ *
+ *   [version, transferId, chunkIndex, totalChunks, totalInts, ints...]
+ *
+ * The watch acknowledges every chunk with:
+ *
+ *   [version, transferId, chunkIndex, nextExpectedIndex, complete]
+ *
+ * where complete is 1 on the final acknowledgement and
+ * nextExpectedIndex is -1 if the assembled stream failed validation.
+ * The sender is stop-and-wait: it only sends the next chunk after the
+ * watch acknowledges the previous one, and re-sends a chunk whose
+ * acknowledgement does not arrive (the watch deduplicates by index).
+ */
+object RoutePayload {
+    const val VERSION = 1
+
+    /** Payload ints per chunk message, excluding the 5-int header. */
+    const val CHUNK_INTS = 240
+
+    /** Stream header ints before the road lengths. */
+    const val STREAM_HEADER_INTS = 6
+
+    // Watch-side caps (Instinct 2X watch apps get 96 KB). The route is
+    // normally simplified to at most 200 points and the road underlay
+    // to at most 1,500; these caps only guard pathological inputs.
+    const val MAX_ROUTE_POINTS = 500
+    const val MAX_ROAD_POINTS = 1_500
+    const val MAX_ROADS = 750
+
+    private const val METERS_PER_DEG_LAT = 111_320.0
+
+    data class EncodedTransfer(
+        val transferId: Int,
+        val chunks: List<List<Int>>,
+        val routePointCount: Int,
+        val roadCount: Int,
+        val roadPointCount: Int,
+        val totalInts: Int,
+    )
+
+    data class WatchAck(
+        val transferId: Int,
+        val chunkIndex: Int,
+        val nextExpectedIndex: Int,
+        val complete: Boolean,
+    )
+
+    fun encode(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        transferId: Int,
+    ): EncodedTransfer {
+        require(transferId > 0) { "transferId must be positive: $transferId" }
+        require(simplified.size >= 2) { "route needs at least 2 points" }
+
+        val routePoints = capRoutePoints(simplified)
+        val keptRoads = capRoads(roads)
+        val origin = routePoints.first()
+        val metersPerDegLon = METERS_PER_DEG_LAT *
+            cos(Math.toRadians(origin.lat)).coerceAtLeast(0.01)
+
+        fun xMeters(point: GeoPoint): Int =
+            ((point.lon - origin.lon) * metersPerDegLon).roundToInt()
+
+        fun yMeters(point: GeoPoint): Int =
+            ((point.lat - origin.lat) * METERS_PER_DEG_LAT).roundToInt()
+
+        val roadPointCount = keptRoads.sumOf { it.points.size }
+        val stream = ArrayList<Int>(
+            STREAM_HEADER_INTS + keptRoads.size +
+                2 * (routePoints.size + roadPointCount),
+        )
+        stream.add(routePoints.size)
+        stream.add(keptRoads.size)
+        stream.add(roadPointCount)
+        stream.add(route.distanceMeters.roundToInt().coerceAtLeast(0))
+        stream.add((origin.lat * 1_000_000).roundToInt())
+        stream.add((origin.lon * 1_000_000).roundToInt())
+        keptRoads.forEach { stream.add(it.points.size) }
+        routePoints.forEach { stream.add(xMeters(it)); stream.add(yMeters(it)) }
+        keptRoads.forEach { road ->
+            road.points.forEach { stream.add(xMeters(it)); stream.add(yMeters(it)) }
+        }
+
+        val totalChunks = (stream.size + CHUNK_INTS - 1) / CHUNK_INTS
+        val chunks = (0 until totalChunks).map { index ->
+            val from = index * CHUNK_INTS
+            val to = minOf(from + CHUNK_INTS, stream.size)
+            ArrayList<Int>(5 + (to - from)).apply {
+                add(VERSION)
+                add(transferId)
+                add(index)
+                add(totalChunks)
+                add(stream.size)
+                addAll(stream.subList(from, to))
+            }
+        }
+        return EncodedTransfer(
+            transferId = transferId,
+            chunks = chunks,
+            routePointCount = routePoints.size,
+            roadCount = keptRoads.size,
+            roadPointCount = roadPointCount,
+            totalInts = stream.size,
+        )
+    }
+
+    /** Parses a watch acknowledgement, or null if it is not one of ours. */
+    fun parseAck(messageData: List<*>?): WatchAck? {
+        if (messageData == null || messageData.size < 5) return null
+        val values = messageData.take(5).map { (it as? Number)?.toInt() ?: return null }
+        if (values[0] != VERSION) return null
+        return WatchAck(
+            transferId = values[1],
+            chunkIndex = values[2],
+            nextExpectedIndex = values[3],
+            complete = values[4] != 0,
+        )
+    }
+
+    /** Evenly downsamples an over-long route, keeping both endpoints. */
+    private fun capRoutePoints(points: List<GeoPoint>): List<GeoPoint> {
+        if (points.size <= MAX_ROUTE_POINTS) return points
+        return (0 until MAX_ROUTE_POINTS).map { i ->
+            points[(i.toLong() * (points.size - 1) / (MAX_ROUTE_POINTS - 1)).toInt()]
+        }
+    }
+
+    /** Drops whole roads from the end until the point budget fits. */
+    private fun capRoads(roads: List<RoadWay>): List<RoadWay> {
+        val kept = ArrayList<RoadWay>()
+        var usedPoints = 0
+        for (road in roads) {
+            if (road.points.size < 2) continue
+            if (kept.size >= MAX_ROADS) break
+            if (usedPoints + road.points.size > MAX_ROAD_POINTS) continue
+            kept.add(road)
+            usedPoints += road.points.size
+        }
+        return kept
+    }
+}
