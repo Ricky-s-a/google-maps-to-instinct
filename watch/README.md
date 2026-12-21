@@ -17,9 +17,11 @@ received route is kept in memory only; reopening the app shows the
 sample again until the phone sends a new route.
 
 The top-right circular subdisplay (62x62) shows distances along the
-route: "NEXT" and the distance to the next turn on top, the remaining
-distance to the destination below the divider (a "GOAL" label does
-not fit next to the value). Distances come from projecting the GPS
+route: a bent arrow pointing the way the next turn goes (straight
+when no turn remains) over the distance to that turn, and a flag
+next to the remaining distance to the destination below the divider
+(issue #19; text labels do not fit, since values measure up to 45px
+wide and the smallest fonts are 23px tall on this device). Distances come from projecting the GPS
 position onto the nearest route segment, so they follow the route
 instead of straight-line distance. Without a GPS fix both read "--";
 past the last turn the next-turn line reads "--". Values are rounded
