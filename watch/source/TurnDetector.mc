@@ -15,19 +15,41 @@ import Toybox.Math;
 // position moves more than REARM_RADIUS_METERS away from it, so
 // GPS jitter around the alert radius does not vibrate repeatedly
 // for the same corner.
+//
+// The same geometry also gives route progress for the subdisplay
+// distance readout (issue #10): the position is projected onto
+// the nearest route segment, and remaining / next-turn distances
+// are measured along the route from that projection, not as
+// straight-line distances. If the route passes near itself, the
+// nearest segment wins, which can pick the wrong leg; acceptable
+// at walking scale for now.
 class TurnDetector {
     const MIN_TURN_ANGLE = 30.0;
     const MIN_SEGMENT_METERS = 20.0;
     const ALERT_RADIUS_METERS = 50.0;
     const REARM_RADIUS_METERS = 100.0;
+    // A turn this close behind the projection no longer counts as
+    // the "next" turn, so the readout switches to the following
+    // turn instead of flickering around zero at the corner.
+    const NEXT_TURN_EPSILON_METERS = 2.0;
 
     private var _data as RouteData;
     private var _turnIndices as Array<Number> = [];
     private var _turnDirections as Array<Number> = [];
     private var _alerted as Array<Boolean> = [];
+    // Distance along the route from the start to each vertex.
+    private var _cumulativeMeters as Array<Float> = [];
 
     function initialize(data as RouteData) {
         _data = data;
+        var cumulative = 0.0;
+        _cumulativeMeters.add(0.0);
+        for (var s = 1; s < data.routePointCount; s += 1) {
+            cumulative += distanceMeters(
+                data.routeX(s - 1), data.routeY(s - 1),
+                data.routeX(s), data.routeY(s));
+            _cumulativeMeters.add(cumulative);
+        }
         for (var i = 1; i < data.routePointCount - 1; i += 1) {
             var angle = turnAngleDegrees(
                 data.routeX(i - 1), data.routeY(i - 1),
@@ -51,6 +73,66 @@ class TurnDetector {
 
     function turnCount() as Number {
         return _turnIndices.size();
+    }
+
+    function totalRouteMeters() as Float {
+        return _cumulativeMeters[_cumulativeMeters.size() - 1];
+    }
+
+    // Distance along the route of the point nearest to the given
+    // position in meters from the route origin (projection onto
+    // the nearest segment, clamped to the segment ends).
+    function progressMeters(xMeters as Float, yMeters as Float) as Float {
+        var bestDistanceSquared = -1.0;
+        var bestProgress = 0.0;
+        for (var i = 1; i < _data.routePointCount; i += 1) {
+            var startX = _data.routeX(i - 1).toFloat();
+            var startY = _data.routeY(i - 1).toFloat();
+            var segmentX = _data.routeX(i).toFloat() - startX;
+            var segmentY = _data.routeY(i).toFloat() - startY;
+            var pointX = xMeters - startX;
+            var pointY = yMeters - startY;
+            var segmentLengthSquared = segmentX * segmentX + segmentY * segmentY;
+            var fraction = 0.0;
+            if (segmentLengthSquared > 0.0) {
+                fraction = (pointX * segmentX + pointY * segmentY)
+                    / segmentLengthSquared;
+                if (fraction < 0.0) {
+                    fraction = 0.0;
+                }
+                if (fraction > 1.0) {
+                    fraction = 1.0;
+                }
+            }
+            var dx = pointX - fraction * segmentX;
+            var dy = pointY - fraction * segmentY;
+            var distanceSquared = dx * dx + dy * dy;
+            if (bestDistanceSquared < 0.0 || distanceSquared < bestDistanceSquared) {
+                bestDistanceSquared = distanceSquared;
+                bestProgress = _cumulativeMeters[i - 1]
+                    + fraction * (_cumulativeMeters[i] - _cumulativeMeters[i - 1]);
+            }
+        }
+        return bestProgress.toFloat();
+    }
+
+    // Distance along the route from the position to the destination.
+    function remainingMeters(xMeters as Float, yMeters as Float) as Float {
+        var remaining = totalRouteMeters() - progressMeters(xMeters, yMeters);
+        return remaining > 0.0 ? remaining : 0.0;
+    }
+
+    // Distance along the route to the next turn, or null when no
+    // turn remains (past the last turn, or a route with no turns).
+    function nextTurnMeters(xMeters as Float, yMeters as Float) as Float? {
+        var progress = progressMeters(xMeters, yMeters);
+        for (var i = 0; i < _turnIndices.size(); i += 1) {
+            var turnProgress = _cumulativeMeters[_turnIndices[i]];
+            if (turnProgress > progress + NEXT_TURN_EPSILON_METERS) {
+                return turnProgress - progress;
+            }
+        }
+        return null;
     }
 
     // Returns -1 (left), 1 (right) when a new turn alert fires for

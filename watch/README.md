@@ -15,6 +15,16 @@ arrives, a built-in sample route near Kanamachi is shown. The
 received route is kept in memory only; reopening the app shows the
 sample again until the phone sends a new route.
 
+The top-right circular subdisplay (62x62) shows distances along the
+route: "NEXT" and the distance to the next turn on top, the remaining
+distance to the destination below the divider (a "GOAL" label does
+not fit next to the value). Distances come from projecting the GPS
+position onto the nearest route segment, so they follow the route
+instead of straight-line distance. Without a GPS fix both read "--";
+past the last turn the next-turn line reads "--". Values are rounded
+to the nearest 10m below 1km, then shown as km with one decimal
+(whole km from 10km).
+
 Turn vibration (issue #4): route vertices where the bearing changes
 by at least 30 degrees (with both adjacent segments at least 20m
 long) count as turns. Coming within 50m of a turn vibrates once:
@@ -78,7 +88,9 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 `source/TurnDetectorTest.mc` holds Run No Evil tests for turn
 detection (sample-route turn count, left/right direction,
 alert-once-until-re-armed, straight/gentle/short-segment routes)
-and `source/RouteReceiverTest.mc` covers chunk reassembly
+and for the subdisplay distances (remaining/next-turn along the
+route, projection onto the route, distance formatting).
+`source/RouteReceiverTest.mc` covers chunk reassembly
 (single/multi-chunk, duplicates, out-of-order restart, invalid
 payloads). Test functions are excluded from normal builds:
 
@@ -95,10 +107,12 @@ monkeydo bin/route-test.prg instinct2x -t
   (`monkeyc -w -l 2`; only warning is the pre-existing launcher
   icon size mismatch).
 - Simulator verified: route line display, zoom in/out
-  (200m-1600m), and the Run No Evil tests above (15 tests),
-  including a `Turn alert: left` firing through
-  `RouteView.onPosition` and chunked route reassembly.
+  (200m-1600m), the subdisplay distance readout, and the Run No
+  Evil tests above (19 tests), including a `Turn alert: left`
+  firing through `RouteView.onPosition` and chunked route
+  reassembly.
 - Real device verified (2026-12-21): sideload launch, sample
   route display, and zoom.
 - Not yet verified: real phone-to-watch route transfer, actual
-  vibration feel, and GPS-driven alerts while walking.
+  vibration feel, GPS-driven alerts while walking, and the
+  subdisplay readout.

@@ -9,7 +9,9 @@ import Toybox.WatchUi;
 // Draws the route polyline over a thin road underlay, plus the
 // current GPS position and heading. Zoom levels are meters across
 // the screen width. Until the first route arrives from the Android
-// companion app (issue #3), a built-in sample route is shown.
+// companion app (issue #3), a built-in sample route is shown. The
+// top-right circular subdisplay shows the distance to the next
+// turn and the remaining distance to the destination (issue #10).
 class RouteView extends WatchUi.View {
     private var _data as RouteData;
     private var _zoomLevels as Array<Float> = [200.0, 400.0, 800.0, 1600.0];
@@ -230,5 +232,69 @@ class RouteView extends WatchUi.View {
         // Zoom scale label
         var label = _zoomLevels[_zoomIndex].toNumber().toString() + "m";
         dc.drawText(width / 2, height - 22, Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
+
+        drawSubdisplay(dc);
+    }
+
+    // Distance readout in the top-right circular subdisplay:
+    // distance to the next turn (large) over the remaining
+    // distance to the destination. Distances are along the route
+    // (TurnDetector projection), not straight-line. Without a GPS
+    // fix both read "--"; with no turn left the next-turn line
+    // reads "--" while the remaining distance keeps counting down.
+    private function drawSubdisplay(dc as Graphics.Dc) as Void {
+        var box = WatchUi.getSubscreen();
+        if (box == null || box.x == null || box.y == null) {
+            return;
+        }
+        var centerX = (box.x as Number) + box.width / 2;
+        var centerY = (box.y as Number) + box.height / 2;
+        var radius = box.width / 2;
+
+        // Clear the circle so route lines do not run under the text.
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.fillCircle(centerX, centerY, radius);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawCircle(centerX, centerY, radius);
+
+        var nextTurnText = "--";
+        var remainingText = "--";
+        if (_position != null) {
+            var gps = gpsMeters();
+            var nextTurn = _turnDetector.nextTurnMeters(gps[0], gps[1]);
+            if (nextTurn != null) {
+                nextTurnText = formatDistance(nextTurn);
+            }
+            remainingText = formatDistance(
+                _turnDetector.remainingMeters(gps[0], gps[1]));
+        }
+        // "NEXT" + next-turn distance over a divider, remaining
+        // distance below it. A "GOAL" label does not fit the 62px
+        // circle next to the value (measured 86px in FONT_XTINY),
+        // so the order is the label: next turn on top, remaining
+        // distance at the bottom.
+        dc.drawText(centerX, centerY - 27, Graphics.FONT_XTINY, "NEXT",
+                    Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(centerX, centerY - 12, Graphics.FONT_TINY, nextTurnText,
+                    Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawLine(centerX - 18, centerY + 8, centerX + 18, centerY + 8);
+        dc.drawText(centerX, centerY + 9, Graphics.FONT_XTINY, remainingText,
+                    Graphics.TEXT_JUSTIFY_CENTER);
+    }
+
+    // Compact distance for the 62px subdisplay: whole meters
+    // rounded to the nearest 10m below 1km (GPS jitter makes
+    // finer precision noise while walking), one decimal km above
+    // that, whole km from 10km so the text stays short.
+    static function formatDistance(meters as Float) as String {
+        if (meters < 995.0) {
+            var rounded = ((meters / 10.0) + 0.5).toNumber() * 10;
+            return rounded.toString() + "m";
+        }
+        if (meters < 10000.0) {
+            var tenths = ((meters / 100.0) + 0.5).toNumber();
+            return (tenths / 10).toString() + "." + (tenths % 10).toString() + "km";
+        }
+        return ((meters / 1000.0) + 0.5).toNumber().toString() + "km";
     }
 }

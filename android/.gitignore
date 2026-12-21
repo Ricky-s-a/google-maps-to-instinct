@@ -9,3 +9,4 @@ local.properties
 *.aab
 *.ap_
 .idea/
+secrets.properties

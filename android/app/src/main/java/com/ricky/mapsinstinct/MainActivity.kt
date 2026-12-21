@@ -104,7 +104,8 @@ class MainActivity : Activity() {
                 val destination = resolveDestination(shared)
                     ?: error("No coordinates found in shared text")
                 val origin = currentLocation() ?: error("Current location unavailable")
-                val route = OsrmRouter().fetchRoute(origin, destination)
+                val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                    .fetchRoute(origin, destination)
                 val simplified = PolylineSimplifier.simplify(route.points)
                 if (generation != processingGeneration) return@thread
                 runOnUiThread {
