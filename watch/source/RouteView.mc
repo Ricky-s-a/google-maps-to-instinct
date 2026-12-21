@@ -4,6 +4,7 @@ import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Position;
 import Toybox.System;
+import Toybox.Timer;
 import Toybox.WatchUi;
 
 // Draws the route polyline over a thin road underlay, with flag
@@ -21,6 +22,20 @@ class RouteView extends WatchUi.View {
     private var _position as Position.Location?;
     private var _heading as Float?;
     private var _turnDetector as TurnDetector;
+    // Heading-up (issue #22): when on, the map rotates so the
+    // smoothed GPS heading points up. North-up is the default so
+    // the familiar orientation is one Enter press away either way.
+    private var _headingUp as Boolean = false;
+    private var _mapHeading as Float = 0.0;
+    private var _hasMapHeading as Boolean = false;
+    // Pan (issue #28): world-meter offset added to the view
+    // center while panning, so the route ahead can be inspected.
+    // Exiting pan mode (Menu hold again, or 20s without a press)
+    // zeroes it and the view returns to the current position.
+    private var _panMode as Boolean = false;
+    private var _panOffsetX as Float = 0.0;
+    private var _panOffsetY as Float = 0.0;
+    private var _panTimer as Timer.Timer?;
 
     function initialize() {
         View.initialize();
@@ -30,6 +45,7 @@ class RouteView extends WatchUi.View {
 
     // Replaces the displayed route with one received from the phone.
     function setRouteData(data as RouteData) as Void {
+        exitPanMode();
         _data = data;
         _turnDetector = new TurnDetector(data);
         System.println("Route received: " + data.routePointCount
@@ -44,11 +60,27 @@ class RouteView extends WatchUi.View {
 
     function onHide() as Void {
         Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPosition));
+        stopPanTimer();
     }
 
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
-        _heading = info.heading;
+        // GPS heading is only meaningful while moving; below
+        // walking speed it wanders, so keep the last heading
+        // (and the smoothed map heading) instead of chasing it.
+        // A null speed is treated as moving, matching the
+        // previous always-update behavior.
+        var moving = info.speed == null || (info.speed as Float) >= 0.5;
+        if (info.heading != null && moving) {
+            _heading = info.heading;
+            if (_hasMapHeading) {
+                _mapHeading = smoothHeading(_mapHeading,
+                                            info.heading as Float, 0.35);
+            } else {
+                _mapHeading = normalizeAngle(info.heading as Float);
+                _hasMapHeading = true;
+            }
+        }
         if (_position != null) {
             var gps = gpsMeters();
             var direction = _turnDetector.checkPosition(gps[0], gps[1]);
@@ -125,6 +157,121 @@ class RouteView extends WatchUi.View {
         return meters.toNumber().toString() + "m";
     }
 
+    function toggleHeadingUp() as Void {
+        _headingUp = !_headingUp;
+        WatchUi.requestUpdate();
+    }
+
+    function isHeadingUp() as Boolean {
+        return _headingUp;
+    }
+
+    function isPanMode() as Boolean {
+        return _panMode;
+    }
+
+    function togglePanMode() as Void {
+        if (_panMode) {
+            exitPanMode();
+        } else {
+            _panMode = true;
+            _panOffsetX = 0.0;
+            _panOffsetY = 0.0;
+            restartPanTimer();
+        }
+        WatchUi.requestUpdate();
+    }
+
+    function exitPanMode() as Void {
+        _panMode = false;
+        _panOffsetX = 0.0;
+        _panOffsetY = 0.0;
+        stopPanTimer();
+    }
+
+    private function restartPanTimer() as Void {
+        stopPanTimer();
+        _panTimer = new Timer.Timer();
+        (_panTimer as Timer.Timer).start(method(:onPanTimeout), 20000, false);
+    }
+
+    private function stopPanTimer() as Void {
+        if (_panTimer != null) {
+            (_panTimer as Timer.Timer).stop();
+            _panTimer = null;
+        }
+    }
+
+    function onPanTimeout() as Void {
+        exitPanMode();
+        WatchUi.requestUpdate();
+    }
+
+    // Pan by a quarter of the visible width per press, in screen
+    // direction: in heading-up mode "up" pans toward the heading,
+    // not toward north, matching what the user sees.
+    function panScreen(screenDx as Number, screenDy as Number) as Void {
+        if (!_panMode) {
+            return;
+        }
+        var step = _zoomLevels[_zoomIndex] / 4.0;
+        var world = screenPanToWorld(screenDx * step, screenDy * step,
+                                     _headingUp ? _mapHeading : 0.0);
+        _panOffsetX += world[0];
+        _panOffsetY += world[1];
+        restartPanTimer();
+        WatchUi.requestUpdate();
+    }
+
+    function panOffsetMeters() as Array<Float> {
+        return [_panOffsetX, _panOffsetY];
+    }
+
+    // Normalize an angle in radians to (-pi, pi].
+    static function normalizeAngle(angle as Float) as Float {
+        var a = angle;
+        while (a > Math.PI) {
+            a -= 2.0 * Math.PI;
+        }
+        while (a <= -Math.PI) {
+            a += 2.0 * Math.PI;
+        }
+        return a;
+    }
+
+    // Circular smoothing of the map heading: move alpha of the
+    // shortest arc from previous to next, so crossing north
+    // (359 -> 1 degrees) rotates 2 degrees, not 358.
+    static function smoothHeading(previous as Float, next as Float,
+                                  alpha as Float) as Float {
+        return normalizeAngle(previous
+                              + normalizeAngle(next - previous) * alpha);
+    }
+
+    // World offset (meters east/north of the view center) to
+    // screen offset in meters (right/down), for a map rotated so
+    // headingRad points up. Heading 0 is north-up: east is right,
+    // north is up (negative screen y).
+    static function worldToScreenOffset(dx as Float, dy as Float,
+                                        headingRad as Float)
+            as Array<Float> {
+        var cosH = Math.cos(headingRad);
+        var sinH = Math.sin(headingRad);
+        return [(dx * cosH - dy * sinH).toFloat(),
+                (-(dx * sinH + dy * cosH)).toFloat()];
+    }
+
+    // Inverse of worldToScreenOffset: a screen-direction pan
+    // (meters right/down) as a world offset (east/north).
+    static function screenPanToWorld(screenDx as Float, screenDy as Float,
+                                     headingRad as Float)
+            as Array<Float> {
+        var cosH = Math.cos(headingRad);
+        var sinH = Math.sin(headingRad);
+        return [(screenDx * cosH - screenDy * sinH).toFloat(),
+                (-screenDx * sinH - screenDy * cosH).toFloat()];
+    }
+
     function onUpdate(dc as Graphics.Dc) as Void {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
         dc.clear();
@@ -162,6 +309,19 @@ class RouteView extends WatchUi.View {
             }
         }
 
+        if (_panMode) {
+            centerX += _panOffsetX;
+            centerY += _panOffsetY;
+        }
+        // One rotation for roads, route, flags and the position
+        // marker (issues #22, #28): heading-up rotates by the
+        // smoothed GPS heading, north-up is heading 0, and pan
+        // only shifts the center above. The subdisplay is drawn
+        // unrotated at the end.
+        var mapHeading = _headingUp ? _mapHeading : 0.0;
+        var cosH = Math.cos(mapHeading);
+        var sinH = Math.sin(mapHeading);
+
         // Road underlay: thin 1px lines under the route. Segments
         // entirely off screen are skipped to save drawing time when
         // zoomed in on a large underlay.
@@ -170,17 +330,20 @@ class RouteView extends WatchUi.View {
         var roadOffset = _data.roadsOffset;
         for (var r = 0; r < _data.roadCount; r += 1) {
             var length = _data.roadLength(r);
+            var prevDx = stream[roadOffset] - centerX;
+            var prevDy = stream[roadOffset + 1] - centerY;
             var prevX = halfWidth
-                + ((stream[roadOffset] - centerX) / metersPerPixel).toNumber();
+                + ((prevDx * cosH - prevDy * sinH) / metersPerPixel).toNumber();
             var prevY = halfHeight
-                - ((stream[roadOffset + 1] - centerY) / metersPerPixel).toNumber();
+                - ((prevDx * sinH + prevDy * cosH) / metersPerPixel).toNumber();
             for (var k = 1; k < length; k += 1) {
                 var pointOffset = roadOffset + k * 2;
+                var dx = stream[pointOffset] - centerX;
+                var dy = stream[pointOffset + 1] - centerY;
                 var x = halfWidth
-                    + ((stream[pointOffset] - centerX) / metersPerPixel).toNumber();
+                    + ((dx * cosH - dy * sinH) / metersPerPixel).toNumber();
                 var y = halfHeight
-                    - ((stream[pointOffset + 1] - centerY)
-                       / metersPerPixel).toNumber();
+                    - ((dx * sinH + dy * cosH) / metersPerPixel).toNumber();
                 var offScreen = (prevX < 0 && x < 0)
                     || (prevX >= width && x >= width)
                     || (prevY < 0 && y < 0)
@@ -203,15 +366,21 @@ class RouteView extends WatchUi.View {
 
         // Route line
         dc.setPenWidth(3);
+        var routePrevDx = _data.routeX(0) - centerX;
+        var routePrevDy = _data.routeY(0) - centerY;
         var routePrevX = halfWidth
-            + ((_data.routeX(0) - centerX) / metersPerPixel).toNumber();
+            + ((routePrevDx * cosH - routePrevDy * sinH)
+               / metersPerPixel).toNumber();
         var routePrevY = halfHeight
-            - ((_data.routeY(0) - centerY) / metersPerPixel).toNumber();
+            - ((routePrevDx * sinH + routePrevDy * cosH)
+               / metersPerPixel).toNumber();
         for (var i = 1; i < _data.routePointCount; i += 1) {
+            var rdx = _data.routeX(i) - centerX;
+            var rdy = _data.routeY(i) - centerY;
             var x = halfWidth
-                + ((_data.routeX(i) - centerX) / metersPerPixel).toNumber();
+                + ((rdx * cosH - rdy * sinH) / metersPerPixel).toNumber();
             var y = halfHeight
-                - ((_data.routeY(i) - centerY) / metersPerPixel).toNumber();
+                - ((rdx * sinH + rdy * cosH) / metersPerPixel).toNumber();
             var offScreen = (routePrevX < 0 && x < 0)
                 || (routePrevX >= width && x >= width)
                 || (routePrevY < 0 && y < 0)
@@ -233,28 +402,36 @@ class RouteView extends WatchUi.View {
         // two ends are distinguishable on the monochrome screen.
         // The goal is drawn last so it wins if a loop route puts
         // both flags on the same spot.
-        var startX = halfWidth
-            + ((_data.routeX(0) - centerX) / metersPerPixel).toNumber();
-        var startY = halfHeight
-            - ((_data.routeY(0) - centerY) / metersPerPixel).toNumber();
-        drawRouteFlag(dc, startX, startY, false, width);
+        var startOffset = worldToScreenOffset(_data.routeX(0) - centerX,
+                                              _data.routeY(0) - centerY,
+                                              mapHeading);
+        drawRouteFlag(dc,
+                      halfWidth + (startOffset[0] / metersPerPixel).toNumber(),
+                      halfHeight + (startOffset[1] / metersPerPixel).toNumber(),
+                      false, width);
         var destIndex = _data.routePointCount - 1;
-        var destX = halfWidth
-            + ((_data.routeX(destIndex) - centerX) / metersPerPixel).toNumber();
-        var destY = halfHeight
-            - ((_data.routeY(destIndex) - centerY) / metersPerPixel).toNumber();
-        drawRouteFlag(dc, destX, destY, true, width);
+        var destOffset = worldToScreenOffset(_data.routeX(destIndex) - centerX,
+                                             _data.routeY(destIndex) - centerY,
+                                             mapHeading);
+        drawRouteFlag(dc,
+                      halfWidth + (destOffset[0] / metersPerPixel).toNumber(),
+                      halfHeight + (destOffset[1] / metersPerPixel).toNumber(),
+                      true, width);
 
         // Current position + heading arrow, drawn only when it falls
         // inside the visible area (it is off screen when the view is
         // centered on a far-away route).
         if (hasGps) {
-            var posX = halfWidth + ((gpsX - centerX) / metersPerPixel).toNumber();
-            var posY = halfHeight - ((gpsY - centerY) / metersPerPixel).toNumber();
+            var posOffset = worldToScreenOffset(gpsX - centerX, gpsY - centerY,
+                                                mapHeading);
+            var posX = halfWidth + (posOffset[0] / metersPerPixel).toNumber();
+            var posY = halfHeight + (posOffset[1] / metersPerPixel).toNumber();
             if (posX >= 0 && posX < width && posY >= 0 && posY < height) {
                 dc.fillCircle(posX, posY, 4);
                 if (_heading != null) {
-                    var h = _heading as Float;
+                    // Arrow direction relative to the rotated map:
+                    // in heading-up mode it points up by construction.
+                    var h = (_heading as Float) - mapHeading;
                     var tipX = posX + (Math.sin(h) * 14).toNumber();
                     var tipY = posY - (Math.cos(h) * 14).toNumber();
                     dc.setPenWidth(2);
@@ -269,6 +446,32 @@ class RouteView extends WatchUi.View {
         // Zoom scale label
         var label = zoomLabel(_zoomLevels[_zoomIndex]);
         dc.drawText(width / 2, height - 22, Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
+
+        // Mode label, bottom left: PAN while panning, HDG in
+        // heading-up, N-UP in north-up.
+        dc.drawText(4, height - 22, Graphics.FONT_XTINY,
+                    _panMode ? "PAN" : (_headingUp ? "HDG" : "N-UP"),
+                    Graphics.TEXT_JUSTIFY_LEFT);
+
+        if (_headingUp) {
+            // North indicator, top left (the subdisplay owns the
+            // top right): an arrow pointing toward north on the
+            // rotated map, so orientation is never lost.
+            var northX = 16 + (-sinH * 10).toNumber();
+            var northY = 16 + (-cosH * 10).toNumber();
+            dc.setPenWidth(2);
+            dc.drawLine(16, 16, northX, northY);
+            dc.setPenWidth(1);
+            dc.drawText(northX, northY - 8, Graphics.FONT_XTINY, "N",
+                        Graphics.TEXT_JUSTIFY_CENTER);
+        }
+
+        if (_panMode) {
+            // Center cross marking what the pan is centered on;
+            // the position marker may be off screen.
+            dc.drawLine(halfWidth - 8, halfHeight, halfWidth + 8, halfHeight);
+            dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
+        }
 
         drawSubdisplay(dc);
     }
