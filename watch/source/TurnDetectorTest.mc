@@ -98,6 +98,73 @@ function testTurnAngleSign(logger as Test.Logger) as Boolean {
 }
 
 (:test)
+function testRemainingDistanceAlongRoute(logger as Test.Logger) as Boolean {
+    var detector = new TurnDetector(sampleRoute());
+    var route = sampleRoute();
+    var total = detector.totalRouteMeters();
+    var atStart = detector.remainingMeters(route[0][0], route[0][1]);
+    var atFirstTurn = detector.remainingMeters(route[1][0], route[1][1]);
+    var atGoal = detector.remainingMeters(route[6][0], route[6][1]);
+    logger.debug("total=" + total + " atStart=" + atStart
+                 + " atFirstTurn=" + atFirstTurn + " atGoal=" + atGoal);
+    // Sample route is about 984m; the first vertex is about 149m in.
+    return total > 975.0 && total < 995.0
+        && (atStart - total).abs() < 1.0
+        && atFirstTurn > 825.0 && atFirstTurn < 845.0
+        && atGoal < 1.0;
+}
+
+(:test)
+function testNextTurnDistance(logger as Test.Logger) as Boolean {
+    var detector = new TurnDetector(sampleRoute());
+    var route = sampleRoute();
+    var fromStart = detector.nextTurnMeters(route[0][0], route[0][1]);
+    // Standing on the first turn: the next one is the second vertex,
+    // about 165m further along.
+    var fromFirstTurn = detector.nextTurnMeters(route[1][0], route[1][1]);
+    // Past the last turn there is no next turn.
+    var fromGoal = detector.nextTurnMeters(route[6][0], route[6][1]);
+    logger.debug("fromStart=" + fromStart + " fromFirstTurn=" + fromFirstTurn
+                 + " fromGoal=" + fromGoal);
+    return fromStart != null && fromStart > 140.0 && fromStart < 155.0
+        && fromFirstTurn != null && fromFirstTurn > 155.0 && fromFirstTurn < 175.0
+        && fromGoal == null;
+}
+
+(:test)
+function testProgressProjectsOntoRoute(logger as Test.Logger) as Boolean {
+    var detector = new TurnDetector(sampleRoute());
+    // Midpoint of the first segment, offset about 50m perpendicular
+    // to it: progress should still be about half the first segment
+    // (74m), not the straight-line distance to anywhere.
+    var progress = detector.progressMeters(35.76453, 139.87021);
+    logger.debug("progress=" + progress);
+    return progress > 65.0 && progress < 85.0;
+}
+
+(:test)
+function testFormatDistance(logger as Test.Logger) as Boolean {
+    var cases = [
+        [0.0, "0m"],
+        [4.0, "0m"],
+        [123.0, "120m"],
+        [994.0, "990m"],
+        [995.0, "1.0km"],
+        [1234.0, "1.2km"],
+        [9842.0, "9.8km"],
+        [12345.0, "12km"]
+    ];
+    for (var i = 0; i < cases.size(); i += 1) {
+        var formatted = RouteView.formatDistance(cases[i][0] as Float);
+        logger.debug(cases[i][0] + " -> " + formatted);
+        if (!formatted.equals(cases[i][1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+(:test)
 function testOnPositionFiresTurnAlert(logger as Test.Logger) as Boolean {
     // Integration: feeding RouteView a GPS fix on the first sample
     // vertex (a left turn) must run the alert path, including the

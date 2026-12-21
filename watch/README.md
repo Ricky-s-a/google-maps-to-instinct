@@ -1,9 +1,19 @@
 # Watch app (Connect IQ)
 
-Prototype for issues #1, #4 and #5: draws a sample route polyline (3px)
-over a thin road underlay (1px), plus the current GPS position and
-heading, on the Instinct 2X (176x176 monochrome).
+Prototype for issues #1, #4, #5 and #10: draws a sample route
+polyline (3px) over a thin road underlay (1px), plus the current GPS
+position and heading, on the Instinct 2X (176x176 monochrome).
 Up/down buttons zoom (200m / 400m / 800m / 1600m across the screen).
+
+The top-right circular subdisplay (62x62) shows distances along the
+route: "NEXT" and the distance to the next turn on top, the remaining
+distance to the destination below the divider (a "GOAL" label does
+not fit next to the value). Distances come from projecting the GPS
+position onto the nearest route segment, so they follow the route
+instead of straight-line distance. Without a GPS fix both read "--";
+past the last turn the next-turn line reads "--". Values are rounded
+to the nearest 10m below 1km, then shown as km with one decimal
+(whole km from 10km).
 
 Turn vibration (issue #4): route vertices where the bearing changes
 by at least 30 degrees (with both adjacent segments at least 20m
@@ -70,7 +80,9 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 
 `source/TurnDetectorTest.mc` holds Run No Evil tests for turn
 detection (sample-route turn count, left/right direction,
-alert-once-until-re-armed, straight/gentle/short-segment routes).
+alert-once-until-re-armed, straight/gentle/short-segment routes) and
+for the subdisplay distances (remaining/next-turn along the route,
+projection onto the route, distance formatting).
 They are excluded from normal builds:
 
 ```sh
@@ -86,7 +98,9 @@ monkeydo bin/route-test.prg instinct2x -t
   (`monkeyc -w -l 2`; only warning is the pre-existing launcher
   icon size mismatch).
 - Simulator verified: route line display, zoom in/out
-  (200m-1600m), and the 9 Run No Evil tests above, including a
-  `Turn alert: left` firing through `RouteView.onPosition`.
-- Not yet verified on a real device: actual vibration feel,
-  GPS-driven alerts while walking, and sideload launch.
+  (200m-1600m), the subdisplay distance readout, and the 13 Run No
+  Evil tests above, including a `Turn alert: left` firing through
+  `RouteView.onPosition`.
+- Real device verified 2026-12-21: sideload launch, route line and
+  zoom. Not yet verified on a real device: actual vibration feel,
+  GPS-driven alerts while walking, and the subdisplay readout.
