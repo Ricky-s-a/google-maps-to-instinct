@@ -23,4 +23,6 @@ dependencies {
     // com.garmin.connectiq:ciq-companion-app-sdk when wiring the sender,
     // and verify its transitive dependencies then.
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for unit tests; the android.jar stub throws "Stub!".
+    testImplementation("org.json:json:20240303")
 }

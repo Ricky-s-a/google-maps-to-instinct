@@ -1,7 +1,7 @@
 package com.ricky.mapsinstinct
 
 /**
- * Sends a simplified route to the watch app.
+ * Sends a simplified route (plus the road underlay) to the watch app.
  *
  * The Connect IQ Mobile SDK for Android is on Maven Central
  * (com.garmin.connectiq:ciq-companion-app-sdk; not yet declared in
@@ -12,14 +12,29 @@ package com.ricky.mapsinstinct
  * the payload size so the share -> route flow can be tested end to end.
  */
 interface GarminRouteSender {
-    fun send(route: Route, simplified: List<GeoPoint>, onResult: (String) -> Unit)
+    fun send(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        onResult: (String) -> Unit,
+    )
 }
 
 class StubGarminRouteSender : GarminRouteSender {
-    override fun send(route: Route, simplified: List<GeoPoint>, onResult: (String) -> Unit) {
+    override fun send(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        onResult: (String) -> Unit,
+    ) {
+        val underlay = if (roads.isEmpty()) {
+            "no road underlay"
+        } else {
+            "${roads.size} roads (${roads.sumOf { it.points.size }} points)"
+        }
         onResult(
             "Route ready: ${simplified.size} points, " +
-                "${(route.distanceMeters / 1000).format(1)} km. " +
+                "${(route.distanceMeters / 1000).format(1)} km, $underlay. " +
                 "Watch send is not wired yet (stub)."
         )
     }
