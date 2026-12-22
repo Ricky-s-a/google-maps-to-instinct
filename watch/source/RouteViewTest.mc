@@ -1,0 +1,187 @@
+import Toybox.Lang;
+import Toybox.Math;
+import Toybox.Test;
+
+// Run No Evil tests for the heading-up rotation and pan offset
+// (issues #22, #28). Excluded from normal builds.
+
+function approx(actual as Float, expected as Float) as Boolean {
+    return (actual - expected).abs() < 0.01;
+}
+
+(:test)
+function testNormalizeAngle(logger as Test.Logger) as Boolean {
+    logger.debug("3pi=" + RouteView.normalizeAngle(3.0 * Math.PI)
+                 + " -3pi=" + RouteView.normalizeAngle(-3.0 * Math.PI)
+                 + " pi=" + Math.PI);
+    return approx(RouteView.normalizeAngle(0.0), 0.0)
+        && approx(RouteView.normalizeAngle(3.0 * Math.PI), Math.PI)
+        && approx(RouteView.normalizeAngle(-3.0 * Math.PI).abs(), Math.PI)
+        && approx(RouteView.normalizeAngle(0.5), 0.5);
+}
+
+(:test)
+function testSmoothHeadingCrossesNorth(logger as Test.Logger) as Boolean {
+    // 350 degrees smoothed toward 10 degrees must move through
+    // north (toward 357), not backward through south.
+    var deg = Math.PI / 180.0;
+    var smoothed = RouteView.smoothHeading(-10.0 * deg, 10.0 * deg, 0.35);
+    logger.debug("smoothed = " + (smoothed / deg));
+    return approx(smoothed, -3.0 * deg);
+}
+
+(:test)
+function testWorldToScreenNorthUp(logger as Test.Logger) as Boolean {
+    // North-up: east is right, north is up (negative screen y).
+    var east = RouteView.worldToScreenOffset(100.0, 0.0, 0.0);
+    var north = RouteView.worldToScreenOffset(0.0, 100.0, 0.0);
+    return approx(east[0], 100.0) && approx(east[1], 0.0)
+        && approx(north[0], 0.0) && approx(north[1], -100.0);
+}
+
+(:test)
+function testWorldToScreenHeadingEast(logger as Test.Logger) as Boolean {
+    // Heading east (pi/2) points up: an east offset is straight
+    // up on screen, a north offset is to the left.
+    var east = RouteView.worldToScreenOffset(100.0, 0.0, Math.PI / 2.0);
+    var north = RouteView.worldToScreenOffset(0.0, 100.0, Math.PI / 2.0);
+    logger.debug("east=" + east + " north=" + north);
+    return approx(east[0], 0.0) && approx(east[1], -100.0)
+        && approx(north[0], -100.0) && approx(north[1], 0.0);
+}
+
+(:test)
+function testScreenPanToWorldInverts(logger as Test.Logger) as Boolean {
+    // Pan up in north-up moves the center north; pan up while
+    // heading east moves the center east. Round-trip through
+    // worldToScreenOffset returns the original screen pan.
+    var upNorth = RouteView.screenPanToWorld(0.0, -100.0, 0.0);
+    var upEast = RouteView.screenPanToWorld(0.0, -100.0, Math.PI / 2.0);
+    var world = RouteView.screenPanToWorld(30.0, -40.0, 0.7);
+    var back = RouteView.worldToScreenOffset(world[0], world[1], 0.7);
+    return approx(upNorth[0], 0.0) && approx(upNorth[1], 100.0)
+        && approx(upEast[0], 100.0) && approx(upEast[1], 0.0)
+        && approx(back[0], 30.0) && approx(back[1], -40.0);
+}
+
+(:test)
+function testPanModeOffsetAndExit(logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    // Default zoom is 400m, so one pan press is 100m.
+    view.togglePanMode();
+    view.panScreen(0, -1);
+    view.panScreen(1, 0);
+    var offset = view.panOffsetMeters();
+    logger.debug("pan offset = " + offset);
+    var panned = view.isPanMode()
+        && approx(offset[0], 100.0) && approx(offset[1], 100.0);
+    view.togglePanMode();
+    var cleared = view.panOffsetMeters();
+    return panned && !view.isPanMode()
+        && approx(cleared[0], 0.0) && approx(cleared[1], 0.0);
+}
+
+(:test)
+function testHeadingUpToggle(logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    var before = view.isHeadingUp();
+    view.toggleHeadingUp();
+    var after = view.isHeadingUp();
+    view.toggleHeadingUp();
+    return !before && after && !view.isHeadingUp();
+}
+
+(:test)
+function testHeadingSourceSwitching(logger as Test.Logger) as Boolean {
+    // Moving: GPS wins, compass is the fallback.
+    // Standing still: compass only, never the wandering GPS
+    // heading, and nothing when the compass has no reading.
+    // Speed unknown (before the first fix): compass first.
+    var ok = RouteView.headingSource(1.2, true, true) == 1
+        && RouteView.headingSource(1.2, false, true) == 2
+        && RouteView.headingSource(1.2, false, false) == 0
+        && RouteView.headingSource(0.0, true, true) == 2
+        && RouteView.headingSource(0.49, true, false) == 0
+        && RouteView.headingSource(null, true, true) == 2
+        && RouteView.headingSource(null, true, false) == 1
+        && RouteView.headingSource(null, false, false) == 0;
+    logger.debug("heading source switching ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testSmoothHeadingCapped(logger as Test.Logger) as Boolean {
+    var deg = Math.PI / 180.0;
+    // A 180-degree source-switch jump is capped at 25 degrees
+    // per update instead of snapping halfway around.
+    var capped = RouteView.smoothHeadingCapped(0.0, Math.PI, 0.4,
+                                               25.0 * deg);
+    // A small correction passes through uncapped.
+    var small = RouteView.smoothHeadingCapped(0.0, 10.0 * deg, 0.4,
+                                              25.0 * deg);
+    logger.debug("capped = " + (capped / deg)
+                 + " small = " + (small / deg));
+    return approx(capped, 25.0 * deg) && approx(small, 4.0 * deg);
+}
+
+(:test)
+function testHeadingDeadband(logger as Test.Logger) as Boolean {
+    var deg = Math.PI / 180.0;
+    // Compass jitter within the 2-degree deadband is ignored,
+    // a real turn past it applies, including across north.
+    return !RouteView.shouldApplyHeading(0.0, 1.5 * deg, 2.0 * deg)
+        && RouteView.shouldApplyHeading(0.0, 3.0 * deg, 2.0 * deg)
+        && RouteView.shouldApplyHeading(-1.0 * deg, 2.0 * deg,
+                                        2.0 * deg)
+        && !RouteView.shouldApplyHeading(10.0 * deg, 10.0 * deg, 0.0);
+}
+
+(:test)
+function testNorthIndicatorLayoutInsideScreen(logger as Test.Logger)
+        as Boolean {
+    // The badge center is fixed inside the safe area (the
+    // display corners are cut off) and the arrow tip stays on
+    // the 26px badge rim for every map heading, so the "N"
+    // and the arrow never clip at the top-left chamfer.
+    var deg = Math.PI / 180.0;
+    for (var a = 0; a < 360; a += 15) {
+        var layout = RouteView.northIndicatorLayout(a * deg);
+        if (layout[0] != 38 || layout[1] != 38
+                || layout[2] < 26 || layout[2] > 50
+                || layout[3] < 26 || layout[3] > 50) {
+            logger.debug("layout out of bounds at " + a + ": " + layout);
+            return false;
+        }
+    }
+    // Heading north: north points up. Heading east: north is
+    // to the left.
+    var north = RouteView.northIndicatorLayout(0.0);
+    var east = RouteView.northIndicatorLayout(Math.PI / 2.0);
+    return north[2] == 38 && north[3] == 26
+        && east[2] == 26 && east[3] == 38;
+}
+
+(:test)
+function testBottomLabelLayoutSafeArea(logger as Test.Logger)
+        as Boolean {
+    // 176x176 display with cut-off corners: the mode label
+    // starts clear of the bottom-left chamfer and both bottom
+    // labels sit above the bottom edge.
+    var layout = RouteView.bottomLabelLayout(176, 176);
+    logger.debug("bottom layout = " + layout);
+    return layout[0] >= 32 && layout[1] == 146
+        && layout[2] == 88;
+}
+
+(:test)
+function testSubdisplayRemainingLayoutFlagInside(logger as Test.Logger)
+        as Boolean {
+    // The flag pole stays at least 9px inside the 62px
+    // subdisplay rim for typical ("690m", about 40px) and
+    // widest ("9.8km", 45px) remaining-distance values.
+    var typical = RouteView.subdisplayRemainingLayout(100, 40);
+    var widest = RouteView.subdisplayRemainingLayout(100, 45);
+    logger.debug("typical = " + typical + " widest = " + widest);
+    return typical[0] >= 78 && typical[1] == typical[0] + 7
+        && widest[0] >= 78 && widest[1] == widest[0] + 7;
+}
