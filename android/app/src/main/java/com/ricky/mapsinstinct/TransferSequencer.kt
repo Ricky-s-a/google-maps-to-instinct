@@ -125,6 +125,11 @@ class TransferSequencer(
         if (delivered.size >= totalChunks && resendQueue.isEmpty()) {
             return Action.WaitGrace(ACK_GRACE_MS)
         }
+        // Only issue a new send here if the pacing chain has run
+        // dry (window was full); otherwise the already-scheduled
+        // send will issue the next one when it starts, keeping
+        // send starts one pacing delay apart.
+        if (scheduled.isNotEmpty()) return Action.None
         return nextSendAction(delayMs = PACING_MS) ?: Action.None
     }
 
