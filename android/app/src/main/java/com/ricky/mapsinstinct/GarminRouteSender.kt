@@ -1,15 +1,9 @@
 package com.ricky.mapsinstinct
 
 import android.app.Activity
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import com.garmin.android.connectiq.ConnectIQ
-import com.garmin.android.connectiq.IQApp
-import com.garmin.android.connectiq.IQDevice
-import com.garmin.android.connectiq.exception.InvalidStateException
-import com.garmin.android.connectiq.exception.ServiceUnavailableException
 import java.lang.ref.WeakReference
 
 /**
@@ -64,6 +58,60 @@ internal fun underlayStatus(
 }
 
 /**
+ * Scheduling seam for the sender's timers and main-thread result
+ * delivery (issue #41). Production posts to the main [Handler];
+ * unit tests drive a fake scheduler over virtual time so pacing,
+ * grace and timeout behaviour can be verified without waiting.
+ */
+internal interface TransferScheduler {
+    /** Runs [task] as soon as the main thread is free. */
+    fun post(task: () -> Unit)
+
+    /** Runs [task] after [delayMs] unless cancelled first. */
+    fun postDelayed(delayMs: Long, task: () -> Unit): Cancellable
+
+    fun interface Cancellable {
+        fun cancel()
+    }
+}
+
+/** [TransferScheduler] backed by a [Handler] (the main looper). */
+private class HandlerTransferScheduler(
+    private val handler: Handler,
+) : TransferScheduler {
+    override fun post(task: () -> Unit) {
+        handler.post { task() }
+    }
+
+    override fun postDelayed(
+        delayMs: Long,
+        task: () -> Unit,
+    ): TransferScheduler.Cancellable {
+        val runnable = Runnable { task() }
+        handler.postDelayed(runnable, delayMs)
+        return TransferScheduler.Cancellable {
+            handler.removeCallbacks(runnable)
+        }
+    }
+}
+
+/**
+ * Injectable dependencies of [ConnectIqGarminRouteSender] (issue
+ * #41): the SDK call layer behind [ConnectIqGateway], scheduling,
+ * the monotonic clock used for phase timings, and transfer-id
+ * generation. Production wiring is in the sender's activity
+ * constructor; unit tests substitute fakes for all four.
+ */
+internal class RouteSenderDependencies(
+    /** Creates the SDK gateway for one transfer. */
+    val gatewayFactory: () -> ConnectIqGateway,
+    val scheduler: TransferScheduler,
+    /** Monotonic milliseconds (SystemClock.elapsedRealtime). */
+    val clock: () -> Long,
+    val transferIdProvider: () -> Int,
+)
+
+/**
  * Real sender over the Connect IQ Mobile SDK for Android. All traffic
  * goes through Garmin Connect Mobile on the phone, so that app must be
  * installed and the watch paired with it. The watch app is identified
@@ -78,12 +126,20 @@ internal fun underlayStatus(
  * the SDK down.
  *
  * Only one transfer runs at a time; a new send supersedes the old one.
+ *
+ * SDK calls go through [ConnectIqGateway] so this state machine can
+ * be unit-tested against a fake SDK layer (issue #41).
  */
-class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
+class ConnectIqGarminRouteSender internal constructor(
+    dependencies: RouteSenderDependencies,
+) : GarminRouteSender {
 
-    private val appContext: Context = activity.applicationContext
-    private val activityRef = WeakReference(activity)
-    private val handler = Handler(Looper.getMainLooper())
+    constructor(activity: Activity) : this(androidDependencies(activity))
+
+    private val gatewayFactory = dependencies.gatewayFactory
+    private val scheduler = dependencies.scheduler
+    private val clock = dependencies.clock
+    private val transferIdProvider = dependencies.transferIdProvider
     private val lock = Any()
 
     private var active: Transfer? = null
@@ -95,21 +151,29 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         val underlayFailure: String?,
         val priorTimings: List<PhaseTiming>,
         val shareStartedAtMs: Long,
+        // Timing mark (issue #35), monotonic milliseconds, taken
+        // when the transfer is created (after encoding).
+        val sendCalledAtMs: Long,
         val onResult: (String) -> Unit,
     ) {
-        // Timing marks (issue #35), monotonic milliseconds.
-        val sendCalledAtMs: Long = SystemClock.elapsedRealtime()
         var firstChunkAtMs: Long = 0L
         var graceStartedAtMs: Long = 0L
-        var connectIQ: ConnectIQ? = null
-        var candidates: List<IQDevice> = emptyList()
+        var gateway: ConnectIqGateway? = null
+        var candidates: List<ConnectIqDeviceHandle> = emptyList()
         var candidateIndex: Int = 0
-        var fallbackDevice: IQDevice? = null
-        var fallbackApp: IQApp? = null
-        var device: IQDevice? = null
-        var app: IQApp? = null
+        var fallbackDevice: ConnectIqDeviceHandle? = null
+        var fallbackApp: ConnectIqAppHandle? = null
+        var device: ConnectIqDeviceHandle? = null
+        var app: ConnectIqAppHandle? = null
         val sequencer = TransferSequencer(encoded.transferId, encoded.chunks.size)
-        var timeout: Runnable? = null
+        var timeout: TransferScheduler.Cancellable? = null
+
+        // Pipelined sends (issue #47) need one timer per scheduled
+        // chunk and one send-status timeout per in-flight chunk;
+        // the single [timeout] slot above only covers the
+        // connect/open/grace phases.
+        val scheduledSends = mutableMapOf<Int, TransferScheduler.Cancellable>()
+        val chunkTimeouts = mutableMapOf<Int, TransferScheduler.Cancellable>()
         var finished: Boolean = false
     }
 
@@ -124,14 +188,16 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         onResult: (String) -> Unit,
     ) {
         val transfer = try {
-            val transferId =
-                ((System.currentTimeMillis() and 0x7fff_ffffL).toInt()).coerceAtLeast(1)
+            val encoded = RoutePayload.encode(
+                route, simplified, roads, transferIdProvider(), activityType,
+            )
             Transfer(
                 route,
-                RoutePayload.encode(route, simplified, roads, transferId, activityType),
+                encoded,
                 underlayFailure,
                 priorTimings,
                 shareStartedAtMs,
+                clock(),
                 onResult,
             )
         } catch (e: Exception) {
@@ -165,6 +231,10 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
             if (old != null) {
                 old.finished = true
                 cancelTimeoutLocked(old)
+                old.scheduledSends.values.forEach { it.cancel() }
+                old.scheduledSends.clear()
+                old.chunkTimeouts.values.forEach { it.cancel() }
+                old.chunkTimeouts.clear()
                 shutdownLocked(old)
             }
         }
@@ -174,17 +244,15 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
 
     private fun startLocked(transfer: Transfer) {
         postResult(transfer.onResult, "Connecting to watch...")
-        val connectIQ = ConnectIQ.getInstance(appContext, ConnectIQ.IQConnectType.WIRELESS)
-        transfer.connectIQ = connectIQ
+        val gateway = gatewayFactory()
+        transfer.gateway = gateway
         scheduleTimeoutLocked(transfer, INIT_TIMEOUT_MS) {
             failLocked(transfer, "Garmin Connect Mobile did not respond. " +
                 "Check that it is installed and the watch is connected.")
         }
         try {
-            connectIQ.initialize(
-                activityRef.get() ?: appContext,
-                activityRef.get() != null,
-                object : ConnectIQ.ConnectIQListener {
+            gateway.initialize(
+                object : ConnectIqGateway.SdkListener {
                     override fun onSdkReady() {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
@@ -193,16 +261,18 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                         }
                     }
 
-                    override fun onInitializeError(status: ConnectIQ.IQSdkErrorStatus) {
+                    override fun onInitializeError(
+                        status: ConnectIqSdkErrorStatus,
+                    ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
                             failLocked(
                                 transfer,
                                 when (status) {
-                                    ConnectIQ.IQSdkErrorStatus.GCM_NOT_INSTALLED ->
+                                    ConnectIqSdkErrorStatus.GCM_NOT_INSTALLED ->
                                         "Garmin Connect Mobile is not installed; " +
                                             "it is required to reach the watch."
-                                    ConnectIQ.IQSdkErrorStatus.GCM_UPGRADE_NEEDED ->
+                                    ConnectIqSdkErrorStatus.GCM_UPGRADE_NEEDED ->
                                         "Garmin Connect Mobile needs an upgrade " +
                                             "before it can reach the watch."
                                     else ->
@@ -223,19 +293,19 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     }
 
     private fun findDeviceLocked(transfer: Transfer) {
-        val connectIQ = transfer.connectIQ ?: return
+        val gateway = transfer.gateway ?: return
         val connected = try {
-            connectIQ.getConnectedDevices().orEmpty()
-        } catch (e: InvalidStateException) {
+            gateway.getConnectedDevices()
+        } catch (e: ConnectIqInvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
             return
-        } catch (e: ServiceUnavailableException) {
+        } catch (e: ConnectIqServiceUnavailableException) {
             failLocked(transfer, "Garmin Connect Mobile service is unavailable. " +
                 "Open Garmin Connect Mobile and try again.")
             return
         }
         if (connected.isEmpty()) {
-            val known = runCatching { connectIQ.getKnownDevices().orEmpty() }
+            val known = runCatching { gateway.getKnownDevices() }
                 .getOrDefault(emptyList())
             failLocked(
                 transfer,
@@ -255,7 +325,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
 
     /** Asks each connected device in turn whether our app is installed. */
     private fun queryCandidateLocked(transfer: Transfer) {
-        val connectIQ = transfer.connectIQ ?: return
+        val gateway = transfer.gateway ?: return
         if (transfer.candidateIndex >= transfer.candidates.size) {
             val fallbackDevice = transfer.fallbackDevice
             val fallbackApp = transfer.fallbackApp
@@ -276,20 +346,22 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
             queryCandidateLocked(transfer)
         }
         try {
-            connectIQ.getApplicationInfo(
+            gateway.getApplicationInfo(
                 WATCH_APP_ID,
                 device,
-                object : ConnectIQ.IQApplicationInfoListener {
-                    override fun onApplicationInfoReceived(app: IQApp) {
+                object : ConnectIqGateway.ApplicationInfoListener {
+                    override fun onApplicationInfoReceived(
+                        app: ConnectIqAppHandle,
+                    ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
                             if (transfer.candidates.getOrNull(
                                     transfer.candidateIndex) !== device) return
                             cancelTimeoutLocked(transfer)
                             when (app.status) {
-                                IQApp.IQAppStatus.INSTALLED ->
+                                ConnectIqAppStatus.INSTALLED ->
                                     selectDeviceLocked(transfer, device, app)
-                                IQApp.IQAppStatus.UNKNOWN -> {
+                                ConnectIqAppStatus.UNKNOWN -> {
                                     if (transfer.fallbackDevice == null) {
                                         transfer.fallbackDevice = device
                                         transfer.fallbackApp = app
@@ -305,7 +377,9 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                         }
                     }
 
-                    override fun onApplicationNotInstalled(applicationId: String) {
+                    override fun onApplicationNotInstalled(
+                        applicationId: String,
+                    ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
                             if (transfer.candidates.getOrNull(
@@ -317,30 +391,33 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     }
                 },
             )
-        } catch (e: InvalidStateException) {
+        } catch (e: ConnectIqInvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
-        } catch (e: ServiceUnavailableException) {
+        } catch (e: ConnectIqServiceUnavailableException) {
             failLocked(transfer, "Garmin Connect Mobile service is unavailable. " +
                 "Open Garmin Connect Mobile and try again.")
         }
     }
 
-    private fun selectDeviceLocked(transfer: Transfer, device: IQDevice, app: IQApp) {
-        val connectIQ = transfer.connectIQ ?: return
+    private fun selectDeviceLocked(
+        transfer: Transfer,
+        device: ConnectIqDeviceHandle,
+        app: ConnectIqAppHandle,
+    ) {
+        val gateway = transfer.gateway ?: return
         transfer.device = device
         transfer.app = app
         try {
-            connectIQ.registerForDeviceEvents(
+            gateway.registerForDeviceEvents(
                 device,
-                object : ConnectIQ.IQDeviceEventListener {
+                object : ConnectIqGateway.DeviceEventListener {
                     override fun onDeviceStatusChanged(
-                        changedDevice: IQDevice,
-                        status: IQDevice.IQDeviceStatus,
+                        status: ConnectIqDeviceStatus,
                     ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
-                            if (status == IQDevice.IQDeviceStatus.NOT_CONNECTED ||
-                                status == IQDevice.IQDeviceStatus.NOT_PAIRED
+                            if (status == ConnectIqDeviceStatus.NOT_CONNECTED ||
+                                status == ConnectIqDeviceStatus.NOT_PAIRED
                             ) {
                                 failLocked(transfer, "Watch disconnected during transfer.")
                             }
@@ -348,17 +425,15 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     }
                 },
             )
-            connectIQ.registerForAppEvents(
+            gateway.registerForAppEvents(
                 device,
                 app,
-                object : ConnectIQ.IQApplicationEventListener {
+                object : ConnectIqGateway.ApplicationEventListener {
                     override fun onMessageReceived(
-                        fromDevice: IQDevice,
-                        fromApp: IQApp,
                         messageData: List<Any>,
-                        status: ConnectIQ.IQMessageStatus,
+                        status: ConnectIqMessageStatus,
                     ) {
-                        if (status != ConnectIQ.IQMessageStatus.SUCCESS) return
+                        if (status != ConnectIqMessageStatus.SUCCESS) return
                         val ack = RoutePayload.parseAck(messageData) ?: return
                         synchronized(lock) {
                             if (isActiveLocked(transfer)) onAckLocked(transfer, ack)
@@ -366,10 +441,10 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     }
                 },
             )
-        } catch (e: InvalidStateException) {
+        } catch (e: ConnectIqInvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
             return
-        } catch (e: ServiceUnavailableException) {
+        } catch (e: ConnectIqServiceUnavailableException) {
             failLocked(transfer, "Garmin Connect Mobile service is unavailable. " +
                 "Open Garmin Connect Mobile and try again.")
             return
@@ -384,7 +459,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
      * delivered when the user accepts the prompt / opens the app.
      */
     private fun openWatchAppLocked(transfer: Transfer) {
-        val connectIQ = transfer.connectIQ ?: return
+        val gateway = transfer.gateway ?: return
         val device = transfer.device ?: return
         val app = transfer.app ?: return
         postResult(
@@ -402,17 +477,15 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         }
         scheduleTimeoutLocked(transfer, OPEN_TIMEOUT_MS) { proceed() }
         try {
-            connectIQ.openApplication(
+            gateway.openApplication(
                 device,
                 app,
-                object : ConnectIQ.IQOpenApplicationListener {
+                object : ConnectIqGateway.OpenApplicationListener {
                     override fun onOpenApplicationResponse(
-                        respondedDevice: IQDevice,
-                        respondedApp: IQApp,
-                        status: ConnectIQ.IQOpenApplicationStatus,
+                        status: ConnectIqOpenApplicationStatus,
                     ) {
                         if (status ==
-                            ConnectIQ.IQOpenApplicationStatus.APP_IS_NOT_INSTALLED
+                            ConnectIqOpenApplicationStatus.APP_IS_NOT_INSTALLED
                         ) {
                             synchronized(lock) {
                                 if (!proceeded && isActiveLocked(transfer)) {
@@ -429,9 +502,9 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     }
                 },
             )
-        } catch (e: InvalidStateException) {
+        } catch (e: ConnectIqInvalidStateException) {
             proceed()
-        } catch (e: ServiceUnavailableException) {
+        } catch (e: ConnectIqServiceUnavailableException) {
             failLocked(transfer, "Garmin Connect Mobile service is unavailable. " +
                 "Open Garmin Connect Mobile and try again.")
         }
@@ -440,22 +513,34 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     // -- Chunk transfer ----------------------------------------------------
     //
     // Sequencing decisions live in TransferSequencer (unit-tested,
-    // issue #24): chunks are sent strictly in order with pacing, a
-    // sendMessage SUCCESS (mailbox delivery) advances to the next
-    // chunk, and watch acknowledgements are only a bonus signal
-    // (confirmation / missing-chunk rewind), never a requirement.
+    // issues #24, #47): chunks are pipelined with pacing instead of
+    // waiting for each sendMessage SUCCESS (a ~3.6 s round-trip per
+    // chunk on a real watch), mailbox delivery of every chunk is
+    // success, and watch acknowledgements are only a bonus signal
+    // (confirmation / missing-chunk re-send), never a requirement.
 
     private fun executeActionLocked(
         transfer: Transfer,
         action: TransferSequencer.Action,
     ) {
         when (action) {
-            is TransferSequencer.Action.Send ->
-                scheduleTimeoutLocked(transfer, action.delayMs) {
-                    sendChunkLocked(transfer, action.index)
-                }
+            is TransferSequencer.Action.Send -> {
+                // One timer per scheduled chunk: several pipelined
+                // sends can be pending at once (issue #47), so this
+                // must not go through the single timeout slot.
+                transfer.scheduledSends[action.index]?.cancel()
+                transfer.scheduledSends[action.index] =
+                    scheduler.postDelayed(action.delayMs) {
+                        synchronized(lock) {
+                            transfer.scheduledSends.remove(action.index)
+                            if (isActiveLocked(transfer)) {
+                                sendChunkLocked(transfer, action.index)
+                            }
+                        }
+                    }
+            }
             is TransferSequencer.Action.WaitGrace -> {
-                transfer.graceStartedAtMs = SystemClock.elapsedRealtime()
+                transfer.graceStartedAtMs = clock()
                 postResult(transfer.onResult, "Confirming with watch...")
                 scheduleTimeoutLocked(transfer, action.delayMs) {
                     executeActionLocked(transfer, transfer.sequencer.onGraceTimeout())
@@ -489,18 +574,18 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     }
 
     private fun sendChunkLocked(transfer: Transfer, index: Int) {
-        val connectIQ = transfer.connectIQ ?: return
+        val gateway = transfer.gateway ?: return
         val device = transfer.device ?: return
         val app = transfer.app ?: return
         val chunks = transfer.encoded.chunks
         if (index !in chunks.indices) return
-        val budgetAction = transfer.sequencer.onSendStarted(index)
-        if (budgetAction is TransferSequencer.Action.Fail) {
-            executeActionLocked(transfer, budgetAction)
-            return
-        }
+        // Starting this send issues the next pipelined send (or a
+        // terminal failure if the send budget is exhausted).
+        val nextAction = transfer.sequencer.onSendStarted(index)
+        executeActionLocked(transfer, nextAction)
+        if (nextAction is TransferSequencer.Action.Fail) return
         if (transfer.firstChunkAtMs == 0L) {
-            transfer.firstChunkAtMs = SystemClock.elapsedRealtime()
+            transfer.firstChunkAtMs = clock()
         }
         postResult(
             transfer.onResult,
@@ -511,45 +596,50 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         // if the chunk was in fact delivered. The first chunk gets
         // longer, as Garmin Connect Mobile may still be waking up /
         // showing the open-app prompt.
-        scheduleTimeoutLocked(
-            transfer,
+        transfer.chunkTimeouts[index]?.cancel()
+        transfer.chunkTimeouts[index] = scheduler.postDelayed(
             if (index == 0) FIRST_SEND_STATUS_TIMEOUT_MS else SEND_STATUS_TIMEOUT_MS,
         ) {
-            executeActionLocked(
-                transfer,
-                transfer.sequencer.onDeliveryFailure(
-                    index,
-                    retryable = true,
-                    message = "Sending to the watch timed out. " +
-                        "Check the watch connection and share again.",
-                ),
-            )
+            synchronized(lock) {
+                transfer.chunkTimeouts.remove(index)
+                if (isActiveLocked(transfer)) {
+                    executeActionLocked(
+                        transfer,
+                        transfer.sequencer.onDeliveryFailure(
+                            index,
+                            retryable = true,
+                            message = "Sending to the watch timed out. " +
+                                "Check the watch connection and share again.",
+                        ),
+                    )
+                }
+            }
         }
         try {
-            connectIQ.sendMessage(
+            gateway.sendMessage(
                 device,
                 app,
                 chunks[index],
-                object : ConnectIQ.IQSendMessageListener {
+                object : ConnectIqGateway.SendMessageListener {
                     override fun onMessageStatus(
-                        sentDevice: IQDevice,
-                        sentApp: IQApp,
-                        status: ConnectIQ.IQMessageStatus,
+                        status: ConnectIqMessageStatus,
                     ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
-                            if (transfer.sequencer.inFlightIndex != index) return
-                            cancelTimeoutLocked(transfer)
+                            if (!transfer.sequencer.isInFlight(index)) return
+                            transfer.chunkTimeouts.remove(index)?.cancel()
                             val action = when (status) {
-                                ConnectIQ.IQMessageStatus.SUCCESS ->
+                                ConnectIqMessageStatus.SUCCESS ->
                                     // Delivered to the watch app mailbox.
-                                    // Advance without waiting for the
-                                    // watch acknowledgement (issue #24).
+                                    // Pipelined sends are already on
+                                    // their way (issue #47); no waiting
+                                    // for the watch acknowledgement
+                                    // either (issue #24).
                                     transfer.sequencer.onDeliverySuccess(index)
-                                ConnectIQ.IQMessageStatus.FAILURE_MESSAGE_TOO_LARGE,
-                                ConnectIQ.IQMessageStatus.FAILURE_INVALID_FORMAT,
-                                ConnectIQ.IQMessageStatus.FAILURE_UNSUPPORTED_TYPE,
-                                ConnectIQ.IQMessageStatus.FAILURE_INVALID_DEVICE,
+                                ConnectIqMessageStatus.FAILURE_MESSAGE_TOO_LARGE,
+                                ConnectIqMessageStatus.FAILURE_INVALID_FORMAT,
+                                ConnectIqMessageStatus.FAILURE_UNSUPPORTED_TYPE,
+                                ConnectIqMessageStatus.FAILURE_INVALID_DEVICE,
                                 -> transfer.sequencer.onDeliveryFailure(
                                     index,
                                     retryable = false,
@@ -568,10 +658,10 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
                     }
                 },
             )
-        } catch (e: InvalidStateException) {
+        } catch (e: ConnectIqInvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
-        } catch (e: ServiceUnavailableException) {
-            cancelTimeoutLocked(transfer)
+        } catch (e: ConnectIqServiceUnavailableException) {
+            transfer.chunkTimeouts.remove(index)?.cancel()
             executeActionLocked(
                 transfer,
                 transfer.sequencer.onDeliveryFailure(
@@ -604,12 +694,18 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         if (transfer.finished) return
         transfer.finished = true
         cancelTimeoutLocked(transfer)
+        transfer.scheduledSends.values.forEach { it.cancel() }
+        transfer.scheduledSends.clear()
+        transfer.chunkTimeouts.values.forEach { it.cancel() }
+        transfer.chunkTimeouts.clear()
         if (active === transfer) active = null
         shutdownLocked(transfer)
         postResult(transfer.onResult, message + "\n" + timingSummary(transfer))
         // If shutdown does not call back (e.g. init never completed),
         // still start a pending transfer shortly after.
-        handler.postDelayed({ synchronized(lock) { startPendingLocked() } }, 1_000)
+        scheduler.postDelayed(1_000) {
+            synchronized(lock) { startPendingLocked() }
+        }
     }
 
     /**
@@ -620,7 +716,7 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
      * complete ACK finished the transfer early).
      */
     private fun timingSummary(transfer: Transfer): String {
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowMs = clock()
         val phases = transfer.priorTimings.toMutableList()
         if (transfer.firstChunkAtMs > 0L) {
             phases.add(
@@ -663,19 +759,21 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
     }
 
     private fun shutdownLocked(transfer: Transfer) {
-        val connectIQ = transfer.connectIQ ?: return
+        val gateway = transfer.gateway ?: return
         val device = transfer.device
         val app = transfer.app
         try {
             if (device != null && app != null) {
-                runCatching { connectIQ.unregisterForApplicationEvents(device, app) }
+                runCatching { gateway.unregisterForApplicationEvents(device, app) }
             }
             if (device != null) {
-                runCatching { connectIQ.unregisterForDeviceEvents(device) }
+                runCatching { gateway.unregisterForDeviceEvents(device) }
             }
-            connectIQ.shutdown(activityRef.get() ?: appContext)
-        } catch (e: InvalidStateException) {
+            gateway.shutdown()
+        } catch (e: ConnectIqInvalidStateException) {
             // Already shut down; nothing to release.
+        } catch (e: ConnectIqServiceUnavailableException) {
+            // Best-effort cleanup; the transfer result is already decided.
         } catch (e: RuntimeException) {
             // Best-effort cleanup; the transfer result is already decided.
         }
@@ -687,22 +785,20 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         action: () -> Unit,
     ) {
         cancelTimeoutLocked(transfer)
-        val runnable = Runnable {
+        transfer.timeout = scheduler.postDelayed(delayMs) {
             synchronized(lock) {
                 if (isActiveLocked(transfer)) action()
             }
         }
-        transfer.timeout = runnable
-        handler.postDelayed(runnable, delayMs)
     }
 
     private fun cancelTimeoutLocked(transfer: Transfer) {
-        transfer.timeout?.let { handler.removeCallbacks(it) }
+        transfer.timeout?.cancel()
         transfer.timeout = null
     }
 
     private fun postResult(onResult: (String) -> Unit, message: String) {
-        handler.post { onResult(message) }
+        scheduler.post { onResult(message) }
     }
 
     private fun Double.format(digits: Int) = "%.${digits}f".format(this)
@@ -716,5 +812,30 @@ class ConnectIqGarminRouteSender(activity: Activity) : GarminRouteSender {
         const val OPEN_TIMEOUT_MS = 5_000L
         const val FIRST_SEND_STATUS_TIMEOUT_MS = 30_000L
         const val SEND_STATUS_TIMEOUT_MS = 15_000L
+
+        /**
+         * Production wiring: real SDK gateway (activity held weakly,
+         * as before), main-looper scheduling, elapsed-realtime clock
+         * and the wall-clock-derived transfer id.
+         */
+        fun androidDependencies(
+            activity: Activity,
+        ): RouteSenderDependencies {
+            val appContext = activity.applicationContext
+            val activityRef = WeakReference(activity)
+            return RouteSenderDependencies(
+                gatewayFactory = {
+                    SdkConnectIqGateway(appContext, activityRef)
+                },
+                scheduler = HandlerTransferScheduler(
+                    Handler(Looper.getMainLooper()),
+                ),
+                clock = { SystemClock.elapsedRealtime() },
+                transferIdProvider = {
+                    ((System.currentTimeMillis() and 0x7fff_ffffL).toInt())
+                        .coerceAtLeast(1)
+                },
+            )
+        }
     }
 }

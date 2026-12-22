@@ -24,7 +24,7 @@ rotated. Button allocation is documented in
 Activity recording (issue #23): the phone picks the activity
 type at share time (walk / run / trail run / hike /
 mountaineering / cycling / no recording) and sends its code in
-the protocol version 2 chunk header. When the route arrives and
+the protocol version 3 chunk header. When the route arrives and
 validates, `source/ActivityRecorder.mc` starts a FIT session of
 that type in this app (heart-rate sensor enabled first, GPS
 already continuous), so the activity syncs to Garmin Connect
@@ -39,16 +39,17 @@ Back likewise opens an Exit / Cancel confirmation defaulting
 to Cancel instead of exiting at once. The timer pauses during
 the confirmation. A route re-sent during an active recording
 only swaps the displayed route; the running session keeps its
-type and timer. Protocol version 1 chunks from an old phone app
-are still accepted and mean no recording; a version 1 watch app
-ignores version 2 chunks, so update the watch app before the
+type and timer. Protocol version 1/2 chunks from an old phone app
+are still accepted (version 1 means no recording); an older watch
+app rejects version 3 chunks, so update the watch app before the
 phone app.
 
 Routes arrive from the Android companion app over Connect IQ phone
 messages (issue #3): `source/RouteReceiver.mc` reassembles the
 chunked integer-meter payload (acknowledging every chunk as a bonus
-signal; the phone sends in order with pacing and does not wait for
-acknowledgements, issue #24), `source/RouteData.mc` validates and
+signal; the phone pipelines chunks with pacing and does not wait
+for acknowledgements, issues #24/#47, and this receiver buffers
+out-of-order chunks), `source/RouteData.mc` validates and
 holds it, and the view swaps it in. Messages queued while the app
 is not running are delivered when it opens. Until the first route
 arrives, a built-in sample route near Kanamachi is shown. The
@@ -127,6 +128,18 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
 # then launch "Maps Route" from the watch app list.
 ```
 
+On Linux, `deploy-route.sh` does the copy, `sync`, and unmount in
+one command (issue #32). Connect the watch over USB and answer Yes
+to "Use mass storage?" on the watch first:
+
+```sh
+cp bin/route.prg /tmp/route.prg
+watch/deploy-route.sh
+# Source and mount point can be overridden:
+#   watch/deploy-route.sh path/to/route.prg
+#   ROUTE_PRG=path/to/route.prg GARMIN_MOUNT=/run/media/$USER/GARMIN watch/deploy-route.sh
+```
+
 ## Unit tests
 
 `source/TurnDetectorTest.mc` holds Run No Evil tests for turn
@@ -140,13 +153,20 @@ north, world/screen conversion, pan offset and exit) and the
 recording menu items/actions and indicator/overlay layout.
 `source/RouteReceiverTest.mc` covers chunk reassembly
 (single/multi-chunk, duplicates, out-of-order restart, invalid
-payloads, version 2 activity codes) and the payload v2 golden
+payloads, version 2 activity codes) and the payload v3 golden
 fixture shared with the Android encoder tests (issue #40; see
 `../protocol/README.md`).
 `source/ActivityRecorderTest.mc` covers the activity code to
-sport/sub-sport mapping and the recording state transitions
+sport/sub-sport mapping, the recording state transitions
 (including save/discard being unreachable without the finish
-confirmation). Test functions are excluded from normal builds:
+confirmation), and the real FIT session flow in the simulator
+(createSession -> start -> lap -> pause/resume -> finish
+confirmation/cancel -> save, discard from paused, and every
+activity code 1-6; issue #42). The real-session tests
+save/discard simulator sessions, so run the test build in the
+simulator only, never sideloaded on a real watch (the save
+would create a real activity). Test functions are excluded
+from normal builds:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
@@ -155,6 +175,26 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
 monkeydo bin/route-test.prg instinct2x -t
 ```
 
+Headless (no display, no Docker): one command builds the test prg,
+starts Xvfb and the simulator, retries monkeydo until the simulator
+accepts the connection, and reports PASSED/FAILED from the output
+marker (monkeydo exits non-zero even when every test passes):
+
+```sh
+watch/run-tests-headless.sh
+```
+
+Prerequisites: Xvfb, the device definition and simulator fonts under
+`~/.Garmin/ConnectIQ`, and the signing key. On Linux the simulator
+also links against legacy WebKit2GTK libraries; if they are not
+installed system-wide, point `CIQ_COMPAT_LIBS` at a directory
+containing them (default `$HOME/opt/ciq-compat-libs`, empty string
+disables). `CIQ_SDK_BIN`, `DEVICE`, `DEVELOPER_KEY`, `XVFB_BIN`,
+`DISPLAY_NUM`, and `JAVA_HOME` can also be overridden; see the
+script header. This covers unit/internal-integration checks only:
+BLE transfer and ACKs, compass behaviour, vibration, and FIT save
+to Garmin Connect sync still need a real-device E2E run.
+
 ## Status
 
 - Builds with Connect IQ SDK 8.4.0 for instinct2x
@@ -162,12 +202,25 @@ monkeydo bin/route-test.prg instinct2x -t
   icon size mismatch).
 - Simulator verified: route line display, zoom in/out, the
   subdisplay distance readout, and the Run No Evil tests above
-  (21 tests, including walking every zoom level 200m-3200m and
+  (50 tests, including walking every zoom level 200m-3200m and
   the 3200m scale label), including a `Turn alert: left`
-  firing through `RouteView.onPosition` and chunked route
-  reassembly.
+  firing through `RouteView.onPosition`, chunked route
+  reassembly, and the real activity-recording session flow
+  (createSession -> start -> lap -> pause/resume -> finish
+  confirmation/cancel -> save/discard) for every activity
+  code (issue #42).
 - Real device verified (2026-12-21): sideload launch, sample
   route display, and zoom.
 - Not yet verified: real phone-to-watch route transfer, actual
   vibration feel, GPS-driven alerts while walking, and the
-  subdisplay readout.
+  subdisplay readout. For recording, the simulator tests prove
+  the session calls and state flow, but not the saved FIT
+  contents (sport/sub-sport, name, lap markers, heart-rate and
+  GPS samples -- there is no test API to read the file back),
+  its Garmin Connect sync after save, the heart-rate sensor
+  actually switching to activity rate, or adopting a session
+  left unsaved by a previous app run (app killed
+  mid-recording); those need a real-device check: record a
+  short activity with a lap and a pause, save it, and confirm
+  the activity, lap, heart-rate, and GPS track in Garmin
+  Connect, plus a discard leaving nothing behind.

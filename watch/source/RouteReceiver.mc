@@ -1,36 +1,46 @@
 import Toybox.Lang;
 
 // Reassembles a route payload sent in chunks from the phone
-// (protocol version 2, see RoutePayload.kt on the Android side).
+// (protocol version 3, see RoutePayload.kt on the Android side).
 //
 // Chunk message:  [version, transferId, chunkIndex, totalChunks,
 //                  totalInts, activityCode, ints...]
 // Acknowledgement: [version, transferId, chunkIndex,
 //                   nextExpectedIndex, complete]
 //
-// Version 1 chunks (5-int header, no activityCode) are still
-// accepted and mean no recording, so an old phone app keeps
-// working with this watch app; acknowledgements echo the version
-// received. A version 1 watch app ignores version 2 chunks, so
-// the watch must be updated before the phone app. activityCode
+// Version 1 chunks (5-int header, no activityCode, 240-int
+// chunks) and version 2 chunks (activityCode, 240-int chunks) are
+// still accepted, version 1 meaning no recording, so an old phone
+// app keeps working with this watch app; acknowledgements echo
+// the version received. Version 3 doubles the chunk size to
+// CHUNK_INTS ints (issue #47). An older watch app rejects version
+// 3 chunks, so the watch must be updated before the phone app.
+// activityCode
 // is validated against the known ActivityRecorder codes; an
 // unknown code (newer phone app) degrades to no recording rather
 // than losing the route.
 //
-// The phone sends chunks strictly in order with pacing and does
-// not wait for acknowledgements (Garmin Connect Mobile may never
-// deliver them to the phone, issue #24); acknowledgements are a
-// bonus signal for confirmation / missing-chunk rewind. Re-sends
-// still happen after send failures, so duplicates are normal and
-// simply re-acknowledged. An acknowledgement with
+// The phone pipelines chunks with pacing and does not wait for
+// acknowledgements (Garmin Connect Mobile may never deliver them
+// to the phone, issue #24) or for per-chunk delivery callbacks
+// (issue #47: ~3.6 s each on a real watch); acknowledgements are
+// a bonus signal for confirmation / missing-chunk re-send. This
+// receiver therefore buffers out-of-order chunks in the stream
+// array and tracks which chunk indexes have arrived; duplicates
+// are normal and simply re-acknowledged. An acknowledgement with
 // nextExpectedIndex = -1 tells the phone the assembled stream
 // failed validation. If the watch app restarted mid-transfer, the
-// next chunk arrives out of sequence and the acknowledgement asks
-// the phone to restart from chunk 0.
+// next chunk belongs to an unknown transfer and the
+// acknowledgement asks the phone to restart from chunk 0.
 class RouteReceiver {
-    const VERSION = 2;
+    const VERSION = 3;
     const MIN_VERSION = 1;
-    const CHUNK_INTS = 240;
+
+    // Payload ints per chunk in protocol version 3 (issue #47).
+    const CHUNK_INTS = 480;
+
+    // Payload ints per chunk in protocol versions 1-2.
+    const LEGACY_CHUNK_INTS = 240;
     const MAX_TOTAL_INTS = 4800;
     const MAX_TOTAL_CHUNKS = 32;
 
@@ -40,8 +50,13 @@ class RouteReceiver {
     private var _transferId as Number = 0;
     private var _totalChunks as Number = 0;
     private var _totalInts as Number = 0;
+    // First chunk index not yet received; reported to the phone
+    // as nextExpectedIndex in acknowledgements.
     private var _expectedIndex as Number = 0;
     private var _stream as Array<Number>?;
+    private var _received as Array<Boolean>?;
+    private var _receivedCount as Number = 0;
+    private var _chunkInts as Number = CHUNK_INTS;
     private var _activityCode as Number = 0;
     private var _completedTransferId as Number = 0;
     private var _completedTotalChunks as Number = 0;
@@ -72,15 +87,16 @@ class RouteReceiver {
         var chunkIndex = header[2];
         var totalChunks = header[3];
         var totalInts = header[4];
+        var chunkInts = version >= 3 ? CHUNK_INTS : LEGACY_CHUNK_INTS;
         if (version < MIN_VERSION || version > VERSION || transferId <= 0
                 || chunkIndex < 0 || totalChunks < 1
                 || totalChunks > MAX_TOTAL_CHUNKS
                 || chunkIndex >= totalChunks
                 || totalInts < 1 || totalInts > MAX_TOTAL_INTS
-                || totalChunks != (totalInts + CHUNK_INTS - 1) / CHUNK_INTS) {
+                || totalChunks != (totalInts + chunkInts - 1) / chunkInts) {
             return;
         }
-        // Version 2 adds activityCode as the 6th header int;
+        // Version 2+ adds activityCode as the 6th header int;
         // version 1 chunks carry the stream right after totalInts.
         var headerInts = version >= 2 ? 6 : 5;
         var activityCode = 0;
@@ -114,7 +130,8 @@ class RouteReceiver {
                 acknowledge(version, transferId, chunkIndex, 0, 0);
                 return;
             }
-            startTransfer(transferId, totalChunks, totalInts, activityCode);
+            startTransfer(transferId, totalChunks, totalInts, activityCode,
+                          chunkInts);
         } else if (totalChunks != _totalChunks || totalInts != _totalInts
                 || activityCode != _activityCode) {
             if (chunkIndex != 0) {
@@ -122,27 +139,29 @@ class RouteReceiver {
                 return;
             }
             // Same id but a different shape: treat as a fresh start.
-            startTransfer(transferId, totalChunks, totalInts, activityCode);
+            startTransfer(transferId, totalChunks, totalInts, activityCode,
+                          chunkInts);
         }
 
-        if (chunkIndex != _expectedIndex) {
-            // Duplicate or out-of-order chunk: tell the phone where
-            // this receiver actually is.
+        var received = _received as Array<Boolean>;
+        if (received[chunkIndex]) {
+            // Duplicate (re-send after a lost acknowledgement):
+            // tell the phone where this receiver actually is.
             acknowledge(version, transferId, chunkIndex, _expectedIndex, 0);
             return;
         }
 
         var payloadCount = message.size() - headerInts;
-        var expectedCount = totalInts - chunkIndex * CHUNK_INTS;
-        if (expectedCount > CHUNK_INTS) {
-            expectedCount = CHUNK_INTS;
+        var expectedCount = totalInts - chunkIndex * _chunkInts;
+        if (expectedCount > _chunkInts) {
+            expectedCount = _chunkInts;
         }
         if (payloadCount != expectedCount) {
             failTransfer(version, transferId, chunkIndex);
             return;
         }
         var stream = _stream as Array<Number>;
-        var offset = chunkIndex * CHUNK_INTS;
+        var offset = chunkIndex * _chunkInts;
         for (var j = 0; j < payloadCount; j += 1) {
             var value = message[headerInts + j];
             if (!(value instanceof Number)) {
@@ -151,9 +170,13 @@ class RouteReceiver {
             }
             stream[offset + j] = (value as Number).toNumber();
         }
-        _expectedIndex += 1;
+        received[chunkIndex] = true;
+        _receivedCount += 1;
+        while (_expectedIndex < _totalChunks && received[_expectedIndex]) {
+            _expectedIndex += 1;
+        }
 
-        if (_expectedIndex < _totalChunks) {
+        if (_receivedCount < _totalChunks) {
             acknowledge(version, transferId, chunkIndex, _expectedIndex, 0);
             return;
         }
@@ -161,6 +184,8 @@ class RouteReceiver {
         var routeData = RouteData.fromStream(stream);
         var receivedActivityCode = _activityCode;
         _stream = null;
+        _received = null;
+        _receivedCount = 0;
         _transferId = 0;
         _expectedIndex = 0;
         _activityCode = 0;
@@ -180,18 +205,27 @@ class RouteReceiver {
 
     private function startTransfer(transferId as Number, totalChunks as Number,
                                    totalInts as Number,
-                                   activityCode as Number) as Void {
+                                   activityCode as Number,
+                                   chunkInts as Number) as Void {
         _transferId = transferId;
         _totalChunks = totalChunks;
         _totalInts = totalInts;
         _activityCode = activityCode;
+        _chunkInts = chunkInts;
         _expectedIndex = 0;
         _stream = new Array<Number>[totalInts];
+        _received = new Array<Boolean>[totalChunks];
+        for (var i = 0; i < totalChunks; i += 1) {
+            (_received as Array<Boolean>)[i] = false;
+        }
+        _receivedCount = 0;
     }
 
     private function failTransfer(version as Number, transferId as Number,
                                   chunkIndex as Number) as Void {
         _stream = null;
+        _received = null;
+        _receivedCount = 0;
         _transferId = 0;
         _expectedIndex = 0;
         _activityCode = 0;

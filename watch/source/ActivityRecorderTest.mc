@@ -2,10 +2,17 @@ import Toybox.Activity;
 import Toybox.Lang;
 import Toybox.Test;
 
-// Run No Evil tests for ActivityRecorder (issue #23): code
-// mapping and the pure state-transition table. The real FIT
-// session calls are not exercised here; they need the simulator
-// activity-recording support / a real device (see watch/README).
+// Run No Evil tests for ActivityRecorder (issues #23, #42):
+// code mapping, the pure state-transition table, and the real
+// FIT session calls (createSession -> start -> pause/resume ->
+// lap -> save/discard) driven through ActivityRecorder in the
+// simulator. The real-session tests save/discard simulator
+// sessions, so run the test build in the simulator only, never
+// sideloaded on a real watch (the save would create a real
+// activity). What the simulator cannot prove -- FIT contents
+// (sport, laps, heart-rate/GPS samples), Garmin Connect sync,
+// and adopting a session left unsaved by a previous app run --
+// is listed in watch/README and still needs a real device.
 
 (:test)
 function testActivityCodeMapping(logger as Test.Logger) as Boolean {
@@ -104,5 +111,165 @@ function testFormatElapsed(logger as Test.Logger) as Boolean {
         && ActivityRecorder.formatElapsed(3723000).equals("1:02:03")
         && ActivityRecorder.formatElapsed(-5000).equals("0:00");
     logger.debug("format elapsed ok = " + ok);
+    return ok;
+}
+
+// Best-effort cleanup for the real-session tests below: if a step
+// fails or throws mid-flow, discard whatever session is still
+// open so it cannot leak into the next test (createSession would
+// otherwise hand the leftover session to that test).
+function discardActiveSession(recorder as ActivityRecorder,
+                              logger as Test.Logger) as Void {
+    try {
+        if (recorder.isRecording() || recorder.isPaused()) {
+            recorder.requestFinish();
+        }
+        if (recorder.isConfirming()) {
+            recorder.confirmDiscard();
+        }
+    } catch (ex) {
+        logger.debug("session cleanup failed: "
+                     + ex.getErrorMessage());
+    }
+}
+
+// Real FIT session, save path (issue #42): createSession ->
+// start -> lap -> pause/resume -> finish confirmation -> cancel
+// -> finish -> save, driven through ActivityRecorder exactly as
+// RouteView/RouteDelegate drive it. Verified in the simulator;
+// the FIT file contents, heart-rate/GPS samples in it, and the
+// Garmin Connect sync after save cannot be read back from a
+// test and still need a real device (see watch/README).
+(:test)
+function testRealSessionSaveFlow(logger as Test.Logger) as Boolean {
+    var recorder = new ActivityRecorder();
+    var ok = true;
+    try {
+        // Each step is evaluated before `ok` so a failed step
+        // never short-circuits the rest of the flow (and its
+        // cleanup) away.
+        ok = recorder.startForRoute(1) && ok;
+        ok = recorder.state() == 1 && recorder.code() == 1
+            && recorder.isRecording() && recorder.isActive()
+            && recorder.elapsedMs() >= 0 && ok;
+        // A re-sent route must not restart or re-type the
+        // running session.
+        ok = !recorder.startForRoute(6) && recorder.code() == 1
+            && recorder.state() == 1 && ok;
+        ok = recorder.addLap() && ok;
+        // Save/discard without the finish confirmation are
+        // no-ops on the real session too.
+        ok = !recorder.confirmSave() && !recorder.confirmDiscard()
+            && recorder.state() == 1 && ok;
+        ok = recorder.togglePause() && recorder.state() == 2
+            && recorder.isPaused() && ok;
+        // The elapsed timer is frozen while paused (exact: it
+        // is derived from the pause start, not from now).
+        var pausedElapsed = recorder.elapsedMs();
+        ok = recorder.elapsedMs() == pausedElapsed
+            && !recorder.addLap() && ok;
+        ok = recorder.togglePause() && recorder.state() == 1
+            && recorder.isRecording() && ok;
+        ok = recorder.requestFinish() && recorder.state() == 3
+            && recorder.isConfirming() && ok;
+        var confirmingElapsed = recorder.elapsedMs();
+        ok = recorder.elapsedMs() == confirmingElapsed
+            && !recorder.togglePause() && !recorder.addLap()
+            && !recorder.requestFinish()
+            && !recorder.startForRoute(2)
+            && recorder.state() == 3 && ok;
+        // Cancelling returns to recording, timer running again.
+        ok = recorder.cancelFinish() && recorder.state() == 1
+            && recorder.isRecording() && ok;
+        ok = recorder.requestFinish() && recorder.confirmSave()
+            && recorder.state() == 0 && recorder.code() == 0
+            && !recorder.isActive() && recorder.elapsedMs() == 0
+            && ok;
+    } catch (ex) {
+        logger.debug("real session save flow threw: "
+                     + ex.getErrorMessage());
+        discardActiveSession(recorder, logger);
+        return false;
+    }
+    if (recorder.isActive()) {
+        discardActiveSession(recorder, logger);
+        ok = false;
+    }
+    logger.debug("real session save flow ok = " + ok);
+    return ok;
+}
+
+// Real FIT session, discard path (issue #42), finishing from
+// the paused state: cancel must return to paused (not resume),
+// and discard must close the session back to idle.
+(:test)
+function testRealSessionDiscardFromPausedFlow(
+        logger as Test.Logger) as Boolean {
+    var recorder = new ActivityRecorder();
+    var ok = true;
+    try {
+        // Trail Run also exercises the trail sub-sport.
+        ok = recorder.startForRoute(3) && recorder.state() == 1
+            && recorder.code() == 3 && ok;
+        ok = recorder.togglePause() && recorder.state() == 2
+            && ok;
+        var pausedElapsed = recorder.elapsedMs();
+        ok = recorder.requestFinish() && recorder.state() == 3
+            && recorder.elapsedMs() == pausedElapsed && ok;
+        // Opened from paused, so cancelling returns to paused.
+        ok = recorder.cancelFinish() && recorder.state() == 2
+            && recorder.isPaused() && ok;
+        ok = recorder.togglePause() && recorder.state() == 1
+            && ok;
+        ok = recorder.togglePause() && recorder.state() == 2
+            && ok;
+        ok = recorder.requestFinish()
+            && recorder.confirmDiscard()
+            && recorder.state() == 0 && recorder.code() == 0
+            && !recorder.isActive() && recorder.elapsedMs() == 0
+            && ok;
+    } catch (ex) {
+        logger.debug("real session discard flow threw: "
+                     + ex.getErrorMessage());
+        discardActiveSession(recorder, logger);
+        return false;
+    }
+    if (recorder.isActive()) {
+        discardActiveSession(recorder, logger);
+        ok = false;
+    }
+    logger.debug("real session discard flow ok = " + ok);
+    return ok;
+}
+
+// Every activity code must be accepted by a real createSession
+// (sport/sub-sport pair) in the simulator, and sessions must be
+// creatable again after the previous one was discarded.
+(:test)
+function testRealSessionEveryActivityCode(
+        logger as Test.Logger) as Boolean {
+    var ok = true;
+    for (var code = 1; code <= 6; code += 1) {
+        var recorder = new ActivityRecorder();
+        try {
+            ok = recorder.startForRoute(code)
+                && recorder.state() == 1
+                && recorder.code() == code && ok;
+            ok = recorder.requestFinish()
+                && recorder.confirmDiscard()
+                && recorder.state() == 0
+                && !recorder.isActive() && ok;
+        } catch (ex) {
+            logger.debug("real session code " + code + " threw: "
+                         + ex.getErrorMessage());
+            discardActiveSession(recorder, logger);
+            ok = false;
+        }
+        if (recorder.isActive()) {
+            discardActiveSession(recorder, logger);
+            ok = false;
+        }
+    }
+    logger.debug("real session every code ok = " + ok);
     return ok;
 }

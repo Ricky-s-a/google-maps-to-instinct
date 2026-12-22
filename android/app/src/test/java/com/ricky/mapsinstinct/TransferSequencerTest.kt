@@ -13,32 +13,43 @@ class TransferSequencerTest {
         transferId: Int = TRANSFER_ID,
     ) = RoutePayload.WatchAck(transferId, chunkIndex, nextExpectedIndex, complete)
 
-    /** Drives one successful send of the chunk [action] asks for. */
-    private fun deliver(
+    /**
+     * Starts the chunk [action] asks for and returns the next
+     * pipelined send the sequencer issues (issue #47: the next
+     * chunk is issued at send start, without waiting for the
+     * delivery callback).
+     */
+    private fun start(
         sequencer: TransferSequencer,
         action: TransferSequencer.Action,
     ): TransferSequencer.Action {
         val send = action as TransferSequencer.Action.Send
-        assertEquals(TransferSequencer.Action.None, sequencer.onSendStarted(send.index))
-        return sequencer.onDeliverySuccess(send.index)
+        return sequencer.onSendStarted(send.index)
     }
 
     @Test
-    fun sendsChunksInOrderWithPacingAndSucceedsWithoutAnyAck() {
+    fun pipelinesChunksWithoutWaitingForDeliveryCallbacks() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 4)
         var action = sequencer.start()
         assertEquals(TransferSequencer.Action.Send(0, 0), action)
+        // Each send start immediately issues the next chunk after
+        // the pacing delay; no SUCCESS callback has arrived yet.
         for (index in 0 until 3) {
-            action = deliver(sequencer, action)
+            action = start(sequencer, action)
             assertEquals(
                 TransferSequencer.Action.Send(index + 1, TransferSequencer.PACING_MS),
                 action,
             )
         }
-        action = deliver(sequencer, action)
+        // All 4 chunks are in flight / scheduled (window full).
+        assertEquals(TransferSequencer.Action.None, start(sequencer, action))
+        // Deliveries may complete in any order.
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(2))
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(0))
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(3))
         assertEquals(
             TransferSequencer.Action.WaitGrace(TransferSequencer.ACK_GRACE_MS),
-            action,
+            sequencer.onDeliverySuccess(1),
         )
         // No acknowledgement ever arrives (issue #24): still success,
         // just unconfirmed.
@@ -51,10 +62,36 @@ class TransferSequencerTest {
     }
 
     @Test
+    fun windowLimitsInFlightChunks() {
+        val sequencer = TransferSequencer(
+            TRANSFER_ID,
+            totalChunks = TransferSequencer.WINDOW_SIZE + 2,
+        )
+        var action = sequencer.start()
+        repeat(TransferSequencer.WINDOW_SIZE) {
+            action = start(sequencer, action)
+        }
+        // Window is full: the last start issued nothing new beyond
+        // the window, and chunk WINDOW_SIZE is only issued once a
+        // delivery frees a slot.
+        assertEquals(TransferSequencer.Action.None, action)
+        assertEquals(
+            TransferSequencer.Action.Send(
+                TransferSequencer.WINDOW_SIZE,
+                TransferSequencer.PACING_MS,
+            ),
+            sequencer.onDeliverySuccess(0),
+        )
+    }
+
+    @Test
     fun completeAckDuringGraceConfirmsSuccessEarly() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 2)
-        var action = deliver(sequencer, sequencer.start())
-        action = deliver(sequencer, action)
+        var action = sequencer.start()
+        action = start(sequencer, action)
+        assertEquals(TransferSequencer.Action.None, start(sequencer, action))
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(0))
+        action = sequencer.onDeliverySuccess(1)
         assertTrue(action is TransferSequencer.Action.WaitGrace)
         assertEquals(
             TransferSequencer.Action.FinishSuccess(watchConfirmed = true),
@@ -89,8 +126,10 @@ class TransferSequencerTest {
             TransferSequencer.Action.Send(0, TransferSequencer.RETRY_DELAY_MS),
             retry,
         )
-        val action = deliver(sequencer, retry)
-        assertTrue(action is TransferSequencer.Action.WaitGrace)
+        assertEquals(TransferSequencer.Action.None, start(sequencer, retry))
+        assertTrue(
+            sequencer.onDeliverySuccess(0) is TransferSequencer.Action.WaitGrace,
+        )
         assertEquals(
             TransferSequencer.Action.FinishSuccess(watchConfirmed = false),
             sequencer.onGraceTimeout(),
@@ -104,6 +143,8 @@ class TransferSequencerTest {
         var action = sequencer.start()
         repeat(TransferSequencer.MAX_ATTEMPTS_PER_CHUNK) { attempt ->
             val send = action as TransferSequencer.Action.Send
+            // Pipelined sends of chunks 1 and 2 are issued alongside;
+            // this test only drives chunk 0's failures.
             sequencer.onSendStarted(send.index)
             action = sequencer.onDeliveryFailure(0, retryable = true, message = "nope")
             if (attempt < TransferSequencer.MAX_ATTEMPTS_PER_CHUNK - 1) {
@@ -126,24 +167,25 @@ class TransferSequencerTest {
     }
 
     @Test
-    fun ackReportingMissingChunkRewindsDuringGrace() {
+    fun ackReportingMissingChunkDuringGraceResendsOnlyThatChunk() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 3)
         var action = sequencer.start()
-        repeat(3) { action = deliver(sequencer, action) }
-        assertTrue(action is TransferSequencer.Action.WaitGrace)
-        // Chunk 1 never reached the receiver; chunk 2 was rejected
-        // as out-of-order. The final chunk's ACK proves it.
+        repeat(3) { action = start(sequencer, action) }
+        assertEquals(TransferSequencer.Action.None, action)
+        repeat(3) { sequencer.onDeliverySuccess(it) }
+        // Chunk 1 never reached the receiver; chunk 2 is buffered
+        // there (issue #47), so only chunk 1 is re-sent.
         assertEquals(
             TransferSequencer.Action.Send(1, TransferSequencer.PACING_MS),
             sequencer.onAck(ack(chunkIndex = 2, nextExpectedIndex = 1)),
         )
-        action = deliver(sequencer, TransferSequencer.Action.Send(1, 0))
         assertEquals(
-            TransferSequencer.Action.Send(2, TransferSequencer.PACING_MS),
-            action,
+            TransferSequencer.Action.None,
+            start(sequencer, TransferSequencer.Action.Send(1, 0)),
         )
-        action = deliver(sequencer, action)
-        assertTrue(action is TransferSequencer.Action.WaitGrace)
+        assertTrue(
+            sequencer.onDeliverySuccess(1) is TransferSequencer.Action.WaitGrace,
+        )
         assertEquals(
             TransferSequencer.Action.FinishSuccess(watchConfirmed = true),
             sequencer.onAck(ack(chunkIndex = 2, nextExpectedIndex = 3, complete = true)),
@@ -151,35 +193,28 @@ class TransferSequencerTest {
     }
 
     @Test
-    fun ackReportingMissingChunkWhileInFlightRewindsAfterDelivery() {
+    fun ackReportingMissingChunkWhileOthersInFlightQueuesResend() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 3)
         var action = sequencer.start()
-        action = deliver(sequencer, action) // chunk 0 delivered
-        val send = action as TransferSequencer.Action.Send
-        sequencer.onSendStarted(send.index) // chunk 1 in flight
-        // Watch says it is still missing chunk 0, so chunk 1 will be
-        // rejected; rewind once its delivery resolves.
-        assertEquals(
-            TransferSequencer.Action.None,
-            sequencer.onAck(ack(chunkIndex = 1, nextExpectedIndex = 0)),
-        )
+        action = start(sequencer, action) // chunk 0 in flight, 1 scheduled
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(0))
+        action = start(sequencer, action) // chunk 1 in flight, 2 scheduled
+        // Watch says it is still missing chunk 0. The re-send is
+        // queued behind the pipelined sends and issued as soon as
+        // the window has room.
         assertEquals(
             TransferSequencer.Action.Send(0, TransferSequencer.PACING_MS),
-            sequencer.onDeliverySuccess(1),
+            sequencer.onAck(ack(chunkIndex = 1, nextExpectedIndex = 0)),
         )
     }
 
     @Test
-    fun normalAndStaleAcksDoNotDisturbPacing() {
+    fun normalAndStaleAcksDoNotDisturbPipelining() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 3)
-        var action = deliver(sequencer, sequencer.start()) // chunk 0 done, pacing
+        var action = sequencer.start()
+        action = start(sequencer, action)
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(0))
         // Normal progress ACK for chunk 0.
-        assertEquals(
-            TransferSequencer.Action.None,
-            sequencer.onAck(ack(chunkIndex = 0, nextExpectedIndex = 1)),
-        )
-        action = deliver(sequencer, action) // chunk 1 done, pacing
-        // Delayed ACK for chunk 0 must not rewind over chunk 1.
         assertEquals(
             TransferSequencer.Action.None,
             sequencer.onAck(ack(chunkIndex = 0, nextExpectedIndex = 1)),
@@ -191,21 +226,25 @@ class TransferSequencerTest {
                 ack(chunkIndex = 2, nextExpectedIndex = 3, complete = true, transferId = 999),
             ),
         )
-        action = deliver(sequencer, action)
-        assertTrue(action is TransferSequencer.Action.WaitGrace)
+        action = start(sequencer, action)
+        assertEquals(TransferSequencer.Action.None, start(sequencer, action))
+        assertEquals(TransferSequencer.Action.None, sequencer.onDeliverySuccess(1))
+        assertTrue(
+            sequencer.onDeliverySuccess(2) is TransferSequencer.Action.WaitGrace,
+        )
     }
 
     @Test
     fun validationFailureAckFailsTransfer() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 2)
-        deliver(sequencer, sequencer.start())
+        start(sequencer, sequencer.start())
         val failure = sequencer.onAck(ack(chunkIndex = 0, nextExpectedIndex = -1))
         assertTrue(failure is TransferSequencer.Action.Fail)
         assertTrue(sequencer.finished)
     }
 
     @Test
-    fun ackRewindLoopIsBoundedByTotalSendBudget() {
+    fun ackResendLoopIsBoundedByTotalSendBudget() {
         val sequencer = TransferSequencer(TRANSFER_ID, totalChunks = 1)
         var action: TransferSequencer.Action = sequencer.start()
         var guard = 0

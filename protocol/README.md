@@ -6,11 +6,11 @@ The wire format itself is documented where it is implemented:
 `watch/source/RouteData.mc` (receiver). This directory holds the
 shared test fixture that keeps the two sides honest (issue #40).
 
-## Golden fixture (payload v2)
+## Golden fixture (payload v3)
 
-`payload-v2-golden.txt` pins one fixed transfer — 120 route
+`payload-v3-golden.txt` pins one fixed transfer — 120 route
 points, 5 roads (200 road points), 5,432 m, activity code 3
-(trail run), 651 stream ints split into 3 chunks — as the exact
+(trail run), 651 stream ints split into 2 chunks — as the exact
 chunk messages the phone sends, headers included.
 
 Both test suites verify the same ints:

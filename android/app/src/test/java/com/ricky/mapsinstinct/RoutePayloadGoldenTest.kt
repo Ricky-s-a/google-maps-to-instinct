@@ -9,9 +9,9 @@ import org.junit.Test
 /**
  * Golden test for the phone -> watch wire format (issue #40).
  *
- * protocol/payload-v2-golden.txt at the repository root pins one
+ * protocol/payload-v3-golden.txt at the repository root pins one
  * fixed transfer: 120 route points, 5 roads (200 road points),
- * TRAIL_RUN, split into 3 chunks. This test asserts the encoder
+ * TRAIL_RUN, split into 2 chunks. This test asserts the encoder
  * reproduces those chunk ints exactly for the documented input
  * geometry; the watch Run No Evil tests feed the same ints (via
  * the generated watch/source/PayloadGoldenFixture.mc) to
@@ -36,7 +36,7 @@ class RoutePayloadGoldenTest {
         var dir: File? = File(workingDir)
         var fixtureFile: File? = null
         while (dir != null && fixtureFile == null) {
-            val candidate = File(dir, "protocol/payload-v2-golden.txt")
+            val candidate = File(dir, "protocol/payload-v3-golden.txt")
             if (candidate.isFile) {
                 fixtureFile = candidate
             } else {
@@ -44,7 +44,7 @@ class RoutePayloadGoldenTest {
             }
         }
         if (fixtureFile == null) {
-            fail("protocol/payload-v2-golden.txt not found above " +
+            fail("protocol/payload-v3-golden.txt not found above " +
                 workingDir)
         }
         val metadata = mutableMapOf<String, Int>()
