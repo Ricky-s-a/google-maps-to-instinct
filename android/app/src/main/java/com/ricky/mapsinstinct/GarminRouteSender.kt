@@ -579,11 +579,11 @@ class ConnectIqGarminRouteSender internal constructor(
         val app = transfer.app ?: return
         val chunks = transfer.encoded.chunks
         if (index !in chunks.indices) return
-        val budgetAction = transfer.sequencer.onSendStarted(index)
-        if (budgetAction is TransferSequencer.Action.Fail) {
-            executeActionLocked(transfer, budgetAction)
-            return
-        }
+        // Starting this send issues the next pipelined send (or a
+        // terminal failure if the send budget is exhausted).
+        val nextAction = transfer.sequencer.onSendStarted(index)
+        executeActionLocked(transfer, nextAction)
+        if (nextAction is TransferSequencer.Action.Fail) return
         if (transfer.firstChunkAtMs == 0L) {
             transfer.firstChunkAtMs = clock()
         }
