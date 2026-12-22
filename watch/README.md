@@ -107,6 +107,26 @@ monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
 monkeydo bin/route-test.prg instinct2x -t
 ```
 
+Headless (no display, no Docker): one command builds the test prg,
+starts Xvfb and the simulator, retries monkeydo until the simulator
+accepts the connection, and reports PASSED/FAILED from the output
+marker (monkeydo exits non-zero even when every test passes):
+
+```sh
+watch/run-tests-headless.sh
+```
+
+Prerequisites: Xvfb, the device definition and simulator fonts under
+`~/.Garmin/ConnectIQ`, and the signing key. On Linux the simulator
+also links against legacy WebKit2GTK libraries; if they are not
+installed system-wide, point `CIQ_COMPAT_LIBS` at a directory
+containing them (default `$HOME/opt/ciq-compat-libs`, empty string
+disables). `CIQ_SDK_BIN`, `DEVICE`, `DEVELOPER_KEY`, `XVFB_BIN`,
+`DISPLAY_NUM`, and `JAVA_HOME` can also be overridden; see the
+script header. This covers unit/internal-integration checks only:
+BLE transfer and ACKs, compass behaviour, vibration, and FIT save
+to Garmin Connect sync still need a real-device E2E run.
+
 ## Status
 
 - Builds with Connect IQ SDK 8.4.0 for instinct2x
