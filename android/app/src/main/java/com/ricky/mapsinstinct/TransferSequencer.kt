@@ -2,38 +2,44 @@ package com.ricky.mapsinstinct
 
 /**
  * Pure sequencing logic for sending payload chunks to the watch
- * (issue #24).
+ * (issues #24, #47).
  *
  * The watch acknowledgement cannot be relied on: Garmin Connect
  * Mobile has a known bug where watch -> phone
  * `Communications.transmit` messages never reach the companion app,
  * even though phone -> watch delivery works. The sender therefore
- * does not stop-and-wait on acknowledgements. Instead it sends the
- * chunks strictly in order, paced, and treats a `sendMessage`
- * SUCCESS (delivery to the watch app mailbox) for every chunk as
- * success. The watch receiver reassembles sequentially and
- * deduplicates by chunk index, so in-order mailbox delivery is
- * enough for it to display the route.
+ * does not stop-and-wait on acknowledgements, and since issue #47
+ * it does not stop-and-wait on `sendMessage` SUCCESS either: on a
+ * real watch each chunk's SUCCESS callback took ~3.6 s (9 chunks,
+ * 32.7 s of send time), so waiting for it before sending the next
+ * chunk made the round-trip latency, not the data volume, the
+ * bottleneck. Instead up to [WINDOW_SIZE] chunks are in flight at
+ * once, paced by [PACING_MS] between send starts, and mailbox
+ * delivery (SUCCESS) of every chunk is still what counts as
+ * success. The watch receiver buffers out-of-order chunks and
+ * deduplicates by chunk index (issue #47), so pipelined delivery
+ * in any order reassembles correctly.
  *
  * Acknowledgements are still used when they do arrive:
  * - a complete acknowledgement finishes the transfer as
  *   watch-confirmed (early, without waiting out the grace period);
- * - an acknowledgement reporting a missing earlier chunk rewinds
- *   the sender to that chunk (later chunks were rejected by the
- *   receiver, which does not buffer out-of-order chunks);
+ * - an acknowledgement reporting a missing chunk queues a re-send
+ *   of just that chunk (later chunks are buffered by the receiver,
+ *   so they do not need re-sending);
  * - a validation-failure acknowledgement fails the transfer.
  *
- * After the last chunk is delivered, the sender waits
- * [ACK_GRACE_MS] for a possible complete acknowledgement before
- * reporting (unconfirmed) success, so environments where ACKs work
- * still show confirmation. No acknowledgement within the grace
- * period is not an error.
+ * After every chunk is delivered, the sender waits [ACK_GRACE_MS]
+ * for a possible complete acknowledgement before reporting
+ * (unconfirmed) success, so environments where ACKs work still
+ * show confirmation. No acknowledgement within the grace period is
+ * not an error.
  *
  * This class is deliberately free of Android / Connect IQ types so
  * the sequencing can be unit-tested. The caller executes the
  * returned [Action]s: [Action.Send] after its delay (calling
- * [onSendStarted] when the send actually starts), [Action.WaitGrace]
- * by scheduling [onGraceTimeout], and the terminal actions by
+ * [onSendStarted] when the send actually starts, which may return
+ * the next pipelined [Action.Send]), [Action.WaitGrace] by
+ * scheduling [onGraceTimeout], and the terminal actions by
  * reporting the result.
  */
 class TransferSequencer(
@@ -57,12 +63,8 @@ class TransferSequencer(
         data object None : Action
     }
 
-    /** Next chunk index to send (== totalChunks once all delivered). */
+    /** Next never-sent chunk index (== totalChunks once all started). */
     var nextIndex: Int = 0
-        private set
-
-    /** Chunk currently being sent, or -1 between sends. */
-    var inFlightIndex: Int = -1
         private set
 
     var totalSends: Int = 0
@@ -71,77 +73,77 @@ class TransferSequencer(
     var finished: Boolean = false
         private set
 
-    /** Consecutive failed attempts for the current chunk. */
-    private var attempt: Int = 0
+    /** Chunks whose send is scheduled but has not started yet. */
+    private val scheduled = mutableSetOf<Int>()
+
+    /** Chunks sent and waiting for their send-status callback. */
+    private val inFlight = mutableSetOf<Int>()
+
+    /** Chunks with a SUCCESS (mailbox delivery) callback. */
+    private val delivered = mutableSetOf<Int>()
+
+    /** Chunks queued for re-send (failure retry / ACK-reported gap). */
+    private val resendQueue = ArrayDeque<Int>()
+
+    /** Failed attempts per chunk, for the retry cap. */
+    private val attempts = IntArray(totalChunks)
 
     /** Highest chunkIndex an acknowledgement has been seen for. */
     private var lastAckChunkIndex: Int = -1
 
-    /**
-     * Rewind requested by an acknowledgement that arrived while a
-     * (doomed, out-of-order) chunk was still in flight.
-     */
-    private var pendingRewind: Int? = null
+    /** True while [index] is waiting for its send-status callback. */
+    fun isInFlight(index: Int): Boolean = index in inFlight
 
     fun start(): Action {
         if (finished) return Action.None
-        return Action.Send(0, 0)
+        return nextSendAction(delayMs = 0) ?: Action.None
     }
 
     /**
      * Records that sending chunk [index] has actually started.
-     * Returns a terminal [Action.Fail] if the total-send budget is
+     * Returns the next pipelined [Action.Send] if the window has
+     * room, a terminal [Action.Fail] if the total-send budget is
      * exhausted (guards against acknowledgement rewind loops), else
      * [Action.None].
      */
     fun onSendStarted(index: Int): Action {
         if (finished) return Action.None
+        scheduled.remove(index)
         totalSends += 1
         if (totalSends > totalChunks * MAX_SENDS_PER_CHUNK + MAX_SENDS_SLACK) {
             return fail("Watch transfer did not converge; please share again.")
         }
-        inFlightIndex = index
-        nextIndex = index
-        return Action.None
+        inFlight.add(index)
+        return nextSendAction(delayMs = PACING_MS) ?: Action.None
     }
 
     /** `sendMessage` reported SUCCESS (mailbox delivery) for [index]. */
     fun onDeliverySuccess(index: Int): Action {
-        if (finished || inFlightIndex != index) return Action.None
-        inFlightIndex = -1
-        attempt = 0
-        val rewind = pendingRewind
-        pendingRewind = null
-        if (rewind != null && rewind <= index) {
-            // The watch told us (via ACK) that it is missing an
-            // earlier chunk; everything from there on was rejected
-            // as out-of-order, so resend from the missing chunk.
-            nextIndex = rewind
-            return Action.Send(rewind, PACING_MS)
+        if (finished || !inFlight.remove(index)) return Action.None
+        delivered.add(index)
+        attempts[index] = 0
+        if (delivered.size >= totalChunks && resendQueue.isEmpty()) {
+            return Action.WaitGrace(ACK_GRACE_MS)
         }
-        nextIndex = index + 1
-        return if (nextIndex < totalChunks) {
-            Action.Send(nextIndex, PACING_MS)
-        } else {
-            Action.WaitGrace(ACK_GRACE_MS)
-        }
+        return nextSendAction(delayMs = PACING_MS) ?: Action.None
     }
 
     /**
      * `sendMessage` failed for [index]. Non-[retryable] failures
      * (message too large, invalid format/device) fail immediately;
-     * retryable ones resend the same chunk up to
+     * retryable ones queue a re-send of the same chunk up to
      * [MAX_ATTEMPTS_PER_CHUNK] total attempts. A send-status timeout
      * is reported through here as retryable: the chunk may still
      * have been delivered, but the receiver deduplicates by index.
+     * Other in-flight chunks keep going either way.
      */
     fun onDeliveryFailure(index: Int, retryable: Boolean, message: String): Action {
-        if (finished || inFlightIndex != index) return Action.None
-        inFlightIndex = -1
+        if (finished || !inFlight.remove(index)) return Action.None
         if (!retryable) return fail(message)
-        attempt += 1
-        if (attempt >= MAX_ATTEMPTS_PER_CHUNK) return fail(message)
-        return Action.Send(index, RETRY_DELAY_MS)
+        attempts[index] += 1
+        if (attempts[index] >= MAX_ATTEMPTS_PER_CHUNK) return fail(message)
+        queueResend(index)
+        return nextSendAction(delayMs = RETRY_DELAY_MS) ?: Action.None
     }
 
     /** A watch acknowledgement arrived (bonus signal; see class doc). */
@@ -157,35 +159,55 @@ class TransferSequencer(
         if (ack.chunkIndex < lastAckChunkIndex) return Action.None
         lastAckChunkIndex = ack.chunkIndex
         val missing = ack.nextExpectedIndex
-        val highestSent = maxOf(inFlightIndex, nextIndex - 1)
-        // An acknowledgement for an older chunk than the latest one
-        // sent describes the receiver state before that chunk was
-        // processed; acting on it would rewind over chunks that are
-        // already on their way. Only the latest chunk's
-        // acknowledgement can prove a chunk is really missing.
-        if (ack.chunkIndex < highestSent) return Action.None
-        // Normal progress: the watch expects the chunk we are about
-        // to send (or the one already in flight). Nothing to change.
-        if (missing > highestSent) return Action.None
-        if (missing == inFlightIndex) return Action.None
-        if (missing == nextIndex && inFlightIndex < 0) return Action.None
-        // The watch is missing chunk `missing`, which we already
-        // sent once. Chunks after it were rejected out-of-order.
-        if (inFlightIndex >= 0) {
-            pendingRewind = minOf(pendingRewind ?: missing, missing)
-            return Action.None
-        }
-        attempt = 0
-        nextIndex = missing
-        return Action.Send(missing, PACING_MS)
+        if (missing >= totalChunks) return Action.None
+        // Normal progress, or the missing chunk is already on its
+        // way: nothing to change. A stale ACK for an older chunk
+        // also lands here, because by the time it arrives the chunk
+        // it calls missing has usually been delivered already; if
+        // it truly is missing, queueing one duplicate re-send is
+        // harmless (the receiver deduplicates).
+        if (missing in inFlight || missing in scheduled) return Action.None
+        if (missing >= nextIndex && missing !in delivered) return Action.None
+        // The watch is missing a chunk we already delivered to the
+        // mailbox. Later chunks are buffered by the receiver, so
+        // re-sending just this one is enough.
+        delivered.remove(missing)
+        queueResend(missing)
+        return nextSendAction(delayMs = PACING_MS) ?: Action.None
     }
 
     /** The post-delivery acknowledgement grace period elapsed. */
     fun onGraceTimeout(): Action {
         if (finished) return Action.None
-        if (inFlightIndex >= 0 || nextIndex < totalChunks) return Action.None
+        if (delivered.size < totalChunks || resendQueue.isNotEmpty() ||
+            inFlight.isNotEmpty() || scheduled.isNotEmpty()
+        ) {
+            return Action.None
+        }
         finished = true
         return Action.FinishSuccess(watchConfirmed = false)
+    }
+
+    private fun queueResend(index: Int) {
+        if (index !in resendQueue && index !in scheduled && index !in inFlight) {
+            resendQueue.addLast(index)
+        }
+    }
+
+    /**
+     * Issues the next [Action.Send] if the in-flight window has
+     * room: queued re-sends first, then never-sent chunks in order.
+     */
+    private fun nextSendAction(delayMs: Long): Action.Send? {
+        if (finished) return null
+        if (scheduled.size + inFlight.size >= WINDOW_SIZE) return null
+        val index = when {
+            resendQueue.isNotEmpty() -> resendQueue.removeFirst()
+            nextIndex < totalChunks -> nextIndex++
+            else -> return null
+        }
+        scheduled.add(index)
+        return Action.Send(index, delayMs)
     }
 
     private fun fail(message: String): Action {
@@ -195,17 +217,19 @@ class TransferSequencer(
 
     companion object {
         /**
-         * Pause between a chunk's mailbox delivery and sending the
-         * next one. `sendMessage` SUCCESS only proves Garmin Connect
-         * Mobile accepted the message; the watch still has to drain
-         * its mailbox and run the receiver, which rejects (does not
-         * buffer) out-of-order chunks. Each chunk is 245 ints
-         * (~1 KB serialized). 400 ms (the original value) made
-         * pacing alone cost ~7 s on a maximal payload; 150 ms
-         * still leaves the watch ample time to drain one message
-         * before the next arrives and cuts that to ~2.7 s
-         * (issue #35; verify on a real watch that no chunk is
-         * dropped or reordered).
+         * Chunks allowed in flight (scheduled + sent) at once
+         * (issue #47). The receiver buffers out-of-order chunks,
+         * so the window only needs to stay small enough not to
+         * flood Garmin Connect Mobile's mailbox queue; 4 covers a
+         * typical 3-5 chunk transfer in one wave.
+         */
+        const val WINDOW_SIZE = 4
+
+        /**
+         * Pause between send starts. With pipelining this no
+         * longer gates on the ~3.6 s SUCCESS round-trip; it just
+         * spreads the sendMessage calls so Garmin Connect Mobile
+         * can queue them in order.
          */
         const val PACING_MS = 150L
 
@@ -215,7 +239,7 @@ class TransferSequencer(
          * Connect Mobile (issue #24), so this wait was a fixed
          * 3 s tax on every share before the success text showed;
          * 1 s still lets a working ACK confirm and lets a
-         * missing-chunk ACK rewind, at a third of the cost.
+         * missing-chunk ACK queue a re-send, at a third of the cost.
          */
         const val ACK_GRACE_MS = 1_000L
 

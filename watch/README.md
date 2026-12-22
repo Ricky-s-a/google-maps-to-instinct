@@ -24,7 +24,7 @@ rotated. Button allocation is documented in
 Activity recording (issue #23): the phone picks the activity
 type at share time (walk / run / trail run / hike /
 mountaineering / cycling / no recording) and sends its code in
-the protocol version 2 chunk header. When the route arrives and
+the protocol version 3 chunk header. When the route arrives and
 validates, `source/ActivityRecorder.mc` starts a FIT session of
 that type in this app (heart-rate sensor enabled first, GPS
 already continuous), so the activity syncs to Garmin Connect
@@ -39,16 +39,17 @@ Back likewise opens an Exit / Cancel confirmation defaulting
 to Cancel instead of exiting at once. The timer pauses during
 the confirmation. A route re-sent during an active recording
 only swaps the displayed route; the running session keeps its
-type and timer. Protocol version 1 chunks from an old phone app
-are still accepted and mean no recording; a version 1 watch app
-ignores version 2 chunks, so update the watch app before the
+type and timer. Protocol version 1/2 chunks from an old phone app
+are still accepted (version 1 means no recording); an older watch
+app rejects version 3 chunks, so update the watch app before the
 phone app.
 
 Routes arrive from the Android companion app over Connect IQ phone
 messages (issue #3): `source/RouteReceiver.mc` reassembles the
 chunked integer-meter payload (acknowledging every chunk as a bonus
-signal; the phone sends in order with pacing and does not wait for
-acknowledgements, issue #24), `source/RouteData.mc` validates and
+signal; the phone pipelines chunks with pacing and does not wait
+for acknowledgements, issues #24/#47, and this receiver buffers
+out-of-order chunks), `source/RouteData.mc` validates and
 holds it, and the view swaps it in. Messages queued while the app
 is not running are delivered when it opens. Until the first route
 arrives, a built-in sample route near Kanamachi is shown. The

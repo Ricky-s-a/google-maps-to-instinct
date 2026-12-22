@@ -167,6 +167,13 @@ class ConnectIqGarminRouteSender internal constructor(
         var app: ConnectIqAppHandle? = null
         val sequencer = TransferSequencer(encoded.transferId, encoded.chunks.size)
         var timeout: TransferScheduler.Cancellable? = null
+
+        // Pipelined sends (issue #47) need one timer per scheduled
+        // chunk and one send-status timeout per in-flight chunk;
+        // the single [timeout] slot above only covers the
+        // connect/open/grace phases.
+        val scheduledSends = mutableMapOf<Int, TransferScheduler.Cancellable>()
+        val chunkTimeouts = mutableMapOf<Int, TransferScheduler.Cancellable>()
         var finished: Boolean = false
     }
 
@@ -224,6 +231,10 @@ class ConnectIqGarminRouteSender internal constructor(
             if (old != null) {
                 old.finished = true
                 cancelTimeoutLocked(old)
+                old.scheduledSends.values.forEach { it.cancel() }
+                old.scheduledSends.clear()
+                old.chunkTimeouts.values.forEach { it.cancel() }
+                old.chunkTimeouts.clear()
                 shutdownLocked(old)
             }
         }
@@ -502,20 +513,32 @@ class ConnectIqGarminRouteSender internal constructor(
     // -- Chunk transfer ----------------------------------------------------
     //
     // Sequencing decisions live in TransferSequencer (unit-tested,
-    // issue #24): chunks are sent strictly in order with pacing, a
-    // sendMessage SUCCESS (mailbox delivery) advances to the next
-    // chunk, and watch acknowledgements are only a bonus signal
-    // (confirmation / missing-chunk rewind), never a requirement.
+    // issues #24, #47): chunks are pipelined with pacing instead of
+    // waiting for each sendMessage SUCCESS (a ~3.6 s round-trip per
+    // chunk on a real watch), mailbox delivery of every chunk is
+    // success, and watch acknowledgements are only a bonus signal
+    // (confirmation / missing-chunk re-send), never a requirement.
 
     private fun executeActionLocked(
         transfer: Transfer,
         action: TransferSequencer.Action,
     ) {
         when (action) {
-            is TransferSequencer.Action.Send ->
-                scheduleTimeoutLocked(transfer, action.delayMs) {
-                    sendChunkLocked(transfer, action.index)
-                }
+            is TransferSequencer.Action.Send -> {
+                // One timer per scheduled chunk: several pipelined
+                // sends can be pending at once (issue #47), so this
+                // must not go through the single timeout slot.
+                transfer.scheduledSends[action.index]?.cancel()
+                transfer.scheduledSends[action.index] =
+                    scheduler.postDelayed(action.delayMs) {
+                        synchronized(lock) {
+                            transfer.scheduledSends.remove(action.index)
+                            if (isActiveLocked(transfer)) {
+                                sendChunkLocked(transfer, action.index)
+                            }
+                        }
+                    }
+            }
             is TransferSequencer.Action.WaitGrace -> {
                 transfer.graceStartedAtMs = clock()
                 postResult(transfer.onResult, "Confirming with watch...")
@@ -573,19 +596,24 @@ class ConnectIqGarminRouteSender internal constructor(
         // if the chunk was in fact delivered. The first chunk gets
         // longer, as Garmin Connect Mobile may still be waking up /
         // showing the open-app prompt.
-        scheduleTimeoutLocked(
-            transfer,
+        transfer.chunkTimeouts[index]?.cancel()
+        transfer.chunkTimeouts[index] = scheduler.postDelayed(
             if (index == 0) FIRST_SEND_STATUS_TIMEOUT_MS else SEND_STATUS_TIMEOUT_MS,
         ) {
-            executeActionLocked(
-                transfer,
-                transfer.sequencer.onDeliveryFailure(
-                    index,
-                    retryable = true,
-                    message = "Sending to the watch timed out. " +
-                        "Check the watch connection and share again.",
-                ),
-            )
+            synchronized(lock) {
+                transfer.chunkTimeouts.remove(index)
+                if (isActiveLocked(transfer)) {
+                    executeActionLocked(
+                        transfer,
+                        transfer.sequencer.onDeliveryFailure(
+                            index,
+                            retryable = true,
+                            message = "Sending to the watch timed out. " +
+                                "Check the watch connection and share again.",
+                        ),
+                    )
+                }
+            }
         }
         try {
             gateway.sendMessage(
@@ -598,13 +626,15 @@ class ConnectIqGarminRouteSender internal constructor(
                     ) {
                         synchronized(lock) {
                             if (!isActiveLocked(transfer)) return
-                            if (transfer.sequencer.inFlightIndex != index) return
-                            cancelTimeoutLocked(transfer)
+                            if (!transfer.sequencer.isInFlight(index)) return
+                            transfer.chunkTimeouts.remove(index)?.cancel()
                             val action = when (status) {
                                 ConnectIqMessageStatus.SUCCESS ->
                                     // Delivered to the watch app mailbox.
-                                    // Advance without waiting for the
-                                    // watch acknowledgement (issue #24).
+                                    // Pipelined sends are already on
+                                    // their way (issue #47); no waiting
+                                    // for the watch acknowledgement
+                                    // either (issue #24).
                                     transfer.sequencer.onDeliverySuccess(index)
                                 ConnectIqMessageStatus.FAILURE_MESSAGE_TOO_LARGE,
                                 ConnectIqMessageStatus.FAILURE_INVALID_FORMAT,
@@ -631,7 +661,7 @@ class ConnectIqGarminRouteSender internal constructor(
         } catch (e: ConnectIqInvalidStateException) {
             failLocked(transfer, "Garmin connection is not ready (${e.message}).")
         } catch (e: ConnectIqServiceUnavailableException) {
-            cancelTimeoutLocked(transfer)
+            transfer.chunkTimeouts.remove(index)?.cancel()
             executeActionLocked(
                 transfer,
                 transfer.sequencer.onDeliveryFailure(
@@ -664,6 +694,10 @@ class ConnectIqGarminRouteSender internal constructor(
         if (transfer.finished) return
         transfer.finished = true
         cancelTimeoutLocked(transfer)
+        transfer.scheduledSends.values.forEach { it.cancel() }
+        transfer.scheduledSends.clear()
+        transfer.chunkTimeouts.values.forEach { it.cancel() }
+        transfer.chunkTimeouts.clear()
         if (active === transfer) active = null
         shutdownLocked(transfer)
         postResult(transfer.onResult, message + "\n" + timingSummary(transfer))

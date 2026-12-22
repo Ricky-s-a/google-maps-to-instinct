@@ -20,11 +20,11 @@ import org.junit.Test
 class GarminRouteSenderTest {
 
     @Test
-    fun sendsChunksInOrderWithPacingAndSucceedsWithoutAck() {
+    fun pipelinesChunksWithPacingAndSucceedsWithoutAck() {
         val harness = SenderHarness()
-        // 250 route points -> 506 payload ints -> 3 chunks.
+        // 500 route points -> 1006 payload ints -> 3 chunks.
         harness.send(
-            pointCount = 250,
+            pointCount = 500,
             priorTimings = listOf(PhaseTiming("resolve", 300)),
         )
         assertEquals(listOf("Connecting to watch..."), harness.results)
@@ -66,20 +66,22 @@ class GarminRouteSenderTest {
         // Chunk header: version, transferId, index, totalChunks,
         // totalInts, activityCode (Walk = 1).
         assertEquals(
-            listOf(2, FIRST_TRANSFER_ID, 0, 3, 506, 1),
+            listOf(3, FIRST_TRANSFER_ID, 0, 3, 1006, 1),
             gateway.sentMessages[0].message.subList(0, 6),
         )
         assertSame(gateway.scriptedConnectedDevices[0], gateway.sentMessages[0].device)
         assertEquals("Sending route to watch... 1/3", harness.results.last())
 
-        // Mailbox delivery advances after the pacing delay, not before.
+        // Pipelining (issue #47): chunk 1 is issued one pacing
+        // delay after chunk 0 started, without waiting for chunk
+        // 0's delivery callback.
         harness.respondSend(0)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS - 1)
         assertEquals(listOf(0), gateway.sentChunkIndices)
         harness.scheduler.advanceBy(1)
         assertEquals(listOf(0, 1), gateway.sentChunkIndices)
         assertEquals(
-            listOf(2, FIRST_TRANSFER_ID, 1, 3, 506, 1),
+            listOf(3, FIRST_TRANSFER_ID, 1, 3, 1006, 1),
             gateway.sentMessages[1].message.subList(0, 6),
         )
 
@@ -97,7 +99,7 @@ class GarminRouteSenderTest {
         val finalMessage = harness.results.last()
         assertTrue(
             finalMessage,
-            finalMessage.startsWith("Route sent to watch: 250 points,"),
+            finalMessage.startsWith("Route sent to watch: 500 points,"),
         )
         assertTrue(
             finalMessage,
@@ -149,7 +151,7 @@ class GarminRouteSenderTest {
     @Test
     fun completeAckDuringGraceConfirmsSuccessEarly() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
         harness.respondSend(0)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
@@ -205,9 +207,9 @@ class GarminRouteSenderTest {
     }
 
     @Test
-    fun ackReportingMissingChunkDuringGraceRewindsAndResends() {
+    fun ackReportingMissingChunkDuringGraceResendsOnlyThatChunk() {
         val harness = SenderHarness()
-        harness.send(pointCount = 250) // 3 chunks
+        harness.send(pointCount = 500) // 3 chunks
         harness.driveToFirstChunk()
         harness.respondSend(0)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
@@ -216,16 +218,13 @@ class GarminRouteSenderTest {
         harness.respondSend(2)
         assertEquals("Confirming with watch...", harness.results.last())
 
-        // Watch is missing chunk 1; chunk 2 was rejected out of order.
-        // Resend starts from chunk 1 after the pacing delay.
+        // Watch is missing chunk 1; chunk 2 is buffered there
+        // (issue #47), so only chunk 1 is re-sent, after pacing.
         harness.ack(chunkIndex = 2, nextExpectedIndex = 1)
         assertEquals(listOf(0, 1, 2), harness.gateway.sentChunkIndices)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
         assertEquals(listOf(0, 1, 2, 1), harness.gateway.sentChunkIndices)
         harness.respondSend(3)
-        harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
-        assertEquals(listOf(0, 1, 2, 1, 2), harness.gateway.sentChunkIndices)
-        harness.respondSend(4)
         harness.ack(chunkIndex = 2, nextExpectedIndex = 3, complete = true)
         assertTrue(
             harness.results.last(),
@@ -234,28 +233,27 @@ class GarminRouteSenderTest {
     }
 
     @Test
-    fun ackReportingMissingChunkWhileInFlightRewindsAfterDelivery() {
+    fun ackReportingMissingChunkWhileInFlightQueuesResend() {
         val harness = SenderHarness()
-        harness.send(pointCount = 250) // 3 chunks
+        harness.send(pointCount = 500) // 3 chunks
         harness.driveToFirstChunk()
         harness.respondSend(0)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
         assertEquals(listOf(0, 1), harness.gateway.sentChunkIndices)
 
         // Chunk 1 is in flight but the watch still misses chunk 0:
-        // nothing is sent until chunk 1's delivery resolves, then the
-        // sender rewinds to chunk 0.
+        // a re-send of chunk 0 is queued alongside the pipelined
+        // chunk 2 (the receiver buffers out-of-order chunks).
         harness.ack(chunkIndex = 1, nextExpectedIndex = 0)
         assertEquals(listOf(0, 1), harness.gateway.sentChunkIndices)
-        harness.respondSend(1)
         harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
-        assertEquals(listOf(0, 1, 0), harness.gateway.sentChunkIndices)
+        assertEquals(listOf(0, 1, 2, 0), harness.gateway.sentChunkIndices)
     }
 
     @Test
     fun normalAndStaleAcksDoNotDisturbPacingTimer() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
         harness.respondSend(0)
         harness.scheduler.advanceBy(50)
@@ -286,7 +284,7 @@ class GarminRouteSenderTest {
     @Test
     fun validationFailureAckFailsAndCancelsPacing() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
         harness.respondSend(0)
         harness.ack(chunkIndex = 0, nextExpectedIndex = -1)
@@ -304,27 +302,26 @@ class GarminRouteSenderTest {
     @Test
     fun retryableSendStatusRetriesSameChunkAfterDelay() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
         harness.respondSend(
             0,
             ConnectIqMessageStatus.FAILURE_DURING_TRANSFER,
         )
         assertEquals(listOf(0), harness.gateway.sentChunkIndices)
+        // Chunk 1 pipelines out during the retry delay (issue #47).
         harness.scheduler.advanceBy(TransferSequencer.RETRY_DELAY_MS - 1)
-        assertEquals(listOf(0), harness.gateway.sentChunkIndices)
+        assertEquals(listOf(0, 1), harness.gateway.sentChunkIndices)
         harness.scheduler.advanceBy(1)
-        // Same chunk resent, progress reported again.
-        assertEquals(listOf(0, 0), harness.gateway.sentChunkIndices)
+        // Same chunk resent after the retry delay.
+        assertEquals(listOf(0, 1, 0), harness.gateway.sentChunkIndices)
         assertEquals(
             harness.gateway.sentMessages[0].message,
-            harness.gateway.sentMessages[1].message,
+            harness.gateway.sentMessages[2].message,
         )
         assertEquals("Sending route to watch... 1/2", harness.results.last())
 
         harness.respondSend(1)
-        harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
-        assertEquals(listOf(0, 0, 1), harness.gateway.sentChunkIndices)
         harness.respondSend(2)
         harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
         assertTrue(harness.results.last().startsWith("Route sent to watch:"))
@@ -388,16 +385,16 @@ class GarminRouteSenderTest {
             gateway.sendErrors +=
                 ConnectIqServiceUnavailableException("service down")
         }
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
-        // First attempt threw synchronously; retry after the delay.
+        // First attempt threw synchronously; chunk 1 pipelines out
+        // and chunk 0 is retried after the delay (issue #47).
         assertEquals(listOf(0), harness.gateway.sentChunkIndices)
         assertTrue(harness.results.none { it.startsWith("Garmin Connect") })
         harness.scheduler.advanceBy(TransferSequencer.RETRY_DELAY_MS)
-        assertEquals(listOf(0, 0), harness.gateway.sentChunkIndices)
+        assertEquals(listOf(0, 1, 0), harness.gateway.sentChunkIndices)
 
         harness.respondSend(1)
-        harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
         harness.respondSend(2)
         harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
         assertTrue(harness.results.last().startsWith("Route sent to watch:"))
@@ -426,7 +423,7 @@ class GarminRouteSenderTest {
     @Test
     fun sendStatusTimeoutRetriesAndLateStatusIsIgnored() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 2) // 1 chunk
         harness.driveToFirstChunk()
         // First chunk gets the longer 30 s send-status timeout.
         harness.scheduler.advanceBy(29_999)
@@ -441,9 +438,6 @@ class GarminRouteSenderTest {
         assertEquals(listOf(0, 0), harness.gateway.sentChunkIndices)
 
         harness.respondSend(1)
-        harness.scheduler.advanceBy(TransferSequencer.PACING_MS)
-        assertEquals(listOf(0, 0, 1), harness.gateway.sentChunkIndices)
-        harness.respondSend(2)
         harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
         assertTrue(harness.results.last().startsWith("Route sent to watch:"))
     }
@@ -857,7 +851,7 @@ class GarminRouteSenderTest {
             ConnectIqDeviceStatus.NOT_PAIRED,
         )) {
             val harness = SenderHarness()
-            harness.send(pointCount = 130) // 2 chunks
+            harness.send(pointCount = 250) // 2 chunks
             harness.driveToFirstChunk()
             // A CONNECTED event is not a failure.
             harness.gateway.deviceEventListener!!.onDeviceStatusChanged(
@@ -889,7 +883,7 @@ class GarminRouteSenderTest {
     @Test
     fun supersedingSendStartsPendingAfterSdkShutdownCallback() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // transfer A, 2 chunks
+        harness.send(pointCount = 250) // transfer A, 2 chunks
         harness.driveToFirstChunk()
         val gatewayA = harness.gateway
 
@@ -936,7 +930,7 @@ class GarminRouteSenderTest {
     @Test
     fun pendingStartsViaFallbackTimerWhenShutdownCallbackMissing() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // transfer A
+        harness.send(pointCount = 250) // transfer A
         harness.driveToFirstChunk()
         val resultsB = mutableListOf<String>()
         harness.send(pointCount = 2, sink = resultsB) // transfer B
@@ -960,7 +954,7 @@ class GarminRouteSenderTest {
     @Test
     fun cancelRunningTransferStopsWithoutFinalCallback() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // 2 chunks
+        harness.send(pointCount = 250) // 2 chunks
         harness.driveToFirstChunk()
         val resultCount = harness.results.size
         harness.sender.cancel()
@@ -981,7 +975,7 @@ class GarminRouteSenderTest {
     @Test
     fun cancelAlsoDropsPendingTransfer() {
         val harness = SenderHarness()
-        harness.send(pointCount = 130) // transfer A
+        harness.send(pointCount = 250) // transfer A
         harness.driveToFirstChunk()
         val gatewayA = harness.gateway
         val resultsB = mutableListOf<String>()
