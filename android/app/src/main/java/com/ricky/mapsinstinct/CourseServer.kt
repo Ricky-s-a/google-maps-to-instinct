@@ -21,8 +21,8 @@ import kotlin.concurrent.thread
  * other apps on the phone cannot guess the URL; that token is
  * the only authentication, which matches the threat model of
  * a short-lived loopback server serving a course the user just
- * created. The server stops after the first successful
- * download or after [timeoutMs], whichever comes first.
+ * created. The server stops after two successful
+ * downloads (FIT, then the GPX retry) or after [timeoutMs], whichever comes first.
  */
 class CourseServer(
     private val fitBytes: ByteArray,
@@ -64,7 +64,7 @@ class CourseServer(
                         break
                     }
                     handle(client)
-                    if (servedCount > 0) break
+                    if (servedCount >= 2) break
                 }
             } finally {
                 running = false

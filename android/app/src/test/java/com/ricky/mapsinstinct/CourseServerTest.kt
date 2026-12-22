@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit
 class CourseServerTest {
 
     @Test
-    fun servesFitOnceWithTokenAndStops() {
+    fun servesFitThenGpxWithTokenAndStops() {
         val served = CountDownLatch(1)
         val stopped = CountDownLatch(1)
         var servedKind: String? = null
@@ -43,8 +43,17 @@ class CourseServerTest {
 
         assertTrue(served.await(5, TimeUnit.SECONDS))
         assertEquals("FIT", servedKind)
+
+        // The GPX retry after a FIT download must also be
+        // served; the server stops after the second download.
+        val gpx = URL("http://127.0.0.1:$port/${server.token}/course.gpx")
+            .openConnection() as HttpURLConnection
+        assertEquals(200, gpx.responseCode)
+        assertEquals("<gpx/>", String(gpx.inputStream.readBytes()))
+        gpx.disconnect()
+
         assertTrue(stopped.await(5, TimeUnit.SECONDS))
-        assertEquals(1, server.servedCount)
+        assertEquals(2, server.servedCount)
     }
 
     @Test

@@ -95,8 +95,21 @@ class CourseImporter {
                 ? Communications.HTTP_RESPONSE_CONTENT_TYPE_GPX
                 : Communications.HTTP_RESPONSE_CONTENT_TYPE_FIT,
         };
-        Communications.makeWebRequest(
-            url, null, options, method(:onDownload));
+        try {
+            Communications.makeWebRequest(
+                url, null, options, method(:onDownload));
+        } catch (e) {
+            // Instinct 2X throws synchronously for the GPX
+            // response type instead of calling back with an
+            // error code (real-device crash, issue #53).
+            System.println("Course download threw: " + e);
+            if (!asGpx && !_triedGpx) {
+                _triedGpx = true;
+                download(true);
+                return;
+            }
+            fail("Course download\nfailed.\nUse Garmin Connect\ncourse flow instead.");
+        }
     }
 
     function onDownload(responseCode as Number,
@@ -123,7 +136,14 @@ class CourseImporter {
     }
 
     private function searchForCourse() as Void {
-        var found = findCourse(_courseName);
+        var found = null;
+        try {
+            found = findCourse(_courseName);
+        } catch (e) {
+            System.println("Course search threw: " + e);
+            fail("Course search\nfailed.\nUse Garmin Connect\ncourse flow instead.");
+            return;
+        }
         if (found != null) {
             _course = found;
             _state = STATE_READY;
@@ -132,7 +152,7 @@ class CourseImporter {
             return;
         }
         _searchAttempts += 1;
-        if (_searchAttempts >= 5) {
+        if (_searchAttempts >= 15) {
             if (!_triedGpx) {
                 _triedGpx = true;
                 download(true);
@@ -164,6 +184,7 @@ class CourseImporter {
             var appCourses = PersistedContent.getAppCourses();
             var course = appCourses.next();
             while (course != null) {
+                System.println("Course candidate: " + course.getName());
                 if (namesMatch(course.getName(), name)) {
                     return course as PersistedContent.Course;
                 }
@@ -174,6 +195,7 @@ class CourseImporter {
             var courses = PersistedContent.getCourses();
             var course = courses.next();
             while (course != null) {
+                System.println("Course candidate: " + course.getName());
                 if (namesMatch(course.getName(), name)) {
                     return course as PersistedContent.Course;
                 }
@@ -204,7 +226,19 @@ class CourseImporter {
     }
 
     static function namesMatch(a as String, b as String) as Boolean {
-        return normalizeName(a).equals(normalizeName(b));
+        var na = normalizeName(a);
+        var nb = normalizeName(b);
+        if (na.equals(nb)) {
+            return true;
+        }
+        // Devices may truncate the stored course name.
+        var shorter = na.length() < nb.length() ? na : nb;
+        var longer = na.length() < nb.length() ? nb : na;
+        if (shorter.length() < 8) {
+            return false;
+        }
+        var prefix = longer.substring(0, shorter.length());
+        return prefix != null && prefix.equals(shorter);
     }
 
     // Start button while ready: hand the course to the native
