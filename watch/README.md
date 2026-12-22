@@ -153,7 +153,9 @@ north, world/screen conversion, pan offset and exit) and the
 recording menu items/actions and indicator/overlay layout.
 `source/RouteReceiverTest.mc` covers chunk reassembly
 (single/multi-chunk, duplicates, out-of-order restart, invalid
-payloads, version 2 activity codes).
+payloads, version 2 activity codes) and the payload v3 golden
+fixture shared with the Android encoder tests (issue #40; see
+`../protocol/README.md`).
 `source/ActivityRecorderTest.mc` covers the activity code to
 sport/sub-sport mapping, the recording state transitions
 (including save/discard being unreachable without the finish

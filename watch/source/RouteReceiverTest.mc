@@ -306,3 +306,87 @@ function testVersion3OutOfOrderChunksBuffered(
         && collector.routes[0].activityCode == 1
         && ackEqualsVersion(collector.lastAck(), 3, 51, 1, 3, 1);
 }
+
+// Golden fixture (issue #40): the exact chunk ints the Android
+// encoder is pinned to by RoutePayloadGoldenTest.kt, embedded via
+// the generated PayloadGoldenFixture.mc because Monkey C tests
+// cannot read protocol/payload-v3-golden.txt in the simulator.
+// 120 route points, 5 roads (40/37/42/35/46 points), 5432 m,
+// activity code 3 (trail run), 651 stream ints in 2 chunks.
+(:test)
+function testPayloadV3GoldenFixtureReassembles(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var chunks = PayloadGoldenFixture.chunks();
+    for (var i = 0; i < chunks.size(); i += 1) {
+        receiver.handleMessage(chunks[i]);
+    }
+    var acksOk = collector.acks.size() == 2
+        && ackEqualsVersion(collector.acks[0], 3, 40, 0, 1, 0)
+        && ackEqualsVersion(collector.acks[1], 3, 40, 1, 2, 1);
+    if (collector.routes.size() != 1) {
+        logger.debug("golden routes=" + collector.routes.size());
+        return false;
+    }
+    var data = collector.routes[0];
+    // Header fields and activity type (3 = trail run).
+    var headerOk = data.routePointCount == 120
+        && data.roadCount == 5
+        && data.roadPointCount == 200
+        && data.distanceMeters == 5432
+        && data.originLatMicrodegrees == 35763800
+        && data.originLonMicrodegrees == 139869800
+        && data.activityCode == 3;
+    // Road lengths in order.
+    var lengthsOk = data.roadLength(0) == 40
+        && data.roadLength(1) == 37
+        && data.roadLength(2) == 42
+        && data.roadLength(3) == 35
+        && data.roadLength(4) == 46;
+    // Route points: origin, middle and goal, in meters.
+    var routeOk = data.routeX(0) == 0 && data.routeY(0) == 0
+        && data.routeX(60) == 650 && data.routeY(60) == 668
+        && data.routeX(119) == 1291 && data.routeY(119) == 1328;
+    // Road points: first road starts south-west of the origin
+    // (negative meters), last road ends at the stream tail.
+    var firstRoadLast = data.roadsOffset + (40 - 1) * 2;
+    var roadsOk = data.stream[data.roadsOffset] == -135
+        && data.stream[data.roadsOffset + 1] == -223
+        && data.stream[firstRoadLast] == 38
+        && data.stream[firstRoadLast + 1] == 298
+        && data.stream[data.stream.size() - 2] == 320
+        && data.stream[data.stream.size() - 1] == 824;
+    logger.debug("golden acks=" + collector.acks.size()
+                 + " streamMatch=" + PayloadGoldenFixture.streamMatches(data));
+    return acksOk && headerOk && lengthsOk && routeOk && roadsOk
+        && PayloadGoldenFixture.streamMatches(data);
+}
+
+(:test)
+function testPayloadV3GoldenFixtureDuplicateChunks(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var chunks = PayloadGoldenFixture.chunks();
+    // Re-sends are normal (issue #24): a duplicated first chunk
+    // and a duplicated final chunk must not corrupt or repeat
+    // the route.
+    receiver.handleMessage(chunks[0]);
+    receiver.handleMessage(chunks[0]);
+    receiver.handleMessage(chunks[1]);
+    receiver.handleMessage(chunks[1]);
+    var acksOk = collector.acks.size() == 4
+        && ackEqualsVersion(collector.acks[0], 3, 40, 0, 1, 0)
+        && ackEqualsVersion(collector.acks[1], 3, 40, 0, 1, 0)
+        && ackEqualsVersion(collector.acks[2], 3, 40, 1, 2, 1)
+        && ackEqualsVersion(collector.acks[3], 3, 40, 1, 2, 1);
+    logger.debug("golden duplicate routes="
+                 + collector.routes.size());
+    return acksOk && collector.routes.size() == 1
+        && collector.routes[0].activityCode == 3
+        && collector.routes[0].routePointCount == 120
+        && PayloadGoldenFixture.streamMatches(collector.routes[0]);
+}
