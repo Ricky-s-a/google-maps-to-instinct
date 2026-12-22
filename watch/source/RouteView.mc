@@ -43,6 +43,22 @@ class RouteView extends WatchUi.View {
     private var _panOffsetX as Float = 0.0;
     private var _panOffsetY as Float = 0.0;
     private var _panTimer as Timer.Timer?;
+    // Activity recording (issue #23): the recorder owns the FIT
+    // session; the view owns the menu / finish-confirmation
+    // overlay that drives it. Menu (hold Up) opens the overlay
+    // while a recording is active and pans otherwise, so the
+    // existing pan entry point is preserved when not recording
+    // and stays one menu item away while recording.
+    private var _recorder as ActivityRecorder = new ActivityRecorder();
+    private var _menuOpen as Boolean = false;
+    private var _menuIndex as Number = 0;
+    private var _confirmIndex as Number = 0;
+    // Exit confirmation while no recording is active: Back opens
+    // it instead of exiting at once, so a stray Back/SET press
+    // cannot drop the user out of the route display. Cancel is
+    // the default selection (see exitConfirmDefaultIndex).
+    private var _exitConfirmOpen as Boolean = false;
+    private var _exitIndex as Number = 1;
 
     function initialize() {
         View.initialize();
@@ -51,13 +67,234 @@ class RouteView extends WatchUi.View {
     }
 
     // Replaces the displayed route with one received from the phone.
+    // Recording (issue #23) starts here, only once the whole route
+    // has arrived and validated, so a failed transfer never starts
+    // an activity. A re-sent route while a session is active only
+    // swaps the displayed route; the running session is untouched
+    // (ActivityRecorder.startForRoute refuses to restart it).
     function setRouteData(data as RouteData) as Void {
         exitPanMode();
+        _menuOpen = false;
+        _exitConfirmOpen = false;
         _data = data;
         _turnDetector = new TurnDetector(data);
         System.println("Route received: " + data.routePointCount
                        + " points, " + data.distanceMeters + " m, "
-                       + data.roadCount + " roads");
+                       + data.roadCount + " roads, activity code "
+                       + data.activityCode);
+        if (!_recorder.startForRoute(data.activityCode)
+                && _recorder.isActive() && data.activityCode != 0) {
+            System.println("Recording already active; keeping "
+                           + ActivityRecorder.labelForCode(
+                               _recorder.code()));
+        }
+        WatchUi.requestUpdate();
+    }
+
+    function recorderState() as Number {
+        return _recorder.state();
+    }
+
+    function isRecordingActive() as Boolean {
+        return _recorder.isActive();
+    }
+
+    function isOverlayOpen() as Boolean {
+        return _menuOpen || _recorder.isConfirming()
+            || _exitConfirmOpen;
+    }
+
+    function isExitConfirmOpen() as Boolean {
+        return _exitConfirmOpen;
+    }
+
+    function exitConfirmIndex() as Number {
+        return _exitIndex;
+    }
+
+    // Menu items for a recorder state (ActivityRecorder STATE_*:
+    // 1 recording, 2 paused; literals because static functions
+    // cannot read another class's consts either). Empty when no
+    // session is active, because Menu then enters pan directly.
+    static function menuItems(state as Number) as Array<String> {
+        if (state == 1) {
+            return ["Pan", "Pause", "Lap", "Finish"];
+        }
+        if (state == 2) {
+            return ["Pan", "Resume", "Finish"];
+        }
+        return [] as Array<String>;
+    }
+
+    // Menu action for an item index: 0 none, 1 pan,
+    // 2 pause/resume, 3 lap, 4 finish.
+    static function menuAction(state as Number, index as Number)
+            as Number {
+        if (state == 1) {
+            if (index == 0) { return 1; }
+            if (index == 1) { return 2; }
+            if (index == 2) { return 3; }
+            if (index == 3) { return 4; }
+            return 0;
+        }
+        if (state == 2) {
+            if (index == 0) { return 1; }
+            if (index == 1) { return 2; }
+            if (index == 2) { return 4; }
+            return 0;
+        }
+        return 0;
+    }
+
+    static function confirmItems() as Array<String> {
+        return ["Save", "Discard", "Cancel"];
+    }
+
+    // Exit confirmation shown by Back while no recording is
+    // active. The default selection is Cancel, so pressing
+    // Enter (SET) right after a stray Back stays in the app;
+    // leaving takes a deliberate move to Exit first.
+    static function exitConfirmItems() as Array<String> {
+        return ["Exit", "Cancel"];
+    }
+
+    static function exitConfirmDefaultIndex() as Number {
+        return 1;
+    }
+
+    // Recording indicator layout: [boxX, boxY, boxWidth,
+    // boxHeight, circleX, circleY, textX, textY]. Top-left,
+    // below the north badge (center 38,38, radius 13), clear of
+    // the cut-off corner and of the top-right subdisplay. The
+    // white backing box knocks out route lines behind the text.
+    static function recIndicatorLayout() as Array<Number> {
+        return [24, 54, 78, 24, 34, 66, 44, 54];
+    }
+
+    // Menu / confirmation overlay layout for a width x height
+    // display: [boxX, boxY, boxWidth, boxHeight, titleY,
+    // firstItemY, itemStep]. The 112px box is centered, so on
+    // the 176px display its edges sit at x=32 and x=144, inside
+    // the chamfered corners; four 23px items plus the title fit
+    // the 124px height.
+    static function overlayLayout(width as Number, height as Number)
+            as Array<Number> {
+        return [(width - 112) / 2, 26, 112, 124, 30, 56, 23];
+    }
+
+    // Menu button (hold Up): leave pan, open the recording menu,
+    // or enter pan, in that order. While the overlay is open the
+    // delegate ignores Menu, so this is not called then.
+    function onMenuButton() as Void {
+        if (_panMode) {
+            exitPanMode();
+        } else if (_recorder.isActive()) {
+            _menuOpen = true;
+            _menuIndex = 0;
+        } else {
+            togglePanMode();
+            return;
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Back button outside pan mode. Always handled, so a stray
+    // press never exits at once: it closes the menu, cancels
+    // the finish or exit confirmation, opens the finish
+    // confirmation while a recording is active, or opens the
+    // exit confirmation (default Cancel) while idle. Leaving
+    // the app takes selecting Exit in that confirmation.
+    function onBackButton() as Boolean {
+        if (_exitConfirmOpen) {
+            _exitConfirmOpen = false;
+            WatchUi.requestUpdate();
+            return true;
+        }
+        if (_menuOpen) {
+            _menuOpen = false;
+            WatchUi.requestUpdate();
+            return true;
+        }
+        if (_recorder.isConfirming()) {
+            _recorder.cancelFinish();
+            WatchUi.requestUpdate();
+            return true;
+        }
+        if (_recorder.isActive()) {
+            _confirmIndex = 0;
+            _recorder.requestFinish();
+            WatchUi.requestUpdate();
+            return true;
+        }
+        _exitIndex = exitConfirmDefaultIndex();
+        _exitConfirmOpen = true;
+        WatchUi.requestUpdate();
+        return true;
+    }
+
+    // Up/Down while the overlay is open: move the selection,
+    // wrapping at both ends.
+    function overlayMove(delta as Number) as Void {
+        if (_recorder.isConfirming()) {
+            var count = confirmItems().size();
+            _confirmIndex = (_confirmIndex + delta + count) % count;
+        } else if (_exitConfirmOpen) {
+            var exitCount = exitConfirmItems().size();
+            _exitIndex = (_exitIndex + delta + exitCount) % exitCount;
+        } else if (_menuOpen) {
+            var items = menuItems(_recorder.state());
+            if (items.size() == 0) {
+                return;
+            }
+            _menuIndex = (_menuIndex + delta + items.size())
+                % items.size();
+        } else {
+            return;
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Enter while the overlay is open: run the selected item.
+    function overlaySelect() as Void {
+        if (_recorder.isConfirming()) {
+            if (_confirmIndex == 0) {
+                _recorder.confirmSave();
+            } else if (_confirmIndex == 1) {
+                _recorder.confirmDiscard();
+            } else {
+                _recorder.cancelFinish();
+            }
+            WatchUi.requestUpdate();
+            return;
+        }
+        if (_exitConfirmOpen) {
+            _exitConfirmOpen = false;
+            if (_exitIndex == 0) {
+                // No recording is active here (Back opens the
+                // finish confirmation instead while one is), so
+                // exiting cannot strand a FIT session.
+                System.exit();
+            }
+            WatchUi.requestUpdate();
+            return;
+        }
+        if (!_menuOpen) {
+            return;
+        }
+        var action = menuAction(_recorder.state(), _menuIndex);
+        _menuOpen = false;
+        if (action == 1) {
+            togglePanMode();
+            return;
+        }
+        if (action == 2) {
+            _recorder.togglePause();
+        } else if (action == 3) {
+            _recorder.addLap();
+        } else if (action == 4) {
+            _confirmIndex = 0;
+            _recorder.requestFinish();
+        }
         WatchUi.requestUpdate();
     }
 
@@ -604,7 +841,92 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
+        drawRecordingIndicator(dc);
         drawSubdisplay(dc);
+        if (isOverlayOpen()) {
+            drawOverlay(dc, width, height);
+        }
+    }
+
+    // Small recording indicator (issue #23), top-left below the
+    // north badge: filled circle + "REC" while recording, hollow
+    // circle + "PAUSE" while paused or confirming finish. Nothing
+    // is drawn when no session is active, so the navigation-only
+    // display is unchanged.
+    private function drawRecordingIndicator(dc as Graphics.Dc) as Void {
+        if (!_recorder.isActive()) {
+            return;
+        }
+        var layout = recIndicatorLayout();
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawRectangle(layout[0], layout[1], layout[2], layout[3]);
+        if (_recorder.isRecording()) {
+            dc.fillCircle(layout[4], layout[5], 5);
+            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
+                        "REC", Graphics.TEXT_JUSTIFY_LEFT);
+        } else {
+            dc.drawCircle(layout[4], layout[5], 5);
+            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
+                        "PAUSE", Graphics.TEXT_JUSTIFY_LEFT);
+        }
+    }
+
+    // Recording menu / finish / exit confirmation overlay
+    // (issue #23).
+    // Up/Down move, Enter selects, Back closes/cancels (see
+    // RouteDelegate). Drawn last so it covers the map and part
+    // of the subdisplay while open.
+    private function drawOverlay(dc as Graphics.Dc, width as Number,
+                                 height as Number) as Void {
+        var layout = overlayLayout(width, height);
+        var boxX = layout[0];
+        var boxY = layout[1];
+        var boxWidth = layout[2];
+        var boxHeight = layout[3];
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.fillRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        dc.drawRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setPenWidth(1);
+
+        var confirming = _recorder.isConfirming();
+        var elapsed = ActivityRecorder.formatElapsed(
+            _recorder.elapsedMs());
+        var title = _exitConfirmOpen
+            ? "Exit?"
+            : (confirming
+                ? "Finish? " + elapsed
+                : (_recorder.isRecording() ? "REC " : "PAUSE ")
+                    + elapsed);
+        dc.drawText(width / 2, layout[4], Graphics.FONT_XTINY, title,
+                    Graphics.TEXT_JUSTIFY_CENTER);
+
+        var items = _exitConfirmOpen
+            ? exitConfirmItems()
+            : (confirming
+                ? confirmItems() : menuItems(_recorder.state()));
+        var selected = _exitConfirmOpen
+            ? _exitIndex
+            : (confirming ? _confirmIndex : _menuIndex);
+        for (var i = 0; i < items.size(); i += 1) {
+            var itemY = layout[5] + i * layout[6];
+            if (i == selected) {
+                dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+                dc.fillRectangle(boxX + 4, itemY, boxWidth - 8,
+                                 layout[6]);
+                dc.setColor(Graphics.COLOR_WHITE,
+                            Graphics.COLOR_TRANSPARENT);
+            } else {
+                dc.setColor(Graphics.COLOR_BLACK,
+                            Graphics.COLOR_TRANSPARENT);
+            }
+            dc.drawText(width / 2, itemY, Graphics.FONT_XTINY,
+                        items[i], Graphics.TEXT_JUSTIFY_CENTER);
+        }
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
     }
 
     // Distance readout in the top-right circular subdisplay:

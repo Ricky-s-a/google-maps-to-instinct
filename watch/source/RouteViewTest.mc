@@ -185,3 +185,102 @@ function testSubdisplayRemainingLayoutFlagInside(logger as Test.Logger)
     return typical[0] >= 78 && typical[1] == typical[0] + 7
         && widest[0] >= 78 && widest[1] == widest[0] + 7;
 }
+
+(:test)
+function testRecordingMenuItemsAndActions(logger as Test.Logger)
+        as Boolean {
+    // Recorder states: 0 idle, 1 recording, 2 paused,
+    // 3 confirming. Actions: 0 none, 1 pan, 2 pause/resume,
+    // 3 lap, 4 finish. Pan stays reachable while recording.
+    var recording = RouteView.menuItems(1);
+    var paused = RouteView.menuItems(2);
+    var ok = recording.size() == 4
+        && recording[0].equals("Pan")
+        && recording[1].equals("Pause")
+        && recording[2].equals("Lap")
+        && recording[3].equals("Finish")
+        && RouteView.menuAction(1, 0) == 1
+        && RouteView.menuAction(1, 1) == 2
+        && RouteView.menuAction(1, 2) == 3
+        && RouteView.menuAction(1, 3) == 4
+        && RouteView.menuAction(1, 4) == 0
+        && paused.size() == 3
+        && paused[1].equals("Resume")
+        && RouteView.menuAction(2, 0) == 1
+        && RouteView.menuAction(2, 1) == 2
+        && RouteView.menuAction(2, 2) == 4
+        && RouteView.menuAction(2, 3) == 0
+        // No menu while idle or confirming: Menu pans / is ignored.
+        && RouteView.menuItems(0).size() == 0
+        && RouteView.menuItems(3).size() == 0
+        && RouteView.confirmItems().size() == 3
+        && RouteView.confirmItems()[0].equals("Save")
+        && RouteView.confirmItems()[1].equals("Discard")
+        && RouteView.confirmItems()[2].equals("Cancel");
+    logger.debug("recording menu ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testRecordingIndicatorAndOverlayLayout(
+        logger as Test.Logger) as Boolean {
+    // Indicator box sits below the north badge (bottom edge
+    // y=51) and clear of the top-left chamfer and subdisplay.
+    var rec = RouteView.recIndicatorLayout();
+    var recOk = rec[0] >= 24 && rec[1] > 51
+        && rec[0] + rec[2] <= 110
+        && rec[1] + rec[3] <= 90
+        && rec[4] > rec[0] && rec[6] > rec[4];
+    // Overlay box on the 176x176 display: edges inside the
+    // chamfered corners, four items fit above the box bottom.
+    var overlay = RouteView.overlayLayout(176, 176);
+    var lastItemBottom = overlay[5] + 3 * overlay[6] + overlay[6];
+    var overlayOk = overlay[0] >= 32
+        && overlay[0] + overlay[2] <= 144
+        && overlay[1] >= 26
+        && overlay[1] + overlay[3] <= 150
+        && lastItemBottom <= overlay[1] + overlay[3];
+    logger.debug("rec layout = " + rec + " overlay = " + overlay);
+    return recOk && overlayOk;
+}
+
+(:test)
+function testBackOpensExitConfirmationWhenIdle(
+        logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    // No session: Back opens the exit confirmation instead of
+    // exiting at once, defaulting to Cancel so Enter (SET)
+    // right after a stray Back stays in the app.
+    var opened = !view.isRecordingActive()
+        && !view.isOverlayOpen()
+        && view.onBackButton()
+        && view.isExitConfirmOpen()
+        && view.isOverlayOpen()
+        && RouteView.exitConfirmItems().size() == 2
+        && RouteView.exitConfirmItems()[0].equals("Exit")
+        && RouteView.exitConfirmItems()[1].equals("Cancel")
+        && view.exitConfirmIndex()
+            == RouteView.exitConfirmDefaultIndex()
+        && RouteView.exitConfirmItems()[view.exitConfirmIndex()]
+            .equals("Cancel");
+    // Selecting the default (Cancel) closes it and stays.
+    view.overlaySelect();
+    var cancelledBySelect = !view.isExitConfirmOpen()
+        && !view.isOverlayOpen();
+    // Reopen, move to Exit and back to Cancel (wrapping), then
+    // Back itself cancels the confirmation. Exit is never
+    // selected here: it would terminate the test runner.
+    view.onBackButton();
+    view.overlayMove(1);
+    var wrappedToExit = view.exitConfirmIndex() == 0;
+    view.overlayMove(-1);
+    var backToCancel = view.exitConfirmIndex()
+        == RouteView.exitConfirmDefaultIndex();
+    var cancelledByBack = view.onBackButton()
+        && !view.isExitConfirmOpen()
+        && !view.isOverlayOpen();
+    var ok = opened && cancelledBySelect && wrappedToExit
+        && backToCancel && cancelledByBack;
+    logger.debug("exit confirmation ok = " + ok);
+    return ok;
+}

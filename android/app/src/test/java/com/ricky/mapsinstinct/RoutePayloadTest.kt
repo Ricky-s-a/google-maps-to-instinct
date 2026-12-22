@@ -25,13 +25,20 @@ class RoutePayloadTest {
                 listOf(GeoPoint(35.7625, 139.8690), GeoPoint(35.7660, 139.8693)),
             ),
         )
-        val encoded = RoutePayload.encode(routeOf(routePoints), routePoints, roads, 42)
+        val encoded = RoutePayload.encode(
+            routeOf(routePoints), routePoints, roads, 42, ActivityType.WALK,
+        )
 
         assertEquals(1, encoded.chunks.size)
+        assertEquals(ActivityType.WALK, encoded.activityType)
         val chunk = encoded.chunks[0]
-        // Chunk header: version, transferId, index, totalChunks, totalInts.
-        assertEquals(listOf(1, 42, 0, 1, encoded.totalInts), chunk.take(5))
-        val stream = chunk.drop(5)
+        // Chunk header: version, transferId, index, totalChunks,
+        // totalInts, activityCode (issue #23).
+        assertEquals(
+            listOf(2, 42, 0, 1, encoded.totalInts, ActivityType.WALK.code),
+            chunk.take(6),
+        )
+        val stream = chunk.drop(6)
         assertEquals(encoded.totalInts, stream.size)
         // Stream header: route points, roads, road points, distance, origin.
         assertEquals(3, stream[0])
@@ -62,21 +69,26 @@ class RoutePayloadTest {
                 },
             )
         }
-        val encoded = RoutePayload.encode(routeOf(routePoints), routePoints, roads, 7)
+        val encoded = RoutePayload.encode(
+            routeOf(routePoints), routePoints, roads, 7, ActivityType.TRAIL_RUN,
+        )
 
         assertEquals(200, encoded.routePointCount)
         assertEquals(1_500, encoded.roadPointCount)
         assertTrue(encoded.chunks.size > 1)
         encoded.chunks.forEachIndexed { index, chunk ->
-            assertEquals(1, chunk[0])
+            assertEquals(2, chunk[0])
             assertEquals(7, chunk[1])
             assertEquals(index, chunk[2])
             assertEquals(encoded.chunks.size, chunk[3])
             assertEquals(encoded.totalInts, chunk[4])
-            assertTrue(chunk.size - 5 <= RoutePayload.CHUNK_INTS)
+            // Every chunk carries the activity code, so a watch that
+            // restarts mid-transfer still learns the type.
+            assertEquals(ActivityType.TRAIL_RUN.code, chunk[5])
+            assertTrue(chunk.size - 6 <= RoutePayload.CHUNK_INTS)
         }
         // Reassembling the chunk payloads reproduces the stream length.
-        assertEquals(encoded.totalInts, encoded.chunks.sumOf { it.size - 5 })
+        assertEquals(encoded.totalInts, encoded.chunks.sumOf { it.size - 6 })
     }
 
     @Test
@@ -88,19 +100,36 @@ class RoutePayloadTest {
                 (0 until 15).map { i -> GeoPoint(35.76 + i * 0.0001, 139.87) },
             )
         }
-        val encoded = RoutePayload.encode(routeOf(routePoints), routePoints, roads, 3)
+        val encoded = RoutePayload.encode(
+            routeOf(routePoints), routePoints, roads, 3, ActivityType.NONE,
+        )
         assertTrue(encoded.roadPointCount <= RoutePayload.MAX_ROAD_POINTS)
         assertTrue(encoded.roadCount <= RoutePayload.MAX_ROADS)
     }
 
     @Test
+    fun encodesNoRecordingAsActivityCodeZero() {
+        val routePoints = listOf(origin, GeoPoint(35.77, 139.88))
+        val encoded = RoutePayload.encode(
+            routeOf(routePoints), routePoints, emptyList(), 5, ActivityType.NONE,
+        )
+        assertEquals(0, encoded.chunks[0][5])
+    }
+
+    @Test
     fun parsesWatchAck() {
-        val ack = RoutePayload.parseAck(listOf(1, 42, 3, 4, 0))
+        // Version 2 acknowledgement (current watch app).
+        val ack = RoutePayload.parseAck(listOf(2, 42, 3, 4, 0))
         assertEquals(RoutePayload.WatchAck(42, 3, 4, false), ack)
-        val done = RoutePayload.parseAck(listOf(1L, 42L, 9L, 10L, 1L))
+        val done = RoutePayload.parseAck(listOf(2L, 42L, 9L, 10L, 1L))
         assertEquals(RoutePayload.WatchAck(42, 9, 10, true), done)
+        // Version 1 acknowledgement (old watch app / in-flight v1
+        // transfer during an update) is still accepted.
+        val old = RoutePayload.parseAck(listOf(1, 42, 3, 4, 1))
+        assertEquals(RoutePayload.WatchAck(42, 3, 4, true), old)
         assertNull(RoutePayload.parseAck(null))
-        assertNull(RoutePayload.parseAck(listOf(2, 42, 3, 4, 0)))
+        assertNull(RoutePayload.parseAck(listOf(3, 42, 3, 4, 0)))
+        assertNull(RoutePayload.parseAck(listOf(0, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf("hello")))
     }
 }

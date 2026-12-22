@@ -21,6 +21,29 @@ bottom left reads N-UP, HDG, or PAN. The subdisplay is never
 rotated. Button allocation is documented in
 `source/RouteDelegate.mc`.
 
+Activity recording (issue #23): the phone picks the activity
+type at share time (walk / run / trail run / hike /
+mountaineering / cycling / no recording) and sends its code in
+the protocol version 2 chunk header. When the route arrives and
+validates, `source/ActivityRecorder.mc` starts a FIT session of
+that type in this app (heart-rate sensor enabled first, GPS
+already continuous), so the activity syncs to Garmin Connect
+while the map keeps showing. A filled-circle REC indicator
+(hollow PAUSE when paused) sits top-left below the north badge.
+While recording, holding Menu opens a menu (Pan / Pause or
+Resume / Lap / Finish; Up/Down move, Enter selects, Back
+closes) instead of entering pan directly, and Back opens the
+Save / Discard / Cancel confirmation instead of exiting, so a
+stray press cannot lose the activity. With no recording active,
+Back likewise opens an Exit / Cancel confirmation defaulting
+to Cancel instead of exiting at once. The timer pauses during
+the confirmation. A route re-sent during an active recording
+only swaps the displayed route; the running session keeps its
+type and timer. Protocol version 1 chunks from an old phone app
+are still accepted and mean no recording; a version 1 watch app
+ignores version 2 chunks, so update the watch app before the
+phone app.
+
 Routes arrive from the Android companion app over Connect IQ phone
 messages (issue #3): `source/RouteReceiver.mc` reassembles the
 chunked integer-meter payload (acknowledging every chunk as a bonus
@@ -113,10 +136,15 @@ and for the subdisplay distances (remaining/next-turn along the
 route, projection onto the route, distance formatting).
 `source/RouteViewTest.mc` covers the heading-up rotation and
 pan transforms (angle normalization, heading smoothing across
-north, world/screen conversion, pan offset and exit).
+north, world/screen conversion, pan offset and exit) and the
+recording menu items/actions and indicator/overlay layout.
 `source/RouteReceiverTest.mc` covers chunk reassembly
 (single/multi-chunk, duplicates, out-of-order restart, invalid
-payloads). Test functions are excluded from normal builds:
+payloads, version 2 activity codes).
+`source/ActivityRecorderTest.mc` covers the activity code to
+sport/sub-sport mapping and the recording state transitions
+(including save/discard being unreachable without the finish
+confirmation). Test functions are excluded from normal builds:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \

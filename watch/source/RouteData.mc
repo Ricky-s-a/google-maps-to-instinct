@@ -2,7 +2,8 @@ import Toybox.Lang;
 import Toybox.Math;
 
 // A route plus road underlay in the phone -> watch wire format
-// (protocol version 1, see RoutePayload.kt on the Android side).
+// (protocol version 2, see RoutePayload.kt on the Android side;
+// version 1 chunks are still accepted, with no recording).
 //
 // Everything lives in one flat Array<Number> stream to keep memory
 // and allocation low on the 96 KB watch-app budget:
@@ -28,6 +29,10 @@ class RouteData {
     var distanceMeters as Number;
     var originLatMicrodegrees as Number;
     var originLonMicrodegrees as Number;
+    // Activity to record while navigating (issue #23): an
+    // ActivityRecorder CODE_* value from the chunk header, 0 for
+    // no recording. Not part of the stream itself.
+    var activityCode as Number = 0;
     // Stream index of the first route XY pair / first road XY pair.
     var routeOffset as Number;
     var roadsOffset as Number;

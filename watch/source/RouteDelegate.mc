@@ -1,24 +1,33 @@
 import Toybox.Lang;
 import Toybox.WatchUi;
 
-// Button allocation (issues #22, #28). The Instinct 2X has no
+// Button allocation (issues #22, #28, #23). The Instinct 2X has no
 // touchscreen, so onHold (touch only) is unavailable; the long
 // press that exists is Menu (holding Up/Menu), delivered as
-// onMenu. Allocation, keeping zoom where it already was:
+// onMenu. Allocation, keeping zoom and pan where they already were:
 //
-//   Normal mode          Pan mode
-//   Up      zoom in      pan up (screen direction)
-//   Down    zoom out     pan down
-//   Enter   heading-up / north-up toggle
-//                        pan right
-//   Back    exit app     pan left
-//   Menu (hold Up)  enter pan mode / leave pan mode
-//                        (also auto-returns after 20s idle)
+//   Normal (no recording)   Pan mode        Recording menu /
+//                                           finish confirmation
+//   Up      zoom in         pan up          move selection up
+//   Down    zoom out        pan down        move selection down
+//   Enter   heading-up /    pan right       select item
+//           north-up toggle
+//   Back    exit            pan left        close menu / cancel
+//           confirmation                    confirmation
+//           (default Cancel)
+//   Menu (hold Up)
+//           enter pan mode  leave pan mode  (ignored)
+//           (recording active: open the recording menu instead;
+//            pan is its first item, and pan still auto-returns
+//            after 20s idle)
 //
-// Future issue #23 (activity recording) start/stop is expected
-// to take over Menu as a menu (record / pan / heading) or to
-// auto-start on route receive with a Back confirmation, so no
-// other button is reserved here.
+// Recording starts automatically when a route with an activity
+// type arrives (issue #23). Back in normal mode never exits at
+// once: while a recording is active it opens the save/discard
+// confirmation, so a stray press cannot lose the activity, and
+// while idle it opens an Exit/Cancel confirmation defaulting to
+// Cancel. Pause, resume, lap, and finish live in the Menu
+// overlay.
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
@@ -28,7 +37,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onPreviousPage() as Boolean {
-        if (_view.isPanMode()) {
+        if (_view.isOverlayOpen()) {
+            _view.overlayMove(-1);
+        } else if (_view.isPanMode()) {
             _view.panScreen(0, -1);
         } else {
             _view.zoomIn();
@@ -37,7 +48,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onNextPage() as Boolean {
-        if (_view.isPanMode()) {
+        if (_view.isOverlayOpen()) {
+            _view.overlayMove(1);
+        } else if (_view.isPanMode()) {
             _view.panScreen(0, 1);
         } else {
             _view.zoomOut();
@@ -46,7 +59,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onSelect() as Boolean {
-        if (_view.isPanMode()) {
+        if (_view.isOverlayOpen()) {
+            _view.overlaySelect();
+        } else if (_view.isPanMode()) {
             _view.panScreen(1, 0);
         } else {
             _view.toggleHeadingUp();
@@ -59,11 +74,16 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
             _view.panScreen(-1, 0);
             return true;
         }
-        return false;
+        // Handles overlay close/cancel and opens the finish
+        // (recording) or exit (idle) confirmation; never exits
+        // at once, so a stray press is harmless.
+        return _view.onBackButton();
     }
 
     function onMenu() as Boolean {
-        _view.togglePanMode();
+        if (!_view.isOverlayOpen()) {
+            _view.onMenuButton();
+        }
         return true;
     }
 }
