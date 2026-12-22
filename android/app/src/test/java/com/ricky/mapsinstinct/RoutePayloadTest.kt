@@ -35,7 +35,7 @@ class RoutePayloadTest {
         // Chunk header: version, transferId, index, totalChunks,
         // totalInts, activityCode (issue #23).
         assertEquals(
-            listOf(2, 42, 0, 1, encoded.totalInts, ActivityType.WALK.code),
+            listOf(3, 42, 0, 1, encoded.totalInts, ActivityType.WALK.code),
             chunk.take(6),
         )
         val stream = chunk.drop(6)
@@ -74,10 +74,10 @@ class RoutePayloadTest {
         )
 
         assertEquals(200, encoded.routePointCount)
-        assertEquals(1_500, encoded.roadPointCount)
+        assertEquals(600, encoded.roadPointCount)
         assertTrue(encoded.chunks.size > 1)
         encoded.chunks.forEachIndexed { index, chunk ->
-            assertEquals(2, chunk[0])
+            assertEquals(3, chunk[0])
             assertEquals(7, chunk[1])
             assertEquals(index, chunk[2])
             assertEquals(encoded.chunks.size, chunk[3])
@@ -118,17 +118,19 @@ class RoutePayloadTest {
 
     @Test
     fun parsesWatchAck() {
-        // Version 2 acknowledgement (current watch app).
-        val ack = RoutePayload.parseAck(listOf(2, 42, 3, 4, 0))
+        // Version 3 acknowledgement (current watch app).
+        val ack = RoutePayload.parseAck(listOf(3, 42, 3, 4, 0))
         assertEquals(RoutePayload.WatchAck(42, 3, 4, false), ack)
-        val done = RoutePayload.parseAck(listOf(2L, 42L, 9L, 10L, 1L))
+        val done = RoutePayload.parseAck(listOf(3L, 42L, 9L, 10L, 1L))
         assertEquals(RoutePayload.WatchAck(42, 9, 10, true), done)
-        // Version 1 acknowledgement (old watch app / in-flight v1
-        // transfer during an update) is still accepted.
+        // Version 1/2 acknowledgements (old watch app / in-flight
+        // older transfer during an update) are still accepted.
         val old = RoutePayload.parseAck(listOf(1, 42, 3, 4, 1))
         assertEquals(RoutePayload.WatchAck(42, 3, 4, true), old)
+        val old2 = RoutePayload.parseAck(listOf(2, 42, 3, 4, 0))
+        assertEquals(RoutePayload.WatchAck(42, 3, 4, false), old2)
         assertNull(RoutePayload.parseAck(null))
-        assertNull(RoutePayload.parseAck(listOf(3, 42, 3, 4, 0)))
+        assertNull(RoutePayload.parseAck(listOf(4, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf(0, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf("hello")))
     }

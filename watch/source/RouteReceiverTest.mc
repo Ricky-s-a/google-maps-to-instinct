@@ -169,7 +169,7 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
                                      collector.method(:onRoute));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
-    receiver.handleMessage([3, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
+    receiver.handleMessage([4, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
     receiver.handleMessage([1, 1, 0]);
     return collector.acks.size() == 0 && collector.routes.size() == 0;
 }
@@ -240,4 +240,69 @@ function testVersion2NoRecordingCode(logger as Test.Logger)
     return collector.routes.size() == 1
         && collector.routes[0].activityCode == 0
         && ackEqualsVersion(collector.lastAck(), 2, 33, 0, 1, 1);
+}
+
+// Protocol version 3 chunk: 480-int chunks (issue #47).
+function chunkOfV3(stream as Array<Number>, transferId as Number,
+                   chunkIndex as Number, activityCode as Number)
+        as Array<Number> {
+    var totalChunks = (stream.size() + 479) / 480;
+    var from = chunkIndex * 480;
+    var to = from + 480;
+    if (to > stream.size()) {
+        to = stream.size();
+    }
+    var chunk = [3, transferId, chunkIndex, totalChunks,
+                 stream.size(), activityCode];
+    for (var i = from; i < to; i += 1) {
+        chunk.add(stream[i]);
+    }
+    return chunk;
+}
+
+// 500 route points, no roads: 1006 ints, 3 version-3 chunks.
+function threeChunkStreamV3() as Array<Number> {
+    var stream = new Array<Number>[1006];
+    stream[0] = 500;
+    stream[1] = 0;
+    stream[2] = 0;
+    stream[3] = 4990;
+    stream[4] = 35763800;
+    stream[5] = 139869800;
+    for (var i = 0; i < 500; i += 1) {
+        stream[6 + i * 2] = i * 10;
+        stream[6 + i * 2 + 1] = i * 5;
+    }
+    return stream;
+}
+
+(:test)
+function testVersion3OutOfOrderChunksBuffered(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = threeChunkStreamV3();
+    // Pipelined delivery (issue #47): chunk 2 arrives before
+    // chunk 1 and is buffered, not rejected; the acknowledgement
+    // still reports chunk 1 as the first missing index.
+    receiver.handleMessage(chunkOfV3(stream, 51, 0, 1));
+    var firstAckOk = ackEqualsVersion(collector.lastAck(), 3, 51,
+                                      0, 1, 0);
+    receiver.handleMessage(chunkOfV3(stream, 51, 2, 1));
+    var bufferedAckOk = ackEqualsVersion(collector.lastAck(), 3, 51,
+                                         2, 1, 0)
+        && collector.routes.size() == 0;
+    // Duplicate of the buffered chunk re-acknowledges.
+    receiver.handleMessage(chunkOfV3(stream, 51, 2, 1));
+    var duplicateAckOk = ackEqualsVersion(collector.lastAck(), 3, 51,
+                                          2, 1, 0);
+    receiver.handleMessage(chunkOfV3(stream, 51, 1, 1));
+    logger.debug("v3 buffered routes=" + collector.routes.size());
+    return firstAckOk && bufferedAckOk && duplicateAckOk
+        && collector.routes.size() == 1
+        && collector.routes[0].routePointCount == 500
+        && collector.routes[0].routeX(499) == 4990
+        && collector.routes[0].activityCode == 1
+        && ackEqualsVersion(collector.lastAck(), 3, 51, 1, 3, 1);
 }

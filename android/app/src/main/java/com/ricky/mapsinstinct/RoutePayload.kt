@@ -4,7 +4,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
- * Wire format for phone -> watch route transfer (protocol version 2).
+ * Wire format for phone -> watch route transfer (protocol version 3).
  *
  * Coordinates travel as integer meters east/north of the route start
  * (the origin), which keeps every value a plain Int and lets the watch
@@ -27,11 +27,17 @@ import kotlin.math.roundToInt
  * if it restarts mid-transfer and asks for a re-send from chunk 0.
  *
  * Compatibility: version 1 chunks had a 5-int header without
- * activityCode. A version 2 watch accepts both (version 1 means no
- * recording, because the old phone app never asked), and echoes the
- * received version in acknowledgements; [parseAck] accepts both. A
- * version 1 watch ignores version 2 chunks entirely, so the watch
- * app must be updated before (or together with) this phone app.
+ * activityCode and 240-int chunks; version 2 added activityCode,
+ * still 240-int chunks. Version 3 doubles the chunk size to
+ * [CHUNK_INTS] ints (issue #47: on a real watch each chunk took
+ * ~3.6 s of Garmin Connect Mobile round-trip, so halving the chunk
+ * count is the cheapest speedup). A version 3 watch accepts all
+ * three (version 1 means no recording, because the old phone app
+ * never asked) and echoes the received version in
+ * acknowledgements; [parseAck] accepts all three. An older watch
+ * rejects version 3 chunks (its chunk-count check fails), so the
+ * watch app must be updated before (or together with) this phone
+ * app.
  *
  * The watch acknowledges every chunk with:
  *
@@ -41,27 +47,33 @@ import kotlin.math.roundToInt
  * nextExpectedIndex is -1 if the assembled stream failed validation.
  * Acknowledgements are only a bonus signal (issue #24): Garmin
  * Connect Mobile may never deliver them to the phone, so the sender
- * sends chunks in order with pacing and treats mailbox delivery of
+ * pipelines chunks with pacing and treats mailbox delivery of
  * every chunk as success (see TransferSequencer). The watch
- * deduplicates by index, so re-sends are harmless.
+ * buffers out-of-order chunks and deduplicates by index, so
+ * pipelining and re-sends are harmless (issue #47).
  */
 object RoutePayload {
-    const val VERSION = 2
+    const val VERSION = 3
 
     /** Oldest chunk/acknowledgement version [parseAck] accepts. */
     const val MIN_SUPPORTED_VERSION = 1
 
-    /** Payload ints per chunk message, excluding the 6-int header. */
-    const val CHUNK_INTS = 240
+    /**
+     * Payload ints per chunk message, excluding the 6-int header.
+     * Was 240 in protocol versions 1-2; doubled in version 3
+     * (issue #47). The watch derives the expected chunk size from
+     * the version, so old phone apps keep working.
+     */
+    const val CHUNK_INTS = 480
 
     /** Stream header ints before the road lengths. */
     const val STREAM_HEADER_INTS = 6
 
     // Watch-side caps (Instinct 2X watch apps get 96 KB). The route is
     // normally simplified to at most 200 points and the road underlay
-    // to at most 1,500; these caps only guard pathological inputs.
+    // to at most 600 (issue #47); these caps only guard pathological inputs.
     const val MAX_ROUTE_POINTS = 500
-    const val MAX_ROAD_POINTS = 1_500
+    const val MAX_ROAD_POINTS = 600
     const val MAX_ROADS = 750
 
     private const val METERS_PER_DEG_LAT = 111_320.0

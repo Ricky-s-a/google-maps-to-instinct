@@ -11,19 +11,19 @@ the activity while navigating.
 - Activity picker (issue #23): on share, choose Walk (default) /
   Run / Trail run / Hike / Mountaineering / Cycling / No recording;
   the last choice is remembered. The type code rides in the
-  protocol version 2 chunk header (`ActivityType.kt`,
+  protocol version 3 chunk header (`ActivityType.kt`,
   `RoutePayload.kt`) and the watch starts recording when the route
-  arrives. Cancelling the picker sends nothing. A version 1 watch
-  app ignores version 2 chunks, so update the watch app before
-  this app; a version 2 watch still accepts version 1 chunks from
-  an old phone app (no recording).
+  arrives. Cancelling the picker sends nothing. An older watch
+  app rejects version 3 chunks, so update the watch app before
+  this app; a version 3 watch still accepts version 1/2 chunks
+  from an old phone app (version 1 = no recording).
 - Destination extraction from shared text / resolved short links: implemented, unit-tested
 - Google Routes API routing (WALK) + Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
   (corridor query: the route split into ~1 km segment boxes with 250 m
   padding, one union request; minor highway classes dropped as the
-  route grows), simplified to a 1,500-point total budget, major roads
+  route grows), simplified to a 600-point total budget (issue #47), major roads
   first. Implemented, unit-tested. Best-effort: a failed attempt
   retries against the next mirror endpoint at once, and an attempt
   still running after 4 s is hedged by the next mirror alongside it
@@ -38,10 +38,13 @@ the activity while navigating.
   The sender finds a connected device with the watch app installed
   (UUID from `../watch/manifest.xml`; a sideloaded build counts),
   prompts the watch to open Maps Route, then sends the route and
-  road underlay as integer-meter coordinates in chunks of 240 ints,
-  strictly in order with 150 ms pacing between mailbox deliveries
-  and bounded retries on send failures. Watch acknowledgements are
-  only a bonus signal (confirmation / missing-chunk rewind): Garmin
+  road underlay as integer-meter coordinates in chunks of 480 ints
+  (protocol version 3), pipelined up to 4 chunks in flight with
+  150 ms pacing between send starts instead of waiting for each
+  chunk's delivery callback (~3.6 s per chunk on a real watch,
+  issue #47), with bounded retries on send failures. The watch
+  buffers out-of-order chunks. Watch acknowledgements are
+  only a bonus signal (confirmation / missing-chunk re-send): Garmin
   Connect Mobile has a known bug where they never reach the phone,
   so delivery of every chunk counts as success (issue #24;
   `RoutePayload.kt` documents the wire format, `TransferSequencer.kt`

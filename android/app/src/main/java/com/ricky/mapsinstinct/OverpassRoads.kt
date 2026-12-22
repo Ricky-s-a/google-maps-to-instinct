@@ -332,8 +332,16 @@ class OverpassRoads(
         const val MAX_SEGMENTS = 40
         const val SIMPLIFY_TOLERANCE_METERS = 5.0
 
-        /** Total underlay points sent to the watch; route itself is separate. */
-        const val MAX_TOTAL_POINTS = 1_500
+        /**
+         * Total underlay points sent to the watch; route itself is
+         * separate. Was 1,500; cut to 600 in issue #47 because road
+         * points dominate the payload (845 of ~2,050 ints on a
+         * 0.7 km route) and every chunk costs seconds of Garmin
+         * Connect Mobile round-trip on a real watch. Major roads
+         * survive first (see [simplifyRoads]), so the underlay gets
+         * sparser on minor streets rather than disappearing.
+         */
+        const val MAX_TOTAL_POINTS = 600
 
         /** Per-way cap, applied by [PolylineSimplifier]. */
         const val MAX_POINTS_PER_WAY = 200
