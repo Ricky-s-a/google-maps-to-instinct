@@ -142,9 +142,16 @@ recording menu items/actions and indicator/overlay layout.
 (single/multi-chunk, duplicates, out-of-order restart, invalid
 payloads, version 2 activity codes).
 `source/ActivityRecorderTest.mc` covers the activity code to
-sport/sub-sport mapping and the recording state transitions
+sport/sub-sport mapping, the recording state transitions
 (including save/discard being unreachable without the finish
-confirmation). Test functions are excluded from normal builds:
+confirmation), and the real FIT session flow in the simulator
+(createSession -> start -> lap -> pause/resume -> finish
+confirmation/cancel -> save, discard from paused, and every
+activity code 1-6; issue #42). The real-session tests
+save/discard simulator sessions, so run the test build in the
+simulator only, never sideloaded on a real watch (the save
+would create a real activity). Test functions are excluded
+from normal builds:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
@@ -180,12 +187,25 @@ to Garmin Connect sync still need a real-device E2E run.
   icon size mismatch).
 - Simulator verified: route line display, zoom in/out, the
   subdisplay distance readout, and the Run No Evil tests above
-  (21 tests, including walking every zoom level 200m-3200m and
+  (50 tests, including walking every zoom level 200m-3200m and
   the 3200m scale label), including a `Turn alert: left`
-  firing through `RouteView.onPosition` and chunked route
-  reassembly.
+  firing through `RouteView.onPosition`, chunked route
+  reassembly, and the real activity-recording session flow
+  (createSession -> start -> lap -> pause/resume -> finish
+  confirmation/cancel -> save/discard) for every activity
+  code (issue #42).
 - Real device verified (2026-12-21): sideload launch, sample
   route display, and zoom.
 - Not yet verified: real phone-to-watch route transfer, actual
   vibration feel, GPS-driven alerts while walking, and the
-  subdisplay readout.
+  subdisplay readout. For recording, the simulator tests prove
+  the session calls and state flow, but not the saved FIT
+  contents (sport/sub-sport, name, lap markers, heart-rate and
+  GPS samples -- there is no test API to read the file back),
+  its Garmin Connect sync after save, the heart-rate sensor
+  actually switching to activity rate, or adopting a session
+  left unsaved by a previous app run (app killed
+  mid-recording); those need a real-device check: record a
+  short activity with a lap and a pause, save it, and confirm
+  the activity, lap, heart-rate, and GPS track in Garmin
+  Connect, plus a discard leaving nothing behind.
