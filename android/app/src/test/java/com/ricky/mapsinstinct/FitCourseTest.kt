@@ -41,6 +41,18 @@ class FitCourseTest {
     }
 
     @Test
+    fun serialNumberDiffersPerCourse() {
+        // A fixed file_id serial can make the device treat a
+        // new course as already imported.
+        val a = FitCourse.buildFitCourse("a", points, 1_767_000_000L)
+        val b = FitCourse.buildFitCourse("a", points, 1_767_000_600L)
+        assertTrue(!a.contentEquals(b))
+        val text = String(a, Charsets.ISO_8859_1)
+        assertTrue(text.contains("Start"))
+        assertTrue(text.contains("End"))
+    }
+
+    @Test
     fun semicirclesConvertKnownValues() {
         assertEquals(0, FitCourse.semicircles(0.0))
         assertEquals(1073741824, FitCourse.semicircles(90.0))

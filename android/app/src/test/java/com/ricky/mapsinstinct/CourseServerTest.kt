@@ -34,7 +34,10 @@ class CourseServerTest {
         assertEquals(404, wrong.responseCode)
         wrong.disconnect()
 
-        val conn = URL("http://127.0.0.1:$port/${server.token}/course.fit")
+        // makeWebRequest params arrive as ?type=FIT.
+        val conn = URL(
+            "http://127.0.0.1:$port/${server.token}/course.fit?type=FIT",
+        )
             .openConnection() as HttpURLConnection
         assertEquals(200, conn.responseCode)
         assertEquals("application/fit", conn.contentType)

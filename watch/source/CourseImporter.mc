@@ -37,6 +37,14 @@ class CourseImporter {
     private var _triedGpx as Boolean = false;
     private var _port as Number = 0;
     private var _token as String = "";
+    // Diagnostics for the failure screen (issue #53): one photo
+    // of the watch should show which stage failed.
+    private var _fitCode as String = "-";
+    private var _gpxCode as String = "-";
+    private var _downloaded as String = "-";
+    private var _candidates as String = "";
+    private var _candidateCount as Number = 0;
+    private var _intent as System.Intent?;
 
     function initialize(
             statusMethod as Method(text as String, ready as Boolean) as Void) {
@@ -48,7 +56,7 @@ class CourseImporter {
     }
 
     function isReady() as Boolean {
-        return _state == STATE_READY && _course != null;
+        return _state == STATE_READY && _intent != null;
     }
 
     // Entry point for the ["course", port, token, name] phone
@@ -77,7 +85,13 @@ class CourseImporter {
         _token = message[2] as String;
         _courseName = message[3] as String;
         _course = null;
+        _intent = null;
         _triedGpx = false;
+        _fitCode = "-";
+        _gpxCode = "-";
+        _downloaded = "-";
+        _candidates = "";
+        _candidateCount = 0;
         download(false);
         return true;
     }
@@ -97,18 +111,24 @@ class CourseImporter {
         };
         try {
             Communications.makeWebRequest(
-                url, null, options, method(:onDownload));
+                url, {"type" => asGpx ? "GPX" : "FIT"},
+                options, method(:onDownload));
         } catch (e) {
             // Instinct 2X throws synchronously for the GPX
             // response type instead of calling back with an
             // error code (real-device crash, issue #53).
             System.println("Course download threw: " + e);
+            if (asGpx) {
+                _gpxCode = "throw";
+            } else {
+                _fitCode = "throw";
+            }
             if (!asGpx && !_triedGpx) {
                 _triedGpx = true;
                 download(true);
                 return;
             }
-            fail("Course download\nfailed.\nUse Garmin Connect\ncourse flow instead.");
+            fail(diagnosticText());
         }
     }
 
@@ -116,6 +136,11 @@ class CourseImporter {
                         data as Lang.Dictionary or Lang.String
                             or PersistedContent.Iterator or Null) as Void {
         System.println("Course download response " + responseCode);
+        if (_triedGpx) {
+            _gpxCode = "" + responseCode;
+        } else {
+            _fitCode = "" + responseCode;
+        }
         if (responseCode != 200) {
             if (!_triedGpx) {
                 // Some devices accept GPX instead of FIT; try the
@@ -124,13 +149,28 @@ class CourseImporter {
                 download(true);
                 return;
             }
-            fail("Course download\nfailed (" + responseCode
-                 + ").\nUse Garmin Connect\ncourse flow instead.");
+            fail(diagnosticText());
             return;
         }
-        // The file is stored as PersistedContent in the
-        // background; it may not be enumerable immediately, so
-        // search a few times before declaring failure.
+        // A successful FIT/GPX download returns the imported
+        // content as an iterator (gimporter precedent); use it
+        // directly instead of relying on the stored name.
+        if (data instanceof PersistedContent.Iterator) {
+            var downloaded = (data as PersistedContent.Iterator).next();
+            if (downloaded != null) {
+                _downloaded = downloaded.getName();
+                _intent = downloaded.toIntent();
+                _state = STATE_READY;
+                _statusMethod.invoke(
+                    _downloaded + "\nPress Start", true);
+                return;
+            }
+            _downloaded = "empty";
+        } else {
+            _downloaded = data == null ? "null" : "other";
+        }
+        // The file may still be stored as PersistedContent in
+        // the background; search by name a few times.
         _searchAttempts = 0;
         searchForCourse();
     }
@@ -141,11 +181,12 @@ class CourseImporter {
             found = findCourse(_courseName);
         } catch (e) {
             System.println("Course search threw: " + e);
-            fail("Course search\nfailed.\nUse Garmin Connect\ncourse flow instead.");
+            fail(diagnosticText());
             return;
         }
         if (found != null) {
             _course = found;
+            _intent = found.toIntent();
             _state = STATE_READY;
             _statusMethod.invoke(
                 _courseName + "\nPress Start", true);
@@ -158,9 +199,7 @@ class CourseImporter {
                 download(true);
                 return;
             }
-            fail("Course imported\nbut not found.\n"
-                 + "Open a native\nactivity and pick\n"
-                 + "the course under\nNavigation.");
+            fail(diagnosticText());
             return;
         }
         if (_searchTimer == null) {
@@ -180,11 +219,13 @@ class CourseImporter {
     // may store the file name instead of the course name.
     private function findCourse(
             name as String) as PersistedContent.Course? {
+        _candidates = "";
+        _candidateCount = 0;
         if (PersistedContent has :getAppCourses) {
             var appCourses = PersistedContent.getAppCourses();
             var course = appCourses.next();
             while (course != null) {
-                System.println("Course candidate: " + course.getName());
+                noteCandidate(course.getName());
                 if (namesMatch(course.getName(), name)) {
                     return course as PersistedContent.Course;
                 }
@@ -195,7 +236,7 @@ class CourseImporter {
             var courses = PersistedContent.getCourses();
             var course = courses.next();
             while (course != null) {
-                System.println("Course candidate: " + course.getName());
+                noteCandidate(course.getName());
                 if (namesMatch(course.getName(), name)) {
                     return course as PersistedContent.Course;
                 }
@@ -203,6 +244,34 @@ class CourseImporter {
             }
         }
         return null;
+    }
+
+    private function noteCandidate(name as String) as Void {
+        System.println("Course candidate: " + name);
+        _candidateCount += 1;
+        if (_candidateCount <= 3) {
+            var short = (name.length() > 18
+                ? name.substring(0, 18) : name) as String;
+            _candidates += (_candidates.length() > 0 ? "\n" : "")
+                + short;
+        }
+    }
+
+    // Compact failure report for one watch photo: response
+    // codes, what the download callback returned, the name
+    // searched for, and the stored candidates seen.
+    private function diagnosticText() as String {
+        var seek = (_courseName.length() > 18
+            ? _courseName.substring(0, 18) : _courseName) as String;
+        var dl = (_downloaded.length() > 18
+            ? _downloaded.substring(0, 18) : _downloaded) as String;
+        return "Course failed\nFIT " + _fitCode
+            + " GPX " + _gpxCode
+            + "\ndl " + dl
+            + "\nseek " + seek
+            + "\nfound " + _candidateCount
+            + (_candidates.length() > 0
+                ? "\n" + _candidates : "");
     }
 
     static function normalizeName(name as String) as String {
@@ -245,12 +314,12 @@ class CourseImporter {
     // activity. exitTo shows a confirmation; declining returns
     // to this app with the course still ready.
     function startCourse() as Void {
-        var course = _course;
-        if (_state != STATE_READY || course == null) {
+        var intent = _intent;
+        if (_state != STATE_READY || intent == null) {
             return;
         }
         try {
-            System.exitTo(course.toIntent());
+            System.exitTo(intent);
         } catch (e) {
             fail("Could not start\nthe course.\n"
                  + "Open a native\nactivity and pick\n"

@@ -94,7 +94,10 @@ class CourseServer(
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
             }
-            val path = requestLine.split(" ").getOrNull(1) ?: ""
+            // makeWebRequest params arrive as a query string
+            // (?type=FIT); routing is by path only.
+            val path = (requestLine.split(" ").getOrNull(1) ?: "")
+                .substringBefore('?')
             val out = socket.getOutputStream()
             val (body, contentType, kind) = when (path) {
                 "/$token/course.fit" ->

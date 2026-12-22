@@ -57,7 +57,7 @@ object FitCourse {
     private const val SPORT_GENERIC = 0
     private const val EVENT_TIMER = 0
     private const val EVENT_TYPE_START = 0
-    private const val EVENT_TYPE_STOP = 1
+    private const val EVENT_TYPE_STOP_DISABLE_ALL = 8
     private const val COURSE_POINT_GENERIC = 0
 
     /** Assumed pace for record timestamps: 12 min/km walk. */
@@ -98,14 +98,20 @@ object FitCourse {
                 Field(2, 2, TYPE_UINT16),
                 Field(3, 4, TYPE_UINT32),
                 Field(4, 4, TYPE_UINT32),
+                Field(5, 2, TYPE_UINT16),
             ),
         )
         writeDataHeader(body, 0)
         body.write(FILE_TYPE_COURSE)
         writeUint16(body, MANUFACTURER_DEVELOPMENT)
-        writeUint16(body, 0)
-        writeUint32(body, 1L)
+        writeUint16(body, 1)
+        // The type/manufacturer/product/serial combination must
+        // be unique per course file (FIT SDK course file type
+        // doc); a fixed serial can make the device treat a new
+        // course as an already-imported one.
+        writeUint32(body, createdAtEpochSeconds)
         writeUint32(body, startFitTime)
+        writeUint16(body, (createdAtEpochSeconds and 0xFFFF).toInt())
 
         // course: sport, name
         writeDefinition(
@@ -135,10 +141,17 @@ object FitCourse {
                 Field(7, 4, TYPE_UINT32),
                 Field(8, 4, TYPE_UINT32),
                 Field(9, 4, TYPE_UINT32),
+                Field(13, 2, TYPE_UINT16),
+                Field(27, 4, TYPE_SINT32),
+                Field(28, 4, TYPE_SINT32),
+                Field(29, 4, TYPE_SINT32),
+                Field(30, 4, TYPE_SINT32),
             ),
         )
         writeDataHeader(body, 2)
-        writeUint32(body, startFitTime + totalSeconds)
+        // gexporter (the Instinct precedent) stamps the lap with
+        // the start time, not the end time.
+        writeUint32(body, startFitTime)
         writeUint32(body, startFitTime)
         writeSint32(body, semicircles(points.first().lat))
         writeSint32(body, semicircles(points.first().lon))
@@ -147,45 +160,40 @@ object FitCourse {
         writeUint32(body, totalSeconds * 1000L)
         writeUint32(body, totalSeconds * 1000L)
         writeUint32(body, (totalDistance * 100.0).roundToLong())
+        // avg_speed (mm/s) and the bounding box fields 27-30
+        // that gexporter adds for device course previews.
+        writeUint16(
+            body,
+            if (totalSeconds > 0) {
+                (totalDistance * 1000.0 / totalSeconds).roundToInt()
+                    .coerceAtMost(0xFFFF)
+            } else {
+                0
+            },
+        )
+        writeSint32(body, semicircles(points.maxOf { it.lat }))
+        writeSint32(body, semicircles(points.maxOf { it.lon }))
+        writeSint32(body, semicircles(points.minOf { it.lat }))
+        writeSint32(body, semicircles(points.minOf { it.lon }))
 
-        // event: timestamp, event, event_type
+        // event: timestamp, event, event_type, event_group
         writeDefinition(
             body, 3, MESG_EVENT,
             listOf(
                 Field(253, 4, TYPE_UINT32),
                 Field(0, 1, TYPE_ENUM),
                 Field(1, 1, TYPE_ENUM),
+                Field(4, 1, TYPE_UINT8),
             ),
         )
         writeDataHeader(body, 3)
         writeUint32(body, startFitTime)
         body.write(EVENT_TIMER)
         body.write(EVENT_TYPE_START)
-
-        // course_point: timestamp, position, distance (cm), type, name
-        val pointName = truncateUtf8(name, 15)
-        writeDefinition(
-            body, 4, MESG_COURSE_POINT,
-            listOf(
-                Field(1, 4, TYPE_UINT32),
-                Field(2, 4, TYPE_SINT32),
-                Field(3, 4, TYPE_SINT32),
-                Field(4, 4, TYPE_UINT32),
-                Field(5, 1, TYPE_ENUM),
-                Field(6, pointName.size + 1, TYPE_STRING),
-            ),
-        )
-        writeDataHeader(body, 4)
-        writeUint32(body, startFitTime)
-        writeSint32(body, semicircles(points.first().lat))
-        writeSint32(body, semicircles(points.first().lon))
-        writeUint32(body, 0L)
-        body.write(COURSE_POINT_GENERIC)
-        body.write(pointName)
         body.write(0)
 
         // record: timestamp, position_lat, position_long,
-        // distance (cm)
+        // distance (cm), speed (mm/s)
         writeDefinition(
             body, 5, MESG_RECORD,
             listOf(
@@ -193,6 +201,7 @@ object FitCourse {
                 Field(0, 4, TYPE_SINT32),
                 Field(1, 4, TYPE_SINT32),
                 Field(5, 4, TYPE_UINT32),
+                Field(6, 2, TYPE_UINT16),
             ),
         )
         for ((index, point) in points.withIndex()) {
@@ -202,13 +211,53 @@ object FitCourse {
             writeSint32(body, semicircles(point.lat))
             writeSint32(body, semicircles(point.lon))
             writeUint32(body, (distances[index] * 100.0).roundToLong())
+            writeUint16(body, (1000.0 / SECONDS_PER_METER).roundToInt())
+        }
+
+        // course_point Start/End after the records, per the
+        // official course message sequence (File Id, Course,
+        // Lap, Event Start, Record, Course Point, Event Stop).
+        val pointNames = listOf("Start", "End")
+        val pointNameSize = pointNames.maxOf { it.length } + 1
+        writeDefinition(
+            body, 4, MESG_COURSE_POINT,
+            listOf(
+                Field(254, 2, TYPE_UINT16),
+                Field(1, 4, TYPE_UINT32),
+                Field(2, 4, TYPE_SINT32),
+                Field(3, 4, TYPE_SINT32),
+                Field(4, 4, TYPE_UINT32),
+                Field(5, 1, TYPE_ENUM),
+                Field(6, pointNameSize, TYPE_STRING),
+            ),
+        )
+        for ((index, point) in listOf(points.first(), points.last())
+            .withIndex()) {
+            val pointDistance = if (index == 0) 0.0 else totalDistance
+            val pointTime = if (index == 0) {
+                startFitTime
+            } else {
+                startFitTime + totalSeconds
+            }
+            writeDataHeader(body, 4)
+            writeUint16(body, index)
+            writeUint32(body, pointTime)
+            writeSint32(body, semicircles(point.lat))
+            writeSint32(body, semicircles(point.lon))
+            writeUint32(body, (pointDistance * 100.0).roundToLong())
+            body.write(COURSE_POINT_GENERIC)
+            val nameBytes = pointNames[index].toByteArray(Charsets.UTF_8)
+            body.write(nameBytes)
+            repeat(pointNameSize - nameBytes.size) { body.write(0) }
         }
 
         // Stop event reuses the event definition (local type 3).
         writeDataHeader(body, 3)
         writeUint32(body, startFitTime + totalSeconds)
         body.write(EVENT_TIMER)
-        body.write(EVENT_TYPE_STOP)
+        // Official course sequence ends with StopDisableAll.
+        body.write(EVENT_TYPE_STOP_DISABLE_ALL)
+        body.write(0)
 
         val bodyBytes = body.toByteArray()
         val header = ByteArrayOutputStream()
