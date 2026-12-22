@@ -92,7 +92,7 @@ class ActivityRecorder {
         return "None";
     }
 
-    static function sportForCode(code as Number) as Number {
+    static function sportForCode(code as Number) as Activity.Sport {
         if (code == 2 || code == 3) {
             return Activity.SPORT_RUNNING;
         }
@@ -104,7 +104,7 @@ class ActivityRecorder {
         return Activity.SPORT_WALKING;
     }
 
-    static function subSportForCode(code as Number) as Number {
+    static function subSportForCode(code as Number) as Activity.SubSport {
         if (code == 3) { return Activity.SUB_SPORT_TRAIL; }
         return Activity.SUB_SPORT_GENERIC;
     }
