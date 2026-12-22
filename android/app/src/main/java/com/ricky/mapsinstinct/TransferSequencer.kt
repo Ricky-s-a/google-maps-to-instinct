@@ -200,15 +200,24 @@ class TransferSequencer(
          * Mobile accepted the message; the watch still has to drain
          * its mailbox and run the receiver, which rejects (does not
          * buffer) out-of-order chunks. Each chunk is 245 ints
-         * (~1 KB serialized), so 400 ms gives the watch ample time
-         * to process one message before the next arrives, while a
-         * maximal payload (~20 chunks: 1,500 road points + route)
-         * still finishes pacing in about 8 seconds.
+         * (~1 KB serialized). 400 ms (the original value) made
+         * pacing alone cost ~7 s on a maximal payload; 150 ms
+         * still leaves the watch ample time to drain one message
+         * before the next arrives and cuts that to ~2.7 s
+         * (issue #35; verify on a real watch that no chunk is
+         * dropped or reordered).
          */
-        const val PACING_MS = 400L
+        const val PACING_MS = 150L
 
-        /** Wait after the final chunk for a complete ACK (bonus). */
-        const val ACK_GRACE_MS = 3_000L
+        /**
+         * Wait after the final chunk for a complete ACK (bonus).
+         * ACKs are known not to arrive in the current Garmin
+         * Connect Mobile (issue #24), so this wait was a fixed
+         * 3 s tax on every share before the success text showed;
+         * 1 s still lets a working ACK confirm and lets a
+         * missing-chunk ACK rewind, at a third of the cost.
+         */
+        const val ACK_GRACE_MS = 1_000L
 
         const val RETRY_DELAY_MS = 1_000L
         const val MAX_ATTEMPTS_PER_CHUNK = 3

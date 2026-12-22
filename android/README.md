@@ -24,10 +24,13 @@ the activity while navigating.
   (corridor query: the route split into ~1 km segment boxes with 250 m
   padding, one union request; minor highway classes dropped as the
   route grows), simplified to a 1,500-point total budget, major roads
-  first. Implemented, unit-tested. Best-effort: if Overpass fails, one
-  retry goes to a mirror endpoint, and if that also fails the route is
-  still sent without an underlay and the final status says why
-  (timeout / HTTP error / network error, issue #21).
+  first. Implemented, unit-tested. Best-effort: a failed attempt
+  retries against the next mirror endpoint at once, and an attempt
+  still running after 4 s is hedged by the next mirror alongside it
+  (at most 2 concurrent, 24 s total budget, issue #35); if every
+  endpoint fails the route is still sent without an underlay and
+  the final status says why (timeout / HTTP error / network error,
+  issue #21).
 - Watch send (issue #3): implemented with the Connect IQ Mobile SDK
   for Android (`com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar`,
   no transitive runtime dependencies). Traffic goes through Garmin
@@ -36,7 +39,7 @@ the activity while navigating.
   (UUID from `../watch/manifest.xml`; a sideloaded build counts),
   prompts the watch to open Maps Route, then sends the route and
   road underlay as integer-meter coordinates in chunks of 240 ints,
-  strictly in order with 400 ms pacing between mailbox deliveries
+  strictly in order with 150 ms pacing between mailbox deliveries
   and bounded retries on send failures. Watch acknowledgements are
   only a bonus signal (confirmation / missing-chunk rewind): Garmin
   Connect Mobile has a known bug where they never reach the phone,
@@ -44,7 +47,11 @@ the activity while navigating.
   `RoutePayload.kt` documents the wire format, `TransferSequencer.kt`
   the sequencing, and the watch side is
   `../watch/source/RouteReceiver.mc`). Progress and failures are
-  shown in the app status text.
+  shown in the app status text, and the final status carries a
+  per-phase timing summary (resolve / route / roads with endpoint
+  attempts / connect / send / ack wait / total, issue #35).
+  Destination resolution and the current-location fix run in
+  parallel.
 
 ## API key
 
@@ -74,9 +81,10 @@ prompt on the watch if it appears.
 
 ## Notes
 
-- One Google Routes API request and one Overpass request per shared
-  destination (plus a single mirror-endpoint retry when the Overpass
-  request fails). The Overpass public servers are for personal-use
+- One Google Routes API request per shared destination, and
+  normally one Overpass request (extra mirror attempts only when an
+  attempt fails or runs over the 4 s hedge delay, at most 2
+  concurrent). The Overpass public servers are for personal-use
   frequency only.
 - Short links (`maps.app.goo.gl`) are resolved by following the redirect
   chain (up to 5 hops). If the final URL is a place-name query with no
