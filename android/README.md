@@ -110,3 +110,18 @@ prompt on the watch if it appears.
   chain (up to 5 hops). If the final URL is a place-name query with no
   coordinates, resolution fails (no geocoding yet). If Google changes the
   format, extraction may need updating.
+
+## Garmin course (plan B, issue #53)
+
+Tapping "Garmin course" in the activity picker serves the route
+as a course FIT file from a one-shot HTTP server bound to
+127.0.0.1 (random token path, stops after one download or
+3 minutes) and notifies the watch app over Connect IQ. The
+watch downloads the course through Garmin Connect Mobile,
+imports it as PersistedContent, and offers Press Start, which
+hands it to a native activity via `System.exitTo`. Recording
+is then Garmin's job and the Garmin Connect save/send/select
+steps of plan A (#50) disappear; plan A remains as the
+fallback offered when the direct transfer fails. Whether
+Instinct 2X accepts the FIT download over 127.0.0.1 is a
+real-device check.

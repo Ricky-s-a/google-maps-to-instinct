@@ -1,0 +1,70 @@
+package com.ricky.mapsinstinct
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class CourseServerTest {
+
+    @Test
+    fun servesFitOnceWithTokenAndStops() {
+        val served = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        var servedKind: String? = null
+        val server = CourseServer(
+            fitBytes = byteArrayOf(1, 2, 3),
+            gpxBytes = "<gpx/>".toByteArray(),
+            timeoutMs = 10_000,
+            onServed = {
+                servedKind = it
+                served.countDown()
+            },
+            onStopped = { stopped.countDown() },
+        )
+        val port = server.start()
+        assertTrue(port > 0)
+        assertEquals(32, server.token.length)
+
+        val wrong = URL("http://127.0.0.1:$port/wrong/course.fit")
+            .openConnection() as HttpURLConnection
+        assertEquals(404, wrong.responseCode)
+        wrong.disconnect()
+
+        val conn = URL("http://127.0.0.1:$port/${server.token}/course.fit")
+            .openConnection() as HttpURLConnection
+        assertEquals(200, conn.responseCode)
+        assertEquals("application/fit", conn.contentType)
+        assertTrue(conn.inputStream.readBytes().contentEquals(byteArrayOf(1, 2, 3)))
+        conn.disconnect()
+
+        assertTrue(served.await(5, TimeUnit.SECONDS))
+        assertEquals("FIT", servedKind)
+        assertTrue(stopped.await(5, TimeUnit.SECONDS))
+        assertEquals(1, server.servedCount)
+    }
+
+    @Test
+    fun servesGpxWithToken() {
+        val server = CourseServer(
+            fitBytes = byteArrayOf(1),
+            gpxBytes = "<gpx/>".toByteArray(),
+            timeoutMs = 10_000,
+        )
+        val port = server.start()
+        val conn = URL("http://127.0.0.1:$port/${server.token}/course.gpx")
+            .openConnection() as HttpURLConnection
+        assertEquals(200, conn.responseCode)
+        assertEquals("<gpx/>", String(conn.inputStream.readBytes()))
+        conn.disconnect()
+        server.stop()
+    }
+
+    @Test
+    fun tokensAreRandom() {
+        assertTrue(CourseServer.randomToken() != CourseServer.randomToken())
+    }
+}

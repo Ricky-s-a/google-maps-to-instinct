@@ -1215,14 +1215,14 @@ private class FakeConnectIqGateway : ConnectIqGateway {
     data class SentMessage(
         val device: ConnectIqDeviceHandle,
         val app: ConnectIqAppHandle,
-        val message: List<Int>,
+        val message: List<Any>,
         /** Null when the send call itself threw. */
         val listener: ConnectIqGateway.SendMessageListener?,
     )
 
     val sentMessages = mutableListOf<SentMessage>()
     val sentChunkIndices: List<Int>
-        get() = sentMessages.map { it.message[2] }
+        get() = sentMessages.map { it.message[2] as Int }
 
     val unregisteredApps =
         mutableListOf<Pair<ConnectIqDeviceHandle, ConnectIqAppHandle>>()
@@ -1301,7 +1301,7 @@ private class FakeConnectIqGateway : ConnectIqGateway {
     override fun sendMessage(
         device: ConnectIqDeviceHandle,
         app: ConnectIqAppHandle,
-        message: List<Int>,
+        message: List<Any>,
         listener: ConnectIqGateway.SendMessageListener,
     ) {
         calls += "sendMessage"

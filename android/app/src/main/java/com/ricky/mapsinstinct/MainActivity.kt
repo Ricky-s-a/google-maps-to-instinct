@@ -50,6 +50,10 @@ class MainActivity : Activity() {
     /** Activity picker currently shown, if any (issue #23). */
     private var activityPicker: AlertDialog? = null
 
+    /** Plan B course server / notifier, while a course is offered. */
+    private var courseServer: CourseServer? = null
+    private var courseNotifier: CourseWatchNotifier? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = ConnectIqGarminRouteSender(this)
@@ -160,6 +164,8 @@ class MainActivity : Activity() {
         activityPicker?.dismiss()
         activityPicker = null
         if (::sender.isInitialized) sender.cancel()
+        courseServer?.stop()
+        courseNotifier?.cancel()
         super.onDestroy()
     }
 
@@ -187,7 +193,7 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("Garmin course") { _, _ ->
                 activityPicker = null
-                startCourseProcessing(shared)
+                startDirectCourseProcessing(shared)
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
@@ -362,6 +368,122 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    /**
+     * Plan B (issue #53): serve the route as a course FIT file
+     * from a one-shot loopback HTTP server and tell the watch
+     * app to download it and offer Press Start, so a native
+     * activity starts without the Garmin Connect save/send/
+     * select steps of plan A. Plan A stays as the fallback
+     * offered when the direct path fails.
+     */
+    private fun startDirectCourseProcessing(shared: String) {
+        val generation = ++processingGeneration
+        courseServer?.stop()
+        courseNotifier?.cancel()
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val route = fetchRoute(shared).route
+                val simplified = PolylineSimplifier.simplify(route.points)
+                if (generation != processingGeneration) return@thread
+                val now = Date()
+                val prefix = SimpleDateFormat("MMdd-HHmm", Locale.US).format(now)
+                val distanceKm = String.format(
+                    Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
+                )
+                val courseName = "$prefix Route $distanceKm"
+                val fit = FitCourse.buildFitCourse(
+                    courseName, simplified, now.time / 1000L,
+                )
+                val gpx = GpxCourse.buildGpx(
+                    courseName,
+                    simplified,
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                        .format(now),
+                ).toByteArray(Charsets.UTF_8)
+                runOnUiThread {
+                    if (generation != processingGeneration) return@runOnUiThread
+                    val server = CourseServer(
+                        fit,
+                        gpx,
+                        onServed = { kind ->
+                            runOnUiThread {
+                                if (generation == processingGeneration) {
+                                    status.text =
+                                        "Course \"$courseName\" downloaded " +
+                                            "to the watch ($kind, " +
+                                            "${simplified.size} points). " +
+                                            "Press Start on the watch to " +
+                                            "begin the native activity."
+                                }
+                            }
+                        },
+                        onStopped = {
+                            runOnUiThread {
+                                if (generation == processingGeneration &&
+                                    courseServer?.servedCount == 0
+                                ) {
+                                    status.text =
+                                        "The watch did not download the " +
+                                            "course in time. Share again, " +
+                                            "or use the Garmin Connect " +
+                                            "course flow instead."
+                                }
+                            }
+                        },
+                    )
+                    courseServer = server
+                    val port = server.start()
+                    status.text =
+                        "Course \"$courseName\" ready. Opening Maps " +
+                            "Route on the watch..."
+                    val notifier = CourseWatchNotifier(this)
+                    courseNotifier = notifier
+                    notifier.notifyCourse(port, server.token, courseName) { error ->
+                        if (generation != processingGeneration) {
+                            return@notifyCourse
+                        }
+                        if (error == null) {
+                            status.text =
+                                "Course \"$courseName\" sent to the " +
+                                    "watch. Accept the app prompt if " +
+                                    "shown; the watch downloads the " +
+                                    "course and offers Press Start."
+                        } else {
+                            server.stop()
+                            offerPlanAFallback(shared, error)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /** Offers the plan A Garmin Connect flow after a B failure. */
+    private fun offerPlanAFallback(shared: String, error: String) {
+        status.text = "Direct course transfer failed: $error"
+        activityPicker = AlertDialog.Builder(this)
+            .setTitle("Garmin course")
+            .setMessage(
+                "Direct transfer to the watch failed:\n$error\n\n" +
+                    "Open the course in Garmin Connect instead " +
+                    "(save, send to watch, then pick the course)?",
+            )
+            .setPositiveButton("Garmin Connect") { _, _ ->
+                activityPicker = null
+                startCourseProcessing(shared)
+            }
+            .setNegativeButton("Cancel") { _, _ -> activityPicker = null }
+            .show()
     }
 
     /**

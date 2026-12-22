@@ -61,6 +61,10 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     function onSelect() as Boolean {
         if (_view.isOverlayOpen()) {
             _view.overlaySelect();
+        } else if (_view.isCourseReady()) {
+            // Plan B (issue #53): Enter/Start hands the imported
+            // course to the native activity.
+            _view.startCourse();
         } else if (_view.isPanMode()) {
             _view.panScreen(1, 0);
         } else {

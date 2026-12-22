@@ -59,6 +59,13 @@ class RouteView extends WatchUi.View {
     // the default selection (see exitConfirmDefaultIndex).
     private var _exitConfirmOpen as Boolean = false;
     private var _exitIndex as Number = 1;
+    // Plan B course import (issue #53): status text from
+    // CourseImporter, drawn as a centered box over the map.
+    // Enter/Start while ready hands the course to the native
+    // activity through the start method.
+    private var _courseStatus as String?;
+    private var _courseReady as Boolean = false;
+    private var _courseStartMethod as Method() as Void?;
 
     function initialize() {
         View.initialize();
@@ -76,6 +83,8 @@ class RouteView extends WatchUi.View {
         exitPanMode();
         _menuOpen = false;
         _exitConfirmOpen = false;
+        _courseStatus = null;
+        _courseReady = false;
         _data = data;
         _turnDetector = new TurnDetector(data);
         System.println("Route received: " + data.routePointCount
@@ -89,6 +98,53 @@ class RouteView extends WatchUi.View {
                                _recorder.code()));
         }
         WatchUi.requestUpdate();
+    }
+
+
+    function setCourseStartMethod(method as Method() as Void) as Void {
+        _courseStartMethod = method;
+    }
+
+    function setCourseStatus(text as String, ready as Boolean) as Void {
+        _courseStatus = text;
+        _courseReady = ready;
+        WatchUi.requestUpdate();
+    }
+
+    function isCourseReady() as Boolean {
+        return _courseReady;
+    }
+
+    function startCourse() as Void {
+        var start = _courseStartMethod;
+        if (_courseReady && start != null) {
+            start.invoke();
+        }
+    }
+
+    // Centered status box for the plan B course import
+    // (issue #53): downloading / Press Start / error text.
+    private function drawCourseStatus(dc as Graphics.Dc,
+                                      width as Number,
+                                      height as Number) as Void {
+        var text = _courseStatus;
+        if (text == null) {
+            return;
+        }
+        var boxWidth = width - 24;
+        var boxHeight = height / 2;
+        var boxX = (width - boxWidth) / 2;
+        var boxY = (height - boxHeight) / 2;
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.fillRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        dc.drawRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setPenWidth(1);
+        dc.drawText(width / 2, height / 2, Graphics.FONT_XTINY,
+                    text,
+                    Graphics.TEXT_JUSTIFY_CENTER
+                    | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     function recorderState() as Number {
@@ -846,6 +902,7 @@ class RouteView extends WatchUi.View {
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
         }
+        drawCourseStatus(dc, width, height);
     }
 
     // Small recording indicator (issue #23), top-left below the
