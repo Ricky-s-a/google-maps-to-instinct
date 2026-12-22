@@ -17,6 +17,23 @@ the activity while navigating.
   app rejects version 3 chunks, so update the watch app before
   this app; a version 3 watch still accepts version 1/2 chunks
   from an old phone app (version 1 = no recording).
+- Garmin course hand-off (issue #50, plan A): the activity
+  picker's "Garmin course" button writes the route as a GPX 1.1
+  track (`GpxCourse.kt`, simplified to <=200 points) into
+  `cacheDir/courses` and opens it in Garmin Connect
+  (`com.garmin.android.apps.connectmobile`) via FileProvider +
+  `ACTION_VIEW` — Garmin Connect does not appear in
+  `ACTION_SEND` choosers for `application/gpx+xml`, but handles
+  opening a .gpx file. Fallbacks are a VIEW chooser, then a SEND
+  chooser. The user then saves it as a course in Garmin Connect
+  (choosing the course type), sends it to the watch, and starts
+  a native activity with the course under Navigation, so
+  recording/saving/sync are Garmin's job. Trade-off: no road
+  underlay (native navigation shows the route line only). The
+  course name leads with a `MMdd-HHmm` timestamp because devices
+  distinguish courses by the first 15 characters. Whether
+  Garmin Connect accepts the GPX and how the course point limit
+  affects turn guidance are real-device checks.
 - Destination extraction from shared text / resolved short links: implemented, unit-tested
 - Google Routes API routing (WALK) + Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).

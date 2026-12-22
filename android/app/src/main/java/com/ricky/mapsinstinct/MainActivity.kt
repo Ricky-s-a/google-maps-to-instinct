@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,11 +20,17 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.WindowInsets
 import android.widget.TextView
+import androidx.core.content.FileProvider
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -177,6 +185,10 @@ class MainActivity : Activity() {
                 rememberActivityType(selected)
                 startProcessing(shared, selected)
             }
+            .setNeutralButton("Garmin course") { _, _ ->
+                activityPicker = null
+                startCourseProcessing(shared)
+            }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
                 status.text = "Cancelled; nothing was sent to the watch."
@@ -210,35 +222,10 @@ class MainActivity : Activity() {
         status.text = "Resolving destination..."
         thread {
             try {
-                // Destination resolution (possibly a short-link
-                // redirect chain) and the current-location fix are
-                // independent; run them in parallel instead of
-                // paying both waits in sequence (issue #35).
-                val resolveStartedAtMs = SystemClock.elapsedRealtime()
-                val originRef = AtomicReference<GeoPoint?>(null)
-                val originError = AtomicReference<Exception?>(null)
-                val originThread = thread {
-                    try {
-                        originRef.set(currentLocation())
-                    } catch (e: Exception) {
-                        originError.set(e)
-                    }
-                }
-                val destination = resolveDestination(shared)
-                originThread.join()
-                originError.get()?.let { throw it }
-                val resolvedDestination = destination
-                    ?: error("No coordinates found in shared text")
-                val origin = originRef.get()
-                    ?: error("Current location unavailable")
-                val resolveMs =
-                    SystemClock.elapsedRealtime() - resolveStartedAtMs
-
-                val routeStartedAtMs = SystemClock.elapsedRealtime()
-                val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
-                    .fetchRoute(origin, resolvedDestination)
-                val routeMs =
-                    SystemClock.elapsedRealtime() - routeStartedAtMs
+                val fetched = fetchRoute(shared)
+                val route = fetched.route
+                val resolveMs = fetched.resolveMs
+                val routeMs = fetched.routeMs
                 val simplified = PolylineSimplifier.simplify(route.points)
                 if (generation != processingGeneration) return@thread
                 runOnUiThread {
@@ -282,6 +269,146 @@ class MainActivity : Activity() {
                         status.text = "Error: ${e.message}"
                     }
                 }
+            }
+        }
+    }
+
+    private data class FetchedRoute(
+        val route: Route,
+        val resolveMs: Long,
+        val routeMs: Long,
+    )
+
+    /**
+     * Resolves the destination, fixes the current location and
+     * fetches the walking route. Destination resolution (possibly
+     * a short-link redirect chain) and the current-location fix
+     * are independent; run them in parallel instead of paying
+     * both waits in sequence (issue #35). Blocking; background
+     * thread only.
+     */
+    private fun fetchRoute(shared: String): FetchedRoute {
+        val resolveStartedAtMs = SystemClock.elapsedRealtime()
+        val originRef = AtomicReference<GeoPoint?>(null)
+        val originError = AtomicReference<Exception?>(null)
+        val originThread = thread {
+            try {
+                originRef.set(currentLocation())
+            } catch (e: Exception) {
+                originError.set(e)
+            }
+        }
+        val destination = resolveDestination(shared)
+        originThread.join()
+        originError.get()?.let { throw it }
+        val resolvedDestination = destination
+            ?: error("No coordinates found in shared text")
+        val origin = originRef.get()
+            ?: error("Current location unavailable")
+        val resolveMs = SystemClock.elapsedRealtime() - resolveStartedAtMs
+
+        val routeStartedAtMs = SystemClock.elapsedRealtime()
+        val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+            .fetchRoute(origin, resolvedDestination)
+        val routeMs = SystemClock.elapsedRealtime() - routeStartedAtMs
+        return FetchedRoute(route, resolveMs, routeMs)
+    }
+
+    /**
+     * Plan A (issue #50): write the route as a GPX course and
+     * hand it to Garmin Connect, so a native activity records
+     * it. No road underlay and no watch-app recording; the
+     * existing "Send route" flow is unchanged.
+     */
+    private fun startCourseProcessing(shared: String) {
+        val generation = ++processingGeneration
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val route = fetchRoute(shared).route
+                // Same simplification as the watch flow (<=200
+                // points); native course following does not need
+                // the full polyline density.
+                val simplified = PolylineSimplifier.simplify(route.points)
+                if (generation != processingGeneration) return@thread
+                val now = Date()
+                val prefix = SimpleDateFormat("MMdd-HHmm", Locale.US).format(now)
+                val distanceKm = String.format(
+                    Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
+                )
+                // Devices distinguish courses by the first 15
+                // characters of the name, so the timestamp leads.
+                val courseName = "$prefix Route $distanceKm"
+                val gpx = GpxCourse.buildGpx(
+                    courseName,
+                    simplified,
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                        .format(now),
+                )
+                val dir = File(cacheDir, "courses").apply { mkdirs() }
+                val file = File(dir, GpxCourse.fileName(prefix, "Route $distanceKm"))
+                file.writeText(gpx)
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        openCourseInGarminConnect(file, courseName, simplified.size)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens the GPX in Garmin Connect. Garmin Connect does not
+     * appear in ACTION_SEND choosers for application/gpx+xml,
+     * but does handle opening a .gpx file (ACTION_VIEW), so VIEW
+     * targeted at its package is tried first, then a VIEW
+     * chooser, then a SEND chooser as a last resort. Whether
+     * Garmin Connect accepts the file as a course is a
+     * real-device check (issue #50).
+     */
+    private fun openCourseInGarminConnect(file: File, courseName: String, pointCount: Int) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val guidance = "Course \"$courseName\" ($pointCount points). " +
+            "In Garmin Connect: save it as a course (choose the course " +
+            "type), send it to the watch, then start a native activity " +
+            "and pick the course under Navigation."
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, GPX_MIME_TYPE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(courseName, uri)
+        }
+        val targeted = Intent(viewIntent).setPackage(GARMIN_CONNECT_PACKAGE)
+        try {
+            if (packageManager.resolveActivity(targeted, 0) != null) {
+                startActivity(targeted)
+                status.text = "Opened the GPX in Garmin Connect. $guidance"
+                return
+            }
+        } catch (e: ActivityNotFoundException) {
+            // Fall through to the chooser.
+        }
+        try {
+            startActivity(Intent.createChooser(viewIntent, "Open GPX course"))
+            status.text = "Choose Garmin Connect to import the course. $guidance"
+        } catch (e: ActivityNotFoundException) {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = GPX_MIME_TYPE
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newRawUri(courseName, uri)
+            }
+            try {
+                startActivity(Intent.createChooser(sendIntent, "Share GPX course"))
+                status.text = "Share the GPX to Garmin Connect. $guidance"
+            } catch (e2: ActivityNotFoundException) {
+                status.text = "No app can open the GPX course. $guidance"
             }
         }
     }
@@ -432,6 +559,9 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCATION_PERMISSION = 1
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
+        private const val GARMIN_CONNECT_PACKAGE =
+            "com.garmin.android.apps.connectmobile"
+        private const val GPX_MIME_TYPE = "application/gpx+xml"
         private const val BASE_PADDING_PX = 48
 
         /**
