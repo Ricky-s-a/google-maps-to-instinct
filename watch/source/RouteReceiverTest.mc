@@ -139,15 +139,15 @@ function testOutOfOrderChunkAsksForExpected(logger as Test.Logger) as Boolean {
     var receiver = new RouteReceiver(collector.method(:onAck),
                                      collector.method(:onRoute));
     var stream = twoChunkStream();
-    // Second chunk first (e.g. watch restarted mid-transfer):
-    // acknowledgement asks the phone to restart from chunk 0.
+    // Second chunk first (chunk 0 lost or delayed): it is buffered
+    // and the acknowledgement reports chunk 0 as missing. Chunk 0
+    // arriving later completes the route without a re-send.
     receiver.handleMessage(chunkOf(stream, 9, 1));
-    var restartOk = ackEquals(collector.lastAck(), 9, 1, 0, 0)
+    var bufferedOk = ackEquals(collector.lastAck(), 9, 1, 0, 0)
         && collector.routes.size() == 0;
     receiver.handleMessage(chunkOf(stream, 9, 0));
-    receiver.handleMessage(chunkOf(stream, 9, 1));
-    return restartOk && collector.routes.size() == 1
-        && ackEquals(collector.lastAck(), 9, 1, 2, 1);
+    return bufferedOk && collector.routes.size() == 1
+        && ackEquals(collector.lastAck(), 9, 0, 2, 1);
 }
 
 (:test)
@@ -389,4 +389,45 @@ function testPayloadV3GoldenFixtureDuplicateChunks(
         && collector.routes[0].activityCode == 3
         && collector.routes[0].routePointCount == 120
         && PayloadGoldenFixture.streamMatches(collector.routes[0]);
+}
+
+
+(:test)
+function testDelayedOldTransferDoesNotReplaceNew(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = twoChunkStream();
+    receiver.handleMessage(chunkOf(stream, 60, 0));
+    // A newer share replaces the unfinished old transfer.
+    receiver.handleMessage(chunkOf(stream, 61, 1));
+    // The old transfer's delayed chunk must not destroy the new one.
+    receiver.handleMessage(chunkOf(stream, 60, 1));
+    var rejectedOk = ackEquals(collector.lastAck(), 60, 1, -1, 0)
+        && collector.routes.size() == 0;
+    receiver.handleMessage(chunkOf(stream, 61, 0));
+    logger.debug("delayed old routes=" + collector.routes.size());
+    return rejectedOk && collector.routes.size() == 1
+        && ackEquals(collector.lastAck(), 61, 0, 2, 1);
+}
+
+(:test)
+function testInvalidChunkDoesNotDestroyTransfer(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = twoChunkStream();
+    receiver.handleMessage(chunkOf(stream, 62, 0));
+    // Truncated chunk from another transfer: ignored, current
+    // transfer survives and can still complete.
+    var truncated = chunkOf(stream, 63, 0);
+    truncated = truncated.slice(0, truncated.size() - 1);
+    receiver.handleMessage(truncated);
+    var survivedOk = collector.routes.size() == 0;
+    receiver.handleMessage(chunkOf(stream, 62, 1));
+    logger.debug("invalid chunk routes=" + collector.routes.size());
+    return survivedOk && collector.routes.size() == 1
+        && ackEquals(collector.lastAck(), 62, 1, 2, 1);
 }
