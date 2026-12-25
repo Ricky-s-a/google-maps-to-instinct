@@ -29,13 +29,13 @@ class ShortLinkResolverTest {
     @Test fun resolvesRelativeRedirect() {
         val fetch = redirects(
             mapOf(
-                "https://maps.app.goo.gl/abc123" to
-                    "/maps/place/Tokyo+Station/@35.681236,139.767125,17z",
+                "https://www.google.com/maps?link=abc123" to
+                    "/maps/place/Tokyo+Station/data=!3d35.681236!4d139.767125",
             )
         )
         assertEquals(
             GeoPoint(35.681236, 139.767125),
-            ShortLinkResolver.resolve("https://maps.app.goo.gl/abc123", fetch),
+            ShortLinkResolver.resolve("https://www.google.com/maps?link=abc123", fetch),
         )
     }
 
