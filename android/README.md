@@ -70,10 +70,12 @@ With Android Studio or a local JDK 17 + Android SDK (platform 35):
 
 ```bash
 cd android
-# gradle wrapper is not committed yet; generate it once with a local Gradle, or open in Android Studio
-gradle wrapper --gradle-version 8.9
-./gradlew testDebugUnitTest assembleDebug
+./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
+
+The Gradle Wrapper is pinned to Gradle 8.9. CI runs the same Android
+checks without a Google Routes API key; the key is only needed to
+compute routes at runtime.
 
 Install the debug APK directly on the phone (allow installs from that source),
 make sure Garmin Connect Mobile is installed and the watch is paired and
