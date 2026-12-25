@@ -41,6 +41,12 @@ class MainActivity : Activity() {
     /** Shared text waiting for the location-permission result, if any. */
     private var pendingSharedText: String? = null
 
+    /** Share currently in the activity picker, for recreation (#60). */
+    private var pickerSharedText: String? = null
+
+    /** True while route processing/sending is in flight (#60). */
+    private var processingInFlight = false
+
     /** Activity picker currently shown, if any (issue #23). */
     private var activityPicker: AlertDialog? = null
 
@@ -79,7 +85,39 @@ class MainActivity : Activity() {
             }
         }
         setContentView(status)
-        handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        } else {
+            restoreShareState(savedInstanceState)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PENDING_SHARED, pendingSharedText)
+        outState.putString(STATE_PICKER_SHARED, pickerSharedText)
+        outState.putBoolean(STATE_PROCESSING, processingInFlight)
+    }
+
+    /**
+     * Activity recreation must not reprocess the original share
+     * intent (#60): restore the picker once, keep a permission-pending
+     * share, or fail safely and ask for a re-share if processing was
+     * interrupted. Rotation itself is handled by configChanges.
+     */
+    private fun restoreShareState(savedInstanceState: Bundle) {
+        pendingSharedText = savedInstanceState.getString(STATE_PENDING_SHARED)
+        val pickerShared = savedInstanceState.getString(STATE_PICKER_SHARED)
+        val wasProcessing = savedInstanceState.getBoolean(STATE_PROCESSING)
+        when {
+            wasProcessing -> status.text =
+                "Share processing was interrupted. Share the destination again."
+            pickerShared != null -> showActivityPicker(pickerShared)
+            pendingSharedText != null -> status.text =
+                "Location permission is needed to route from your current location."
+            else -> status.text =
+                "Share a destination from Google Maps to this app."
+        }
     }
 
     /** Status/navigation bar insets as (top, bottom) in pixels. */
@@ -289,6 +327,7 @@ class MainActivity : Activity() {
      * cancelling sends nothing and starts no recording.
      */
     private fun showActivityPicker(shared: String) {
+        pickerSharedText = shared
         val order = ActivityType.PICKER_ORDER
         var selected = lastActivityType()
         status.text = "Choose the activity to record on the watch."
@@ -300,16 +339,19 @@ class MainActivity : Activity() {
             ) { _, which -> selected = order[which] }
             .setPositiveButton("Send route") { _, _ ->
                 activityPicker = null
+                pickerSharedText = null
                 rememberActivityType(selected)
                 startProcessing(shared, selected)
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
+                pickerSharedText = null
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
             .setOnCancelListener {
                 activityPicker = null
+                pickerSharedText = null
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
@@ -333,6 +375,7 @@ class MainActivity : Activity() {
     }
 
     private fun startProcessing(shared: String, activityType: ActivityType) {
+        processingInFlight = true
         val generation = shareGate.next()
         val shareStartedAtMs = SystemClock.elapsedRealtime()
         status.text = "Resolving destination..."
@@ -369,6 +412,7 @@ class MainActivity : Activity() {
                                     "nothing was sent to the watch."
                         }
                     }
+                    processingInFlight = false
                     return@thread
                 }
                 val resolveMs =
@@ -391,6 +435,7 @@ class MainActivity : Activity() {
                                     "nothing was sent to the watch."
                         }
                     }
+                    processingInFlight = false
                     return@thread
                 }
                 val routeMs =
@@ -426,6 +471,7 @@ class MainActivity : Activity() {
                             roadResult.failureReason, activityType,
                             priorTimings, shareStartedAtMs,
                         ) { message ->
+                            processingInFlight = false
                             if (shareGate.isCurrent(generation)) {
                                 status.text = message
                             }
@@ -433,6 +479,7 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
+                processingInFlight = false
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
                         status.text = "Error: ${e.message}"
@@ -613,6 +660,9 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1
+        private const val STATE_PENDING_SHARED = "pending_shared"
+        private const val STATE_PICKER_SHARED = "picker_shared"
+        private const val STATE_PROCESSING = "processing"
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
         private const val BASE_PADDING_PX = 48
