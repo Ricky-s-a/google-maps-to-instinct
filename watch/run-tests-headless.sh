@@ -97,6 +97,8 @@ fi
 # --- start Xvfb and the simulator -------------------------------------------
 XVFB_PID=""
 SIM_PID=""
+# Invoked indirectly through the EXIT/INT/TERM trap below.
+# shellcheck disable=SC2317
 cleanup() {
   [ -n "$SIM_PID" ] && kill "$SIM_PID" 2>/dev/null
   [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null
