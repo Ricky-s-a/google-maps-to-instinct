@@ -25,6 +25,10 @@ android {
         buildConfigField("String", "GOOGLE_ROUTES_API_KEY", "\"$googleRoutesApiKey\"")
     }
     buildTypes { release { isMinifyEnabled = false } }
+    // Temporary baseline for the pre-existing CoarseFineLocation error
+    // tracked by issue #57. Remove it when both location permissions
+    // are declared and requested together.
+    lint { baseline = file("lint-baseline.xml") }
     buildFeatures { buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
