@@ -9,6 +9,19 @@ val secrets = Properties().apply {
 }
 val googleRoutesApiKey = secrets.getProperty("GOOGLE_ROUTES_API_KEY", "")
 
+// Short commit shown in the app so phone/watch builds can be matched
+// during real-device checks (issue #67). "dev" outside a git checkout.
+val gitCommit = try {
+    val process = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+        .directory(rootProject.projectDir.parentFile)
+        .redirectErrorStream(true)
+        .start()
+    val output = process.inputStream.bufferedReader().readText().trim()
+    if (process.waitFor() == 0 && output.isNotEmpty()) output else "dev"
+} catch (e: Exception) {
+    "dev"
+}
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -23,6 +36,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("String", "GOOGLE_ROUTES_API_KEY", "\"$googleRoutesApiKey\"")
+        buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
     }
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { buildConfig = true }
