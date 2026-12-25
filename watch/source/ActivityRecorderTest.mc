@@ -273,3 +273,14 @@ function testRealSessionEveryActivityCode(
     logger.debug("real session every code ok = " + ok);
     return ok;
 }
+
+
+(:test)
+function testSaveFailureItems(logger as Test.Logger) as Boolean {
+    var items = RouteView.confirmItemsAfterFailure();
+    logger.debug("save failure items=" + items[0]);
+    return items.size() == 3
+        && items[0].equals("Retry Save")
+        && items[1].equals("Discard")
+        && items[2].equals("Cancel");
+}

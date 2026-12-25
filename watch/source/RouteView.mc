@@ -150,6 +150,10 @@ class RouteView extends WatchUi.View {
         return ["Save", "Discard", "Cancel"];
     }
 
+    static function confirmItemsAfterFailure() as Array<String> {
+        return ["Retry Save", "Discard", "Cancel"];
+    }
+
     // Exit confirmation shown by Back while no recording is
     // active. The default selection is Cancel, so pressing
     // Enter (SET) right after a stray Back stays in the app;
@@ -898,7 +902,9 @@ class RouteView extends WatchUi.View {
         var title = _exitConfirmOpen
             ? "Exit?"
             : (confirming
-                ? "Finish? " + elapsed
+                ? (_recorder.lastFinishFailed()
+                    ? "Save failed"
+                    : "Finish? " + elapsed)
                 : (_recorder.isRecording() ? "REC " : "PAUSE ")
                     + elapsed);
         dc.drawText(width / 2, layout[4], Graphics.FONT_XTINY, title,
@@ -907,7 +913,10 @@ class RouteView extends WatchUi.View {
         var items = _exitConfirmOpen
             ? exitConfirmItems()
             : (confirming
-                ? confirmItems() : menuItems(_recorder.state()));
+                ? (_recorder.lastFinishFailed()
+                    ? confirmItemsAfterFailure()
+                    : confirmItems())
+                : menuItems(_recorder.state()));
         var selected = _exitConfirmOpen
             ? _exitIndex
             : (confirming ? _confirmIndex : _menuIndex);
