@@ -65,6 +65,7 @@ class ActivityRecorder {
     private var _startedAtMs as Number = 0;
     private var _pausedTotalMs as Number = 0;
     private var _pauseStartedAtMs as Number = 0;
+    private var _lastFinishFailed as Boolean = false;
 
     function initialize() {
     }
@@ -183,6 +184,10 @@ class ActivityRecorder {
         return _state == STATE_CONFIRMING;
     }
 
+    function lastFinishFailed() as Boolean {
+        return _lastFinishFailed;
+    }
+
     // Starts recording for a newly received route. Returns false
     // without touching anything when the code asks for no
     // recording, is unknown, or a session is already active (a
@@ -205,6 +210,7 @@ class ActivityRecorder {
             :subSport => subSportForCode(code)
         });
         _session = session;
+        _lastFinishFailed = false;
         _code = code;
         _wasRecording = false;
         _startedAtMs = System.getTimer();
@@ -264,6 +270,7 @@ class ActivityRecorder {
             (_session as ActivityRecording.Session).stop();
             _pauseStartedAtMs = System.getTimer();
         }
+        _lastFinishFailed = false;
         _state = nextState(_state, EVENT_FINISH_REQUEST, _wasRecording);
         return true;
     }
@@ -294,12 +301,24 @@ class ActivityRecorder {
         }
         var session = _session as ActivityRecording.Session;
         // The session is already stopped (requestFinish paused it);
-        // save/discard closes the FIT file either way.
-        if (save) {
-            session.save();
-        } else {
-            session.discard();
+        // save/discard closes the FIT file either way. Their Boolean
+        // result matters: on failure keep the session and stay in the
+        // confirmation so the user can retry or discard instead of
+        // silently losing the recording (issue #49).
+        var succeeded = false;
+        try {
+            succeeded = save ? session.save() : session.discard();
+        } catch (e) {
+            System.println("Recording finish threw: " + e);
+            succeeded = false;
         }
+        if (!succeeded) {
+            _lastFinishFailed = true;
+            System.println(save ? "Recording save failed"
+                                : "Recording discard failed");
+            return false;
+        }
+        _lastFinishFailed = false;
         System.println(save ? "Recording saved" : "Recording discarded");
         _session = null;
         _state = nextState(_state,
