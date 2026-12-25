@@ -565,7 +565,7 @@ class ConnectIqGarminRouteSender internal constructor(
             // no acknowledgement came back (known Garmin Connect
             // Mobile bug, issue #24). That is still success; the
             // route shows when Maps Route is open on the watch.
-            "watch acknowledgement not received"
+            "watch display unconfirmed; if nothing appears, update the watch app first and share again"
         }
         return "Route sent to watch: ${encoded.routePointCount} points, " +
             "${(transfer.route.distanceMeters / 1000).format(1)} km, " +

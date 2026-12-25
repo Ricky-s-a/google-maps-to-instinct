@@ -133,12 +133,18 @@ one command (issue #32). Connect the watch over USB and answer Yes
 to "Use mass storage?" on the watch first:
 
 ```sh
-cp bin/route.prg /tmp/route.prg
 watch/deploy-route.sh
+# The source defaults to watch/bin/route.prg, never /tmp/route.prg,
+# so a stale temporary build cannot be deployed by accident.
 # Source and mount point can be overridden:
 #   watch/deploy-route.sh path/to/route.prg
 #   ROUTE_PRG=path/to/route.prg GARMIN_MOUNT=/run/media/$USER/GARMIN watch/deploy-route.sh
 ```
+
+The script prints the source size, modification time, and SHA-256,
+copies it, verifies the copied file has the same SHA-256, then syncs
+and unmounts. The root `deploy-route.sh` is only a wrapper around
+this canonical script.
 
 ## Unit tests
 

@@ -3,7 +3,7 @@ package com.ricky.mapsinstinct
 /**
  * Activity the watch records while navigating the route (issue #23).
  *
- * [code] is the wire value carried in the protocol version 2+ chunk
+ * [code] is the wire value carried in the protocol version 3 chunk
  * header (see [RoutePayload]); the watch maps it to a FIT
  * sport/sub-sport pair in ActivityRecorder.mc. Codes are append-only:
  * never renumber, so a watch app built against an older list still

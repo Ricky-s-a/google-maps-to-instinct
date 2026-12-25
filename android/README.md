@@ -1,7 +1,7 @@
 # Android companion
 
 Share a destination from Google Maps -> pick the activity to record
--> extract coordinates -> Google Routes API walking route ->
+-> extract coordinates -> Google Routes API walking/cycling route ->
 simplify polyline -> send to the Instinct watch app, which records
 the activity while navigating.
 
@@ -35,7 +35,8 @@ the activity while navigating.
   Garmin Connect accepts the GPX and how the course point limit
   affects turn guidance are real-device checks.
 - Destination extraction from shared text / resolved short links: implemented, unit-tested
-- Google Routes API routing (WALK) + Douglas-Peucker simplification:
+- Google Routes API routing (WALK, or BICYCLE for Cycling) +
+  Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
   (corridor query: the route split into ~1 km segment boxes with 250 m
@@ -80,6 +81,11 @@ The key is never committed. Create `android/secrets.properties` from
 `android/secrets.properties.example` and fill in `GOOGLE_ROUTES_API_KEY`
 with a key that has the Routes API enabled. Without it the app shows a
 setup error instead of routing.
+
+Restrict the key in Google Cloud Console to the Routes API only, set a
+daily quota cap well below expected personal use, and enable usage
+alerts. An API key embedded in an APK can be extracted by anyone who
+has the APK, so never distribute an APK containing a personal key.
 
 ## Build
 

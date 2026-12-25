@@ -105,7 +105,7 @@ class GarminRouteSenderTest {
             finalMessage,
             finalMessage.contains(
                 "no roads found nearby, recording: Walk " +
-                    "(watch acknowledgement not received).",
+                    "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
         )
         assertEquals(
@@ -277,7 +277,7 @@ class GarminRouteSenderTest {
         assertTrue(
             harness.results.last(),
             harness.results.last()
-                .contains("(watch acknowledgement not received)."),
+                .contains("(watch display unconfirmed; if nothing appears, update the watch app first and share again)."),
         )
     }
 
@@ -1058,7 +1058,7 @@ class GarminRouteSenderTest {
             withRoads.results.last(),
             withRoads.results.last().contains(
                 "1 roads (3 points), no recording " +
-                    "(watch acknowledgement not received).",
+                    "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
         )
 
@@ -1075,7 +1075,7 @@ class GarminRouteSenderTest {
             underlayFailed.results.last(),
             underlayFailed.results.last().contains(
                 "no road underlay: timeout, recording: Run " +
-                    "(watch acknowledgement not received).",
+                    "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
         )
     }
