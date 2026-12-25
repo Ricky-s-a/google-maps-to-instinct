@@ -53,6 +53,30 @@ class GoogleRoutesRouterTest {
         assertEquals(-126.453, route.points[2].lon, 1e-9)
     }
 
+    @Test fun requestBodyCarriesBicycleMode() {
+        val body = JSONObject(
+            GoogleRoutesRouter.buildRequestBody(
+                GeoPoint(35.0, 139.0), GeoPoint(35.1, 139.1), "BICYCLE",
+            ),
+        )
+        assertEquals("BICYCLE", body.getString("travelMode"))
+    }
+
+    @Test fun zeroLengthRouteOmitsDistanceAndDuration() {
+        val route = GoogleRoutesRouter.parseResponse(
+            """{"routes": [{"polyline": {"encodedPolyline": ""}}]}""",
+        )
+        assertEquals(0.0, route.distanceMeters, 0.0)
+        assertEquals(0.0, route.durationSeconds, 0.0)
+        assertTrue(route.points.isEmpty())
+    }
+
+    @Test fun httpErrorsTellUserWhatToDo() {
+        assertTrue(GoogleRoutesRouter.httpErrorMessage(403).contains("API key"))
+        assertTrue(GoogleRoutesRouter.httpErrorMessage(429).contains("quota"))
+        assertTrue(GoogleRoutesRouter.httpErrorMessage(503).contains("temporarily"))
+    }
+
     @Test fun emptyRoutesFails() {
         try {
             GoogleRoutesRouter.parseResponse("""{"routes": []}""")

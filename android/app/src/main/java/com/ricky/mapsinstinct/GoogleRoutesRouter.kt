@@ -1,6 +1,8 @@
 package com.ricky.mapsinstinct
 
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -19,7 +21,7 @@ class GoogleRoutesRouter(
     private val endpoint: String = "https://routes.googleapis.com/directions/v2:computeRoutes",
 ) {
     /** Blocking; call from a background thread. */
-    fun fetchRoute(from: GeoPoint, to: GeoPoint): Route {
+    fun fetchRoute(from: GeoPoint, to: GeoPoint, travelMode: String = "WALK"): Route {
         check(apiKey.isNotBlank()) {
             "Google Routes API key is not set. Copy android/secrets.properties.example " +
                 "to android/secrets.properties and fill in GOOGLE_ROUTES_API_KEY."
@@ -36,22 +38,37 @@ class GoogleRoutesRouter(
             "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline",
         )
         try {
-            conn.outputStream.use { it.write(buildRequestBody(from, to).toByteArray()) }
+            conn.outputStream.use {
+                it.write(buildRequestBody(from, to, travelMode).toByteArray())
+            }
             val code = conn.responseCode
             if (code != 200) {
-                val detail = conn.errorStream?.bufferedReader()?.use { it.readText() }
-                    ?.take(300).orEmpty()
-                error("Google Routes API HTTP $code: $detail")
+                // Do not surface the raw API error body: it does not tell
+                // the user what to do next.
+                error(httpErrorMessage(code))
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             return parseResponse(body)
+        } catch (e: IOException) {
+            throw IllegalStateException(
+                "Network error while computing the route. " +
+                    "Check the phone connection and share again.",
+                e,
+            )
         } finally {
             conn.disconnect()
         }
     }
 
     companion object {
-        fun buildRequestBody(from: GeoPoint, to: GeoPoint): String {
+        fun buildRequestBody(
+            from: GeoPoint,
+            to: GeoPoint,
+            travelMode: String = "WALK",
+        ): String {
+            require(travelMode in setOf("WALK", "BICYCLE")) {
+                "Unsupported Routes travel mode: $travelMode"
+            }
             fun waypoint(point: GeoPoint) = JSONObject().put(
                 "location",
                 JSONObject().put(
@@ -64,22 +81,56 @@ class GoogleRoutesRouter(
             return JSONObject()
                 .put("origin", waypoint(from))
                 .put("destination", waypoint(to))
-                .put("travelMode", "WALK")
+                .put("travelMode", travelMode)
                 .put("polylineQuality", "HIGH_QUALITY")
                 .put("units", "METRIC")
                 .toString()
         }
 
         fun parseResponse(json: String): Route {
-            val routes = JSONObject(json).optJSONArray("routes")
-            check(routes != null && routes.length() > 0) { "Google Routes API returned no route" }
-            val route = routes.getJSONObject(0)
-            val encoded = route.getJSONObject("polyline").getString("encodedPolyline")
-            return Route(
-                points = decodePolyline(encoded),
-                distanceMeters = route.getDouble("distanceMeters"),
-                durationSeconds = parseDurationSeconds(route.getString("duration")),
-            )
+            try {
+                val routes = JSONObject(json).optJSONArray("routes")
+                check(routes != null && routes.length() > 0) {
+                    "Google Routes API returned no route for this destination"
+                }
+                val route = routes.getJSONObject(0)
+                // distanceMeters/duration are omitted for a zero-length
+                // route; treat that as already arrived instead of
+                // leaking a JSON exception to the status line.
+                val distanceMeters = route.optDouble("distanceMeters", 0.0)
+                val duration = route.optString("duration", "0s")
+                val encoded = route.optJSONObject("polyline")
+                    ?.optString("encodedPolyline")
+                    .orEmpty()
+                check(encoded.isNotEmpty() || distanceMeters == 0.0) {
+                    "Google Routes API returned a route without a path"
+                }
+                return Route(
+                    points = if (encoded.isEmpty()) {
+                        emptyList()
+                    } else {
+                        decodePolyline(encoded)
+                    },
+                    distanceMeters = distanceMeters,
+                    durationSeconds = parseDurationSeconds(duration),
+                )
+            } catch (e: JSONException) {
+                throw IllegalStateException(
+                    "Google Routes API returned an unreadable response. Share again.",
+                    e,
+                )
+            }
+        }
+
+        fun httpErrorMessage(code: Int): String = when (code) {
+            400 -> "Google Routes API rejected the destination. " +
+                "Share the place again from Google Maps."
+            401, 403 -> "Google Routes API key was rejected. " +
+                "Check the API key and its restrictions."
+            429 -> "Google Routes API quota was exceeded. Wait and share again."
+            in 500..599 -> "Google Routes API is temporarily unavailable. " +
+                "Wait and share again."
+            else -> "Google Routes API failed (HTTP $code). Share again."
         }
 
         /** Routes API durations look like "3600s" (possibly fractional). */

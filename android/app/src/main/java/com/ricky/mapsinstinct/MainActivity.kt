@@ -349,12 +349,40 @@ class MainActivity : Activity() {
                     ?: error("No coordinates found in shared text")
                 val origin = originRef.get()
                     ?: error("Current location unavailable")
+                if (origin.distanceMetersTo(resolvedDestination) <=
+                    ALREADY_ARRIVED_MAX_METERS
+                ) {
+                    runOnUiThread {
+                        if (generation == processingGeneration) {
+                            status.text =
+                                "You are already at the destination; " +
+                                    "nothing was sent to the watch."
+                        }
+                    }
+                    return@thread
+                }
                 val resolveMs =
                     SystemClock.elapsedRealtime() - resolveStartedAtMs
 
                 val routeStartedAtMs = SystemClock.elapsedRealtime()
                 val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
-                    .fetchRoute(origin, resolvedDestination)
+                    .fetchRoute(
+                        origin,
+                        resolvedDestination,
+                        activityType.routesTravelMode,
+                    )
+                if (route.points.size < 2 ||
+                    route.distanceMeters <= ALREADY_ARRIVED_MAX_METERS
+                ) {
+                    runOnUiThread {
+                        if (generation == processingGeneration) {
+                            status.text =
+                                "You are already at the destination; " +
+                                    "nothing was sent to the watch."
+                        }
+                    }
+                    return@thread
+                }
                 val routeMs =
                     SystemClock.elapsedRealtime() - routeStartedAtMs
                 val simplified = PolylineSimplifier.simplify(route.points)
@@ -454,10 +482,22 @@ class MainActivity : Activity() {
                 runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
             }
             .maxByOrNull { it.elapsedRealtimeNanos }
-        if (lastKnown != null && isFresh(lastKnown)) {
+        if (lastKnown != null && isFresh(lastKnown) && isAccurate(lastKnown)) {
             return GeoPoint(lastKnown.latitude, lastKnown.longitude)
         }
-        val best = requestFreshLocation(manager, providers) ?: lastKnown ?: return null
+        val fresh = requestFreshLocation(manager, providers)
+        val best = fresh ?: lastKnown?.takeIf { isAccurate(it) }
+        if (best == null) {
+            val inaccurate = fresh ?: lastKnown
+            if (inaccurate != null) {
+                error(
+                    LocationQualityPolicy.inaccurateMessage(
+                        inaccurate.takeIf { it.hasAccuracy() }?.accuracy,
+                    ),
+                )
+            }
+            return null
+        }
         return GeoPoint(best.latitude, best.longitude)
     }
 
@@ -467,11 +507,16 @@ class MainActivity : Activity() {
         return ageNanos in 0..FRESH_LOCATION_MAX_AGE_NANOS
     }
 
-    /** Tries each enabled provider in order until one returns a fix. */
+    /**
+     * Tries each enabled provider until one returns an accurate fix.
+     * An inaccurate fix is returned only when no provider does better,
+     * so the caller can explain the accuracy instead of routing from it.
+     */
     private fun requestFreshLocation(
         manager: LocationManager,
         providers: List<String>,
     ): Location? {
+        var bestInaccurate: Location? = null
         for (provider in providers) {
             val enabled = runCatching { manager.isProviderEnabled(provider) }
                 .getOrDefault(false)
@@ -480,11 +525,19 @@ class MainActivity : Activity() {
                 requestCurrentLocation(manager, provider)
             } else {
                 requestSingleUpdate(manager, provider)
+            } ?: continue
+            if (isAccurate(location)) return location
+            if (bestInaccurate == null ||
+                location.accuracy < bestInaccurate.accuracy
+            ) {
+                bestInaccurate = location
             }
-            if (location != null) return location
         }
-        return null
+        return bestInaccurate
     }
+
+    private fun isAccurate(location: Location): Boolean =
+        LocationQualityPolicy.isUsable(location.hasAccuracy(), location.accuracy)
 
     /** API 30+ one-shot fix, blocking the calling (background) thread. */
     // Caller guards on SDK >= R; lint cannot see across the function boundary.
@@ -572,6 +625,8 @@ class MainActivity : Activity() {
                 basePx
             }
         }
+        /** Origin this close to the destination counts as arrived. */
+        const val ALREADY_ARRIVED_MAX_METERS = 25.0
         const val FRESH_LOCATION_MAX_AGE_NANOS = 2 * 60 * 1_000_000_000L
         const val FRESH_LOCATION_TIMEOUT_SECONDS = 15L
     }
