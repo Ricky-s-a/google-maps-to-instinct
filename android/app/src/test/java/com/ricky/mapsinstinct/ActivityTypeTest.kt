@@ -48,6 +48,14 @@ class ActivityTypeTest {
     }
 
     @Test
+    fun cyclingUsesBicycleTravelMode() {
+        assertEquals("BICYCLE", ActivityType.CYCLING.routesTravelMode)
+        ActivityType.entries.filter { it != ActivityType.CYCLING }.forEach {
+            assertEquals("WALK", it.routesTravelMode)
+        }
+    }
+
+    @Test
     fun recordingStatusText() {
         assertEquals("no recording", recordingStatus(ActivityType.NONE))
         assertEquals("recording: Walk", recordingStatus(ActivityType.WALK))

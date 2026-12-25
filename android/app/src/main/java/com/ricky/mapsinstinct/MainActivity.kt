@@ -305,7 +305,7 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("Garmin course") { _, _ ->
                 activityPicker = null
-                startCourseProcessing(shared)
+                startCourseProcessing(shared, selected)
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
@@ -340,7 +340,7 @@ class MainActivity : Activity() {
         status.text = "Resolving destination..."
         thread {
             try {
-                val fetched = fetchRoute(shared)
+                val fetched = fetchRoute(shared, activityType)
                 val route = fetched.route
                 val resolveMs = fetched.resolveMs
                 val routeMs = fetched.routeMs
@@ -381,6 +381,14 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+            } catch (e: AlreadyArrivedException) {
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text =
+                            "You are already at the destination; " +
+                                "nothing was sent to the watch."
+                    }
+                }
             } catch (e: Exception) {
                 runOnUiThread {
                     if (generation == processingGeneration) {
@@ -391,6 +399,8 @@ class MainActivity : Activity() {
         }
     }
 
+    private class AlreadyArrivedException : Exception()
+
     private data class FetchedRoute(
         val route: Route,
         val resolveMs: Long,
@@ -399,13 +409,13 @@ class MainActivity : Activity() {
 
     /**
      * Resolves the destination, fixes the current location and
-     * fetches the walking route. Destination resolution (possibly
+     * fetches the route for the selected activity. Destination resolution (possibly
      * a short-link redirect chain) and the current-location fix
      * are independent; run them in parallel instead of paying
      * both waits in sequence (issue #35). Blocking; background
      * thread only.
      */
-    private fun fetchRoute(shared: String): FetchedRoute {
+    private fun fetchRoute(shared: String, activityType: ActivityType): FetchedRoute {
         val resolveStartedAtMs = SystemClock.elapsedRealtime()
         val originRef = AtomicReference<GeoPoint?>(null)
         val originError = AtomicReference<Exception?>(null)
@@ -423,11 +433,21 @@ class MainActivity : Activity() {
             ?: error("No coordinates found in shared text")
         val origin = originRef.get()
             ?: error("Current location unavailable")
+        if (origin.distanceMetersTo(resolvedDestination) <=
+            ALREADY_ARRIVED_MAX_METERS
+        ) {
+            throw AlreadyArrivedException()
+        }
         val resolveMs = SystemClock.elapsedRealtime() - resolveStartedAtMs
 
         val routeStartedAtMs = SystemClock.elapsedRealtime()
         val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
-            .fetchRoute(origin, resolvedDestination)
+            .fetchRoute(origin, resolvedDestination, activityType.routesTravelMode)
+        if (route.points.size < 2 ||
+            route.distanceMeters <= ALREADY_ARRIVED_MAX_METERS
+        ) {
+            throw AlreadyArrivedException()
+        }
         val routeMs = SystemClock.elapsedRealtime() - routeStartedAtMs
         return FetchedRoute(route, resolveMs, routeMs)
     }
@@ -438,12 +458,12 @@ class MainActivity : Activity() {
      * it. No road underlay and no watch-app recording; the
      * existing "Send route" flow is unchanged.
      */
-    private fun startCourseProcessing(shared: String) {
+    private fun startCourseProcessing(shared: String, activityType: ActivityType) {
         val generation = ++processingGeneration
         status.text = "Resolving destination..."
         thread {
             try {
-                val route = fetchRoute(shared).route
+                val route = fetchRoute(shared, activityType).route
                 // Same simplification as the watch flow (<=200
                 // points); native course following does not need
                 // the full polyline density.
@@ -470,6 +490,14 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (generation == processingGeneration) {
                         openCourseInGarminConnect(file, courseName, simplified.size)
+                    }
+                }
+            } catch (e: AlreadyArrivedException) {
+                runOnUiThread {
+                    if (generation == processingGeneration) {
+                        status.text =
+                            "You are already at the destination; " +
+                                "nothing was sent to the watch."
                     }
                 }
             } catch (e: Exception) {
@@ -581,10 +609,22 @@ class MainActivity : Activity() {
                 runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
             }
             .maxByOrNull { it.elapsedRealtimeNanos }
-        if (lastKnown != null && isFresh(lastKnown)) {
+        if (lastKnown != null && isFresh(lastKnown) && isAccurate(lastKnown)) {
             return GeoPoint(lastKnown.latitude, lastKnown.longitude)
         }
-        val best = requestFreshLocation(manager, providers) ?: lastKnown ?: return null
+        val fresh = requestFreshLocation(manager, providers)
+        val best = fresh ?: lastKnown?.takeIf { isAccurate(it) }
+        if (best == null) {
+            val inaccurate = fresh ?: lastKnown
+            if (inaccurate != null) {
+                error(
+                    LocationQualityPolicy.inaccurateMessage(
+                        inaccurate.takeIf { it.hasAccuracy() }?.accuracy,
+                    ),
+                )
+            }
+            return null
+        }
         return GeoPoint(best.latitude, best.longitude)
     }
 
@@ -594,11 +634,16 @@ class MainActivity : Activity() {
         return ageNanos in 0..FRESH_LOCATION_MAX_AGE_NANOS
     }
 
-    /** Tries each enabled provider in order until one returns a fix. */
+    /**
+     * Tries each enabled provider until one returns an accurate fix.
+     * An inaccurate fix is returned only when no provider does better,
+     * so the caller can explain the accuracy instead of routing from it.
+     */
     private fun requestFreshLocation(
         manager: LocationManager,
         providers: List<String>,
     ): Location? {
+        var bestInaccurate: Location? = null
         for (provider in providers) {
             val enabled = runCatching { manager.isProviderEnabled(provider) }
                 .getOrDefault(false)
@@ -607,11 +652,19 @@ class MainActivity : Activity() {
                 requestCurrentLocation(manager, provider)
             } else {
                 requestSingleUpdate(manager, provider)
+            } ?: continue
+            if (isAccurate(location)) return location
+            if (bestInaccurate == null ||
+                location.accuracy < bestInaccurate.accuracy
+            ) {
+                bestInaccurate = location
             }
-            if (location != null) return location
         }
-        return null
+        return bestInaccurate
     }
+
+    private fun isAccurate(location: Location): Boolean =
+        LocationQualityPolicy.isUsable(location.hasAccuracy(), location.accuracy)
 
     /** API 30+ one-shot fix, blocking the calling (background) thread. */
     // Caller guards on SDK >= R; lint cannot see across the function boundary.
@@ -702,6 +755,8 @@ class MainActivity : Activity() {
                 basePx
             }
         }
+        /** Origin this close to the destination counts as arrived. */
+        const val ALREADY_ARRIVED_MAX_METERS = 25.0
         const val FRESH_LOCATION_MAX_AGE_NANOS = 2 * 60 * 1_000_000_000L
         const val FRESH_LOCATION_TIMEOUT_SECONDS = 15L
     }
