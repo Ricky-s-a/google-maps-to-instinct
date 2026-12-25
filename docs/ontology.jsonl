@@ -1,0 +1,108 @@
+{"type": "entity", "name": "ShareIntent", "entityType": "entrypoint", "paths": ["android/app/src/main/AndroidManifest.xml"], "observations": ["Googleマップ共有シートからtext/plainを受ける入口", "ACTION_SEND・singleTopでMainActivityへ渡る"]}
+{"type": "entity", "name": "MainActivity", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/MainActivity.kt"], "observations": ["共有受信・位置権限・活動選択・処理世代管理の司令塔", "目的地解決と現在地取得を並行実行し、Routes取得→簡略化→道路取得→送信をつなぐ", "罠: 回転・再生成で二重処理の可能性 #60、新しい共有で前処理が止まり切らない可能性 #59"]}
+{"type": "entity", "name": "ActivityType", "entityType": "protocol-value", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/ActivityType.kt"], "observations": ["時計で記録する活動種別。codeはワイヤ値でappend-only、振り直し禁止", "未知codeはNONEに倒し、頼まれていない記録を始めない", "前回選択はSharedPreferencesに保存される"]}
+{"type": "entity", "name": "GeoPoint", "entityType": "data", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/GeoPoint.kt"], "observations": ["緯度-90..90・経度-180..180をinitで検証する座標型"]}
+{"type": "entity", "name": "DestinationExtractor", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/DestinationExtractor.kt"], "observations": ["共有テキストから目的地座標を抽出。優先順は!3d/!4d、q/query/destination/daddr、@座標、素の座標対", "罠: @は地図表示中心であり目的地とは限らない。経路URLで表示中心・出発地を拾う誤抽出が未修正 #56", "店名・駅名だけの共有は座標が無く失敗する #58"]}
+{"type": "entity", "name": "ShortLinkResolver", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/ShortLinkResolver.kt"], "observations": ["maps.app.goo.gl等の短縮URLのリダイレクトを最大5回・循環検出付きで辿る", "最終URLに座標が無ければnull。地名解決（ジオコーディング）は範囲外 #58"]}
+{"type": "entity", "name": "PhoneGpsLocation", "entityType": "device-sensor", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/MainActivity.kt"], "observations": ["経路の出発地。鮮度のあるlast-known優先、無ければ新規測位、古い値はフォールバック", "ACCESS_FINE_LOCATION必須。罠: 正確・おおよその両方への対応が未了 #57"]}
+{"type": "entity", "name": "GoogleRoutesApi", "entityType": "external-service", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/GoogleRoutesRouter.kt"], "observations": ["Google Routes API Compute Routes。現在はtravelMode=WALK固定", "罠: 活動種別に応じたtravelMode切替が未了 #54、利用形態・出所方針は #68", "APIキーはgitignore済みファイル由来。値をここに書かない"]}
+{"type": "entity", "name": "GoogleRoutesRouter", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/GoogleRoutesRouter.kt"], "observations": ["Routes APIを呼び、encodedPolylineをGeoPoint列へデコードしてRouteを返す", "ブロッキング呼び出し。バックグラウンドスレッド前提"]}
+{"type": "entity", "name": "Route", "entityType": "data", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/GoogleRoutesRouter.kt"], "observations": ["経路点列・距離・所要時間。RoutePayload.encodeの入力"]}
+{"type": "entity", "name": "PolylineSimplifier", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/PolylineSimplifier.kt"], "observations": ["Douglas-Peuckerで経路を最大200点・許容誤差10mから簡略化", "時計のメモリとメッセージサイズに収めるための前段"]}
+{"type": "entity", "name": "OverpassApi", "entityType": "external-service", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/OverpassRoads.kt"], "observations": ["OpenStreetMap Overpass API。道路下敷きの取得元、キー不要", "公開エンドポイント。個人利用頻度が前提"]}
+{"type": "entity", "name": "OverpassRoads", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/OverpassRoads.kt"], "observations": ["経路回廊に沿ったbboxのunionクエリで周辺道路を取得し、点数予算内に間引く", "best-effort: 失敗しても経路は失わない。ただし罠: 取得遅延が経路送信を待たせる #65", "ミラーへのヘッジ付きリトライと総時間予算あり"]}
+{"type": "entity", "name": "RoadWay", "entityType": "data", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/OverpassRoads.kt"], "observations": ["道路下敷き1本分（highway種別と点列）"]}
+{"type": "entity", "name": "RoutePayload", "entityType": "protocol-encoder", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/RoutePayload.kt"], "observations": ["プロトコルv3のエンコーダ。座標を起点からの整数メートルに変換し、480ints/チャンクに分割", "チャンクヘッダは[version,transferId,chunkIndex,totalChunks,totalInts,activityCode]", "上限: 経路500点・道路点600・道路750本。旧版v1/v2のACKもparseAckが受ける"]}
+{"type": "entity", "name": "PayloadProtocolV3", "entityType": "protocol", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/RoutePayload.kt", "watch/source/RouteReceiver.mc", "protocol/README.md"], "observations": ["スマホ→時計のワイヤ形式。ストリームは[経路点数,道路数,道路点数,距離,起点緯度,起点経度,道路長...,経路XY...,道路XY...]", "v1は5intsヘッダ・240ints、v2でactivityCode追加、v3で480ints。古い時計アプリはv3を拒否するので時計側を先に更新", "ACKは[version,transferId,chunkIndex,nextExpectedIndex,complete]。届かないことがある前提 #24"]}
+{"type": "entity", "name": "TransferSequencer", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/TransferSequencer.kt"], "observations": ["チャンク送信の純粋な順序制御。ACK待ちもsendMessage成功待ちもせず、ウィンドウ＋ペーシングでパイプライン送信", "mailbox配送成功が成功条件。ACKが来れば欠落チャンクだけ再送・完了で早期終了", "Android/ConnectIQ型に依存しないため単体テスト可能"]}
+{"type": "entity", "name": "ConnectIqGarminRouteSender", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/GarminRouteSender.kt"], "observations": ["デバイス探索・時計アプリ起動・チャンク送信・タイムアウト・結果表示文の組み立て", "TransferSequencerのActionを実行する側。1転送につきgatewayを新規作成"]}
+{"type": "entity", "name": "ConnectIqGateway", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/ConnectIqGateway.kt"], "observations": ["Connect IQ Mobile SDKへの薄い継ぎ目。SDK型・例外をミラー型へ翻訳", "テストではSDK層をフェイクに差し替えられる"]}
+{"type": "entity", "name": "ConnectIqMobileSdk", "entityType": "external-dependency", "paths": ["android/app/build.gradle.kts", "android/app/src/main/java/com/ricky/mapsinstinct/ConnectIqGateway.kt"], "observations": ["com.garmin.connectiq:ciq-companion-app-sdk 2.4.0 (aar)"]}
+{"type": "entity", "name": "GarminConnectMobile", "entityType": "external-service", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/TransferSequencer.kt"], "observations": ["スマホ→時計配送の中継。時計→スマホのACKが届かない既知バグがある前提で設計されている #24", "実機では1チャンクの成功コールバックに約3.6秒かかった #47"]}
+{"type": "entity", "name": "TransferTiming", "entityType": "android-module", "paths": ["android/app/src/main/java/com/ricky/mapsinstinct/TransferTiming.kt"], "observations": ["resolve/route/roads/send等のフェーズ所要時間を状態表示用に整形"]}
+{"type": "entity", "name": "RouteApp", "entityType": "watch-module", "paths": ["watch/source/RouteApp.mc"], "observations": ["時計アプリ入口。PhoneAppMessageを受けRouteReceiverへ渡し、ACKをtransmitで返す", "アプリ未起動時にキューされたメッセージは起動時に届く。罠: 古い経路でも記録が始まり得る #64"]}
+{"type": "entity", "name": "RouteReceiver", "entityType": "watch-module", "paths": ["watch/source/RouteReceiver.mc"], "observations": ["チャンク再構成・重複排除・ACK生成。順序不同チャンクをバッファする", "罠: 未知transferIdはチャンク0からでないと開始せず破棄する。チャンク0欠落・遅延で回復しない #61", "v1/v2も受理。未知activityCodeは記録なしに落として経路は保持"]}
+{"type": "entity", "name": "RouteData", "entityType": "watch-data", "paths": ["watch/source/RouteData.mc"], "observations": ["再構成済みストリームの検証と保持。座標は起点からの整数メートル", "fromStreamが上限（経路500・道路750・道路点1500・座標±1000000m）と長さ整合を検証", "受信経路は永続化されず、再起動でサンプル経路に戻る #70"]}
+{"type": "entity", "name": "RouteView", "entityType": "watch-module", "paths": ["watch/source/RouteView.mc"], "observations": ["経路線・道路下敷き・現在位置・方位の描画、ズーム/パン/heading-up、記録メニュー", "経路受信完了時にActivityRecorderへ記録開始を依頼。記録中なら表示だけ差し替え", "罠: onSensorがGPS方位有無を常にfalseで判定し、歩行中もコンパスが混入する #62"]}
+{"type": "entity", "name": "RouteDelegate", "entityType": "watch-module", "paths": ["watch/source/RouteDelegate.mc"], "observations": ["ボタン入力をRouteViewの操作（ズーム・選択・戻る・メニュー）へ変換"]}
+{"type": "entity", "name": "TurnDetector", "entityType": "watch-module", "paths": ["watch/source/TurnDetector.mc"], "observations": ["経路形状から曲がり角を検出し、接近で方向を返す。残距離・次角距離も経路沿いに計算", "30度以上・前後セグメント20m以上が角。50m以内で警告、100m離れるまで再警告しない", "罠: 連続する角で順序保証が無い、出発直後の角を逃す可能性 #63"]}
+{"type": "entity", "name": "ActivityRecorder", "entityType": "watch-module", "paths": ["watch/source/ActivityRecorder.mc"], "observations": ["FIT記録の状態機械（IDLE/RECORDING/PAUSED/CONFIRMING）。保存・破棄は確認経由のみ", "記録中セッションは再送経路で止め直さない。開始前に心拍センサーを有効化", "罠: Walk記録のSaveが実機で失敗し無言で地図に戻る #49、終了・再起動時の保存保証未確認 #70"]}
+{"type": "entity", "name": "FitActivityRecording", "entityType": "device-capability", "paths": ["watch/source/ActivityRecorder.mc", "watch/manifest.xml"], "observations": ["Toybox.ActivityRecordingによるFITセッション。activityCodeをsport/subSportへ対応付け", "Garmin Connectへの同期は実機確認が要る"]}
+{"type": "entity", "name": "WatchGpsPosition", "entityType": "device-sensor", "paths": ["watch/source/RouteView.mc"], "observations": ["Positionの連続測位。現在位置・速度・GPS方位の供給元", "GPS方位は移動中のみ意味を持つ"]}
+{"type": "entity", "name": "WatchCompassHeading", "entityType": "device-sensor", "paths": ["watch/source/RouteView.mc"], "observations": ["Sensorイベントのコンパス方位。停止時のheading-up回転用", "約1秒間隔。ジッタ対策にデッドバンドと平滑化あり"]}
+{"type": "entity", "name": "HeadingSource", "entityType": "watch-logic", "paths": ["watch/source/RouteView.mc"], "observations": ["headingSource(speed,hasGps,hasCompass): 0.5m/s以上はGPS優先、未満はコンパス、速度不明時はコンパス優先", "罠: 呼び出し側onSensorがhasGpsを常にfalseで渡すため仕様通りになっていない #62"]}
+{"type": "entity", "name": "Instinct2x", "entityType": "device", "paths": ["watch/manifest.xml"], "observations": ["対象機種instinct2x。176x176モノクロ、時計アプリのメモリ予算96KBが上限設計の根拠"]}
+{"type": "entity", "name": "GoldenFixture", "entityType": "test-fixture", "paths": ["protocol/payload-v3-golden.txt", "watch/source/PayloadGoldenFixture.mc", "protocol/generate_payload_golden.py"], "observations": ["固定転送（経路120点・道路5本・5432m・activityCode 3・651ints・2チャンク）の正解ints", "手編集禁止。generate_payload_golden.pyで再生成し、Android/時計両テストが同じintsを検証"]}
+{"type": "entity", "name": "DestinationExtractorTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/DestinationExtractorTest.kt", "android/app/src/test/java/com/ricky/mapsinstinct/ShortLinkResolverTest.kt"], "observations": ["目的地抽出と短縮URL解決の単体テスト"]}
+{"type": "entity", "name": "GoogleRoutesRouterTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/GoogleRoutesRouterTest.kt"], "observations": ["Routes応答解析とpolylineデコードの単体テスト"]}
+{"type": "entity", "name": "OverpassRoadsTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/OverpassRoadsTest.kt"], "observations": ["Overpass取得・間引き・失敗時挙動の単体テスト"]}
+{"type": "entity", "name": "RoutePayloadTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/RoutePayloadTest.kt", "android/app/src/test/java/com/ricky/mapsinstinct/ActivityTypeTest.kt", "android/app/src/test/java/com/ricky/mapsinstinct/PolylineSimplifierTest.kt"], "observations": ["エンコード・ACK解析・活動コード・簡略化の単体テスト"]}
+{"type": "entity", "name": "RoutePayloadGoldenTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/RoutePayloadGoldenTest.kt"], "observations": ["encode()がGoldenFixtureのチャンクを正確に再現するか検証"]}
+{"type": "entity", "name": "TransferSequencerTest", "entityType": "test", "paths": ["android/app/src/test/java/com/ricky/mapsinstinct/TransferSequencerTest.kt", "android/app/src/test/java/com/ricky/mapsinstinct/GarminRouteSenderTest.kt", "android/app/src/test/java/com/ricky/mapsinstinct/TransferTimingTest.kt"], "observations": ["送信順序制御とsender glueの単体テスト"]}
+{"type": "entity", "name": "RouteReceiverTest", "entityType": "test", "paths": ["watch/source/RouteReceiverTest.mc"], "observations": ["GoldenFixtureチャンクを流し、ACK列・再構成・activityCodeを検証するMonkey Cテスト"]}
+{"type": "entity", "name": "RouteViewTest", "entityType": "test", "paths": ["watch/source/RouteViewTest.mc"], "observations": ["headingSource等のRouteViewロジックのMonkey Cテスト"]}
+{"type": "entity", "name": "TurnDetectorTest", "entityType": "test", "paths": ["watch/source/TurnDetectorTest.mc"], "observations": ["曲がり角検出・進捗・残距離のMonkey Cテスト"]}
+{"type": "entity", "name": "ActivityRecorderTest", "entityType": "test", "paths": ["watch/source/ActivityRecorderTest.mc"], "observations": ["記録状態機械の遷移表のMonkey Cテスト"]}
+{"type": "relation", "from": "ShareIntent", "to": "MainActivity", "relationType": "calls"}
+{"type": "relation", "from": "MainActivity", "to": "DestinationExtractor", "relationType": "calls"}
+{"type": "relation", "from": "MainActivity", "to": "ShortLinkResolver", "relationType": "calls"}
+{"type": "relation", "from": "ShortLinkResolver", "to": "DestinationExtractor", "relationType": "calls"}
+{"type": "relation", "from": "DestinationExtractor", "to": "GeoPoint", "relationType": "produces"}
+{"type": "relation", "from": "ShortLinkResolver", "to": "GeoPoint", "relationType": "produces"}
+{"type": "relation", "from": "MainActivity", "to": "PhoneGpsLocation", "relationType": "consumes"}
+{"type": "relation", "from": "MainActivity", "to": "ActivityType", "relationType": "consumes"}
+{"type": "relation", "from": "MainActivity", "to": "GoogleRoutesRouter", "relationType": "calls"}
+{"type": "relation", "from": "GoogleRoutesRouter", "to": "GoogleRoutesApi", "relationType": "depends-on"}
+{"type": "relation", "from": "GoogleRoutesRouter", "to": "Route", "relationType": "produces"}
+{"type": "relation", "from": "MainActivity", "to": "PolylineSimplifier", "relationType": "calls"}
+{"type": "relation", "from": "PolylineSimplifier", "to": "GeoPoint", "relationType": "consumes"}
+{"type": "relation", "from": "MainActivity", "to": "OverpassRoads", "relationType": "calls"}
+{"type": "relation", "from": "OverpassRoads", "to": "OverpassApi", "relationType": "depends-on"}
+{"type": "relation", "from": "OverpassRoads", "to": "RoadWay", "relationType": "produces"}
+{"type": "relation", "from": "MainActivity", "to": "ConnectIqGarminRouteSender", "relationType": "calls"}
+{"type": "relation", "from": "ConnectIqGarminRouteSender", "to": "RoutePayload", "relationType": "calls"}
+{"type": "relation", "from": "RoutePayload", "to": "PayloadProtocolV3", "relationType": "produces"}
+{"type": "relation", "from": "RoutePayload", "to": "ActivityType", "relationType": "consumes"}
+{"type": "relation", "from": "RoutePayload", "to": "RoadWay", "relationType": "consumes"}
+{"type": "relation", "from": "ConnectIqGarminRouteSender", "to": "TransferSequencer", "relationType": "calls"}
+{"type": "relation", "from": "ConnectIqGarminRouteSender", "to": "ConnectIqGateway", "relationType": "calls"}
+{"type": "relation", "from": "ConnectIqGateway", "to": "ConnectIqMobileSdk", "relationType": "depends-on"}
+{"type": "relation", "from": "ConnectIqMobileSdk", "to": "GarminConnectMobile", "relationType": "depends-on"}
+{"type": "relation", "from": "GarminConnectMobile", "to": "RouteApp", "relationType": "calls"}
+{"type": "relation", "from": "MainActivity", "to": "TransferTiming", "relationType": "calls"}
+{"type": "relation", "from": "RouteApp", "to": "RouteReceiver", "relationType": "calls"}
+{"type": "relation", "from": "RouteReceiver", "to": "PayloadProtocolV3", "relationType": "consumes"}
+{"type": "relation", "from": "RouteReceiver", "to": "RouteData", "relationType": "produces"}
+{"type": "relation", "from": "PayloadProtocolV3", "to": "RouteReceiver", "relationType": "validated-by"}
+{"type": "relation", "from": "RouteData", "to": "RouteReceiver", "relationType": "validated-by"}
+{"type": "relation", "from": "ActivityType", "to": "RouteReceiver", "relationType": "validated-by"}
+{"type": "relation", "from": "RouteApp", "to": "RouteView", "relationType": "calls"}
+{"type": "relation", "from": "RouteView", "to": "RouteData", "relationType": "consumes"}
+{"type": "relation", "from": "RouteDelegate", "to": "RouteView", "relationType": "calls"}
+{"type": "relation", "from": "RouteView", "to": "TurnDetector", "relationType": "calls"}
+{"type": "relation", "from": "TurnDetector", "to": "RouteData", "relationType": "consumes"}
+{"type": "relation", "from": "RouteView", "to": "ActivityRecorder", "relationType": "calls"}
+{"type": "relation", "from": "ActivityRecorder", "to": "FitActivityRecording", "relationType": "persisted-to"}
+{"type": "relation", "from": "ActivityRecorder", "to": "ActivityType", "relationType": "depends-on"}
+{"type": "relation", "from": "RouteView", "to": "WatchGpsPosition", "relationType": "consumes"}
+{"type": "relation", "from": "RouteView", "to": "WatchCompassHeading", "relationType": "consumes"}
+{"type": "relation", "from": "RouteView", "to": "HeadingSource", "relationType": "calls"}
+{"type": "relation", "from": "HeadingSource", "to": "WatchGpsPosition", "relationType": "depends-on"}
+{"type": "relation", "from": "HeadingSource", "to": "WatchCompassHeading", "relationType": "depends-on"}
+{"type": "relation", "from": "RouteView", "to": "Instinct2x", "relationType": "requires-device-test"}
+{"type": "relation", "from": "ActivityRecorder", "to": "Instinct2x", "relationType": "requires-device-test"}
+{"type": "relation", "from": "GarminConnectMobile", "to": "Instinct2x", "relationType": "requires-device-test"}
+{"type": "relation", "from": "DestinationExtractor", "to": "DestinationExtractorTest", "relationType": "tested-by"}
+{"type": "relation", "from": "ShortLinkResolver", "to": "DestinationExtractorTest", "relationType": "tested-by"}
+{"type": "relation", "from": "GoogleRoutesRouter", "to": "GoogleRoutesRouterTest", "relationType": "tested-by"}
+{"type": "relation", "from": "OverpassRoads", "to": "OverpassRoadsTest", "relationType": "tested-by"}
+{"type": "relation", "from": "RoutePayload", "to": "RoutePayloadTest", "relationType": "tested-by"}
+{"type": "relation", "from": "RoutePayload", "to": "RoutePayloadGoldenTest", "relationType": "tested-by"}
+{"type": "relation", "from": "RoutePayloadGoldenTest", "to": "GoldenFixture", "relationType": "consumes"}
+{"type": "relation", "from": "RouteReceiverTest", "to": "GoldenFixture", "relationType": "consumes"}
+{"type": "relation", "from": "TransferSequencer", "to": "TransferSequencerTest", "relationType": "tested-by"}
+{"type": "relation", "from": "ConnectIqGarminRouteSender", "to": "TransferSequencerTest", "relationType": "tested-by"}
+{"type": "relation", "from": "RouteReceiver", "to": "RouteReceiverTest", "relationType": "tested-by"}
+{"type": "relation", "from": "RouteView", "to": "RouteViewTest", "relationType": "tested-by"}
+{"type": "relation", "from": "TurnDetector", "to": "TurnDetectorTest", "relationType": "tested-by"}
+{"type": "relation", "from": "ActivityRecorder", "to": "ActivityRecorderTest", "relationType": "tested-by"}
