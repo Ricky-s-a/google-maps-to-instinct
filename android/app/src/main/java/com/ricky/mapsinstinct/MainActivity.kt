@@ -61,7 +61,7 @@ class MainActivity : Activity() {
         sender = ConnectIqGarminRouteSender(this)
         status = TextView(this).apply {
             textSize = 18f
-            text = "Starting..."
+            text = "Maps to Instinct ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})"
             setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX)
             // targetSdk 35 enforces edge-to-edge on Android 15+: the content
             // view is laid out from the top of the screen, behind the status
@@ -160,7 +160,9 @@ class MainActivity : Activity() {
         permissionDialog = null
         if (shared.isNullOrBlank()) {
             pendingSharedText = null
-            status.text = "Share a destination from Google Maps to this app."
+            status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
+                "(${BuildConfig.GIT_COMMIT})\n" +
+                "Share a destination from Google Maps to this app."
             return
         }
         when (locationPermissionState()) {

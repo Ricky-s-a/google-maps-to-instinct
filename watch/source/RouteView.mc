@@ -823,6 +823,13 @@ class RouteView extends WatchUi.View {
         var label = zoomLabel(_zoomLevels[_zoomIndex]);
         dc.drawText(bottom[2], bottom[1], Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
 
+        // Version/commit, bottom right above the zoom label, so a
+        // real-device check can confirm phone and watch builds match
+        // (issue #67). BuildInfo is updated by the build procedure.
+        dc.drawText(width - 24, bottom[1] - 24, Graphics.FONT_XTINY,
+                    BuildInfo.VERSION + " " + BuildInfo.COMMIT,
+                    Graphics.TEXT_JUSTIFY_RIGHT);
+
         // Mode label, bottom left: PAN while panning, HDG in
         // heading-up, N-UP in north-up.
         dc.drawText(bottom[0], bottom[1], Graphics.FONT_XTINY,
