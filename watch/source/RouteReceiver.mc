@@ -29,9 +29,11 @@ import Toybox.Lang;
 // array and tracks which chunk indexes have arrived; duplicates
 // are normal and simply re-acknowledged. An acknowledgement with
 // nextExpectedIndex = -1 tells the phone the assembled stream
-// failed validation. If the watch app restarted mid-transfer, the
-// next chunk belongs to an unknown transfer and the
-// acknowledgement asks the phone to restart from chunk 0.
+// failed validation. A transfer may start from any chunk: if chunk
+// 0 is lost or delayed, later chunks are buffered and chunk 0 can
+// still complete the route when it arrives (issue #61). Replaced
+// transfer ids are remembered briefly so a delayed chunk from an
+// older share cannot destroy a newer transfer.
 class RouteReceiver {
     const VERSION = 3;
     const MIN_VERSION = 1;
@@ -63,6 +65,8 @@ class RouteReceiver {
     private var _completedVersion as Number = VERSION;
     private var _failedTransferId as Number = 0;
     private var _failedVersion as Number = VERSION;
+    // Bounded tombstones for transfers replaced before completion.
+    private var _abandonedTransferIds as Array<Number> = [];
 
     function initialize(ackMethod as Method(ack as Array<Number>) as Void,
                         routeMethod as Method(data as RouteData) as Void) {
@@ -123,12 +127,41 @@ class RouteReceiver {
             acknowledge(_failedVersion, transferId, chunkIndex, -1, 0);
             return;
         }
+        if (isAbandoned(transferId)) {
+            // Delayed chunk from a replaced share: never let it
+            // destroy the newer transfer.
+            acknowledge(version, transferId, chunkIndex, -1, 0);
+            return;
+        }
+
+        // Validate the payload before touching receiver state, so a
+        // malformed chunk cannot destroy an in-progress transfer.
+        var payloadCount = message.size() - headerInts;
+        var expectedCount = totalInts - chunkIndex * chunkInts;
+        if (expectedCount > chunkInts) {
+            expectedCount = chunkInts;
+        }
+        if (payloadCount != expectedCount) {
+            acknowledge(version, transferId, chunkIndex,
+                        transferId == _transferId ? _expectedIndex : -1,
+                        0);
+            return;
+        }
+        for (var j = 0; j < payloadCount; j += 1) {
+            if (!(message[headerInts + j] instanceof Number)) {
+                acknowledge(version, transferId, chunkIndex,
+                            transferId == _transferId
+                                ? _expectedIndex : -1,
+                            0);
+                return;
+            }
+        }
 
         if (transferId != _transferId) {
-            if (chunkIndex != 0) {
-                // Unknown transfer mid-stream: ask for a restart.
-                acknowledge(version, transferId, chunkIndex, 0, 0);
-                return;
+            // Any chunk may start a transfer (chunk 0 may be lost
+            // or delayed); remember the replaced transfer id.
+            if (_transferId != 0) {
+                rememberAbandoned(_transferId);
             }
             startTransfer(transferId, totalChunks, totalInts, activityCode,
                           chunkInts);
@@ -151,24 +184,11 @@ class RouteReceiver {
             return;
         }
 
-        var payloadCount = message.size() - headerInts;
-        var expectedCount = totalInts - chunkIndex * _chunkInts;
-        if (expectedCount > _chunkInts) {
-            expectedCount = _chunkInts;
-        }
-        if (payloadCount != expectedCount) {
-            failTransfer(version, transferId, chunkIndex);
-            return;
-        }
         var stream = _stream as Array<Number>;
         var offset = chunkIndex * _chunkInts;
         for (var j = 0; j < payloadCount; j += 1) {
-            var value = message[headerInts + j];
-            if (!(value instanceof Number)) {
-                failTransfer(version, transferId, chunkIndex);
-                return;
-            }
-            stream[offset + j] = (value as Number).toNumber();
+            stream[offset + j] =
+                (message[headerInts + j] as Number).toNumber();
         }
         received[chunkIndex] = true;
         _receivedCount += 1;
@@ -203,6 +223,26 @@ class RouteReceiver {
         acknowledge(version, transferId, chunkIndex, totalChunks, 1);
     }
 
+    private function isAbandoned(transferId as Number) as Boolean {
+        for (var i = 0; i < _abandonedTransferIds.size(); i += 1) {
+            if (_abandonedTransferIds[i] == transferId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function rememberAbandoned(transferId as Number) as Void {
+        if (isAbandoned(transferId)) {
+            return;
+        }
+        _abandonedTransferIds.add(transferId);
+        while (_abandonedTransferIds.size() > 8) {
+            _abandonedTransferIds =
+                _abandonedTransferIds.slice(1, null);
+        }
+    }
+
     private function startTransfer(transferId as Number, totalChunks as Number,
                                    totalInts as Number,
                                    activityCode as Number,
@@ -221,18 +261,6 @@ class RouteReceiver {
         _receivedCount = 0;
     }
 
-    private function failTransfer(version as Number, transferId as Number,
-                                  chunkIndex as Number) as Void {
-        _stream = null;
-        _received = null;
-        _receivedCount = 0;
-        _transferId = 0;
-        _expectedIndex = 0;
-        _activityCode = 0;
-        _failedTransferId = transferId;
-        _failedVersion = version;
-        acknowledge(version, transferId, chunkIndex, -1, 0);
-    }
 
     private function acknowledge(version as Number, transferId as Number,
                                  chunkIndex as Number,
