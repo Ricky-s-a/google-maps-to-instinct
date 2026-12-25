@@ -20,6 +20,10 @@ enum class ActivityType(val code: Int, val label: String) {
     CYCLING(6, "Cycling"),
     ;
 
+    /** Google Routes API travel mode for this activity (issue #54). */
+    val routesTravelMode: String
+        get() = if (this == CYCLING) "BICYCLE" else "WALK"
+
     companion object {
         /** Pre-selected in the share-time picker (issue #23). */
         val DEFAULT: ActivityType = WALK

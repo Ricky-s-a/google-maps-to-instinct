@@ -122,4 +122,12 @@ class DestinationExtractorTest {
     @Test fun rejectsOutOfRange() {
         assertNull(DestinationExtractor.extract("999.123456, 139.767125"))
     }
+
+    @Test fun extractsBareThreeDecimalCoordinate() {
+        assertEquals(
+            GeoPoint(35.681, 139.767),
+            DestinationExtractor.extract("meet at 35.681,139.767"),
+        )
+    }
+
 }
