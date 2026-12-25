@@ -6,7 +6,7 @@ The official Google Maps Connect IQ app does not support the Instinct series. Th
 
 1. Open a destination in Google Maps on Android and tap Share
 2. Choose this app in the share sheet
-3. The Android app extracts the destination, computes a walking route with the Google Routes API, and sends it to the watch via the Connect IQ Android SDK
+3. The Android app extracts the destination, computes a walking or cycling route with the Google Routes API, and sends it to the watch via the Connect IQ Android SDK
 4. The watch app draws the route line, your current position, and heading, and vibrates near turns
 
 ## Components
@@ -16,13 +16,14 @@ The official Google Maps Connect IQ app does not support the Instinct series. Th
 
 ## Status
 
-Prototype. Watch route display, turn vibration, road underlay and
-the Android share/OSRM/Overpass pipeline are implemented; the
-Android -> watch send (Connect IQ Mobile SDK, chunked in order
-with pacing; watch acknowledgements are a bonus signal only,
-issue #24) is implemented and simulator-tested,
-with real phone-to-watch transfer verification still pending.
-See issues for the roadmap.
+Personal prototype. Watch route display, turn vibration, road
+underlay, activity recording, and the Android share -> Google
+Routes API -> Overpass pipeline are implemented. The Android ->
+watch send uses Connect IQ Mobile SDK protocol version 3 chunks
+with pacing; watch acknowledgements are a bonus signal only
+(issue #24), so the phone distinguishes watch-confirmed delivery
+from unconfirmed delivery. See issues for the roadmap and the
+remaining real-device checks.
 
 ## Notes
 
@@ -32,5 +33,15 @@ See issues for the roadmap.
   underlay
 - Road underlay: the Android app fetches surrounding roads from
   OpenStreetMap Overpass and the watch draws them as thin vector lines
-  under the thick route line (no map tiles)
+  under the thick route line (no map tiles). Road data:
+  © OpenStreetMap contributors, available under the Open Database
+  License (ODbL).
+- API key safety: restrict the Google Cloud key to the Routes API,
+  set a daily quota cap, and monitor usage. A key embedded in a
+  distributed APK can be extracted, so do not distribute an APK
+  containing a personal key.
+- License: no license has been selected yet; this public repository
+  is a personal prototype and no reuse permission is granted until
+  a `LICENSE` file is added. Public release and Google Routes API
+  policy are tracked in issues #68 and #27.
 - Not affiliated with Google or Garmin
