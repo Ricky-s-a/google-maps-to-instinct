@@ -12,11 +12,13 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.WindowInsets
 import android.widget.TextView
@@ -50,6 +52,12 @@ class MainActivity : Activity() {
 
     /** Activity picker currently shown, if any (issue #23). */
     private var activityPicker: AlertDialog? = null
+
+    /** Permission explanation dialog currently shown, if any (issue #57). */
+    private var permissionDialog: AlertDialog? = null
+
+    /** True while the system permission dialog result is still pending. */
+    private var locationPermissionRequestInFlight = false
 
     /** Plan B course server / notifier, while a course is offered. */
     private var courseServer: CourseServer? = null
@@ -121,25 +129,52 @@ class MainActivity : Activity() {
         // for the previous one.
         activityPicker?.dismiss()
         activityPicker = null
+        permissionDialog?.dismiss()
+        permissionDialog = null
         if (shared.isNullOrBlank()) {
             pendingSharedText = null
             status.text = "Share a destination from Google Maps to this app."
             return
         }
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            // Keep the shared text and resume in onRequestPermissionsResult,
-            // so the first share does not fail and need re-sharing.
-            pendingSharedText = shared
-            status.text = "Location permission is needed to route from your current location."
-            requestPermissions(
-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION),
-                REQUEST_LOCATION_PERMISSION,
-            )
-            return
+        when (locationPermissionState()) {
+            LocationPermissionState.PRECISE -> showActivityPicker(shared)
+            LocationPermissionState.APPROXIMATE -> {
+                // Keep the shared text so granting precise location can
+                // resume without re-sharing. Approximate location is too
+                // imprecise to use as a walking-route origin.
+                pendingSharedText = shared
+                showApproximateLocationDialog()
+            }
+            LocationPermissionState.DENIED -> {
+                // Keep the shared text and resume in
+                // onRequestPermissionsResult, so the first share does not
+                // fail and need re-sharing.
+                pendingSharedText = shared
+                requestLocationPermissions()
+            }
         }
-        showActivityPicker(shared)
+    }
+
+    private fun locationPermissionState(): LocationPermissionState =
+        LocationPermissionPolicy.evaluate(
+            fineGranted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED,
+            coarseGranted = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED,
+        )
+
+    private fun requestLocationPermissions() {
+        locationPermissionRequestInFlight = true
+        status.text = "Location permission is needed to route from your current location."
+        // Fine and coarse must be requested together; requesting fine
+        // alone can be ignored on some Android 12 releases (issue #57).
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            ),
+            REQUEST_LOCATION_PERMISSION,
+        )
     }
 
     override fun onRequestPermissionsResult(
@@ -149,21 +184,104 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_LOCATION_PERMISSION) return
-        val shared = pendingSharedText
-        pendingSharedText = null
-        if (shared == null) return
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            showActivityPicker(shared)
-        } else {
-            status.text =
-                "Location permission denied; cannot compute a route from your current location."
+        locationPermissionRequestInFlight = false
+        val shared = pendingSharedText ?: return
+        when (
+            LocationPermissionPolicy.fromGrantResults(
+                permissions = permissions,
+                grantResults = grantResults,
+                finePermission = Manifest.permission.ACCESS_FINE_LOCATION,
+                coarsePermission = Manifest.permission.ACCESS_COARSE_LOCATION,
+                grantedValue = PackageManager.PERMISSION_GRANTED,
+            )
+        ) {
+            LocationPermissionState.PRECISE -> {
+                pendingSharedText = null
+                showActivityPicker(shared)
+            }
+            LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
+            LocationPermissionState.DENIED -> showLocationDeniedDialog()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Returning from App settings after granting precise location
+        // resumes the kept share instead of requiring a re-share.
+        val shared = pendingSharedText
+        if (shared != null &&
+            activityPicker == null &&
+            permissionDialog == null &&
+            !locationPermissionRequestInFlight
+        ) {
+            when (locationPermissionState()) {
+                LocationPermissionState.PRECISE -> {
+                    pendingSharedText = null
+                    showActivityPicker(shared)
+                }
+                LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
+                LocationPermissionState.DENIED -> showLocationDeniedDialog()
+            }
+        }
+    }
+
+    private fun showApproximateLocationDialog() {
+        status.text =
+            "Approximate location only; precise location is needed for the route origin."
+        permissionDialog = AlertDialog.Builder(this)
+            .setTitle("Precise location needed")
+            .setMessage(
+                "Only approximate location is allowed. That can place the " +
+                    "route origin far from where you are, so no route was " +
+                    "computed. The shared destination is kept; allow " +
+                    "precise location to continue.",
+            )
+            .setPositiveButton("Request precise") { _, _ -> requestLocationPermissions() }
+            .setNeutralButton("App settings") { _, _ -> openAppSettings() }
+            .setNegativeButton("Cancel") { _, _ -> cancelPendingShare() }
+            .setOnCancelListener { cancelPendingShare() }
+            .show()
+        permissionDialog?.setOnDismissListener { permissionDialog = null }
+    }
+
+    private fun showLocationDeniedDialog() {
+        status.text =
+            "Location permission denied; cannot compute a route from your current location."
+        permissionDialog = AlertDialog.Builder(this)
+            .setTitle("Location permission denied")
+            .setMessage(
+                "No route was computed. The shared destination is kept; " +
+                    "retry the permission request or allow precise " +
+                    "location in App settings.",
+            )
+            .setPositiveButton("Retry") { _, _ -> requestLocationPermissions() }
+            .setNeutralButton("App settings") { _, _ -> openAppSettings() }
+            .setNegativeButton("Cancel") { _, _ -> cancelPendingShare() }
+            .setOnCancelListener { cancelPendingShare() }
+            .show()
+        permissionDialog?.setOnDismissListener { permissionDialog = null }
+    }
+
+    private fun cancelPendingShare() {
+        pendingSharedText = null
+        status.text = "Cancelled; nothing was sent to the watch."
+    }
+
+    private fun openAppSettings() {
+        startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null),
+            ),
+        )
     }
 
     override fun onDestroy() {
         processingGeneration += 1
         activityPicker?.dismiss()
         activityPicker = null
+        permissionDialog?.dismiss()
+        permissionDialog = null
         if (::sender.isInitialized) sender.cancel()
         courseServer?.stop()
         courseNotifier?.cancel()
@@ -573,6 +691,8 @@ class MainActivity : Activity() {
      * fix fails. Called on a background thread; may block while waiting.
      */
     private fun currentLocation(): GeoPoint? {
+        // Approximate-only permission is deliberately not enough here:
+        // it can place the walking-route origin far from the user.
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
         ) {
