@@ -76,10 +76,15 @@ object FitCourse {
         name: String,
         points: List<GeoPoint>,
         createdAtEpochSeconds: Long,
+        serialNumber: Long = createdAtEpochSeconds,
     ): ByteArray {
         require(points.size >= 2) {
             "A course needs at least 2 points, got ${points.size}"
         }
+        require(points.all {
+            it.lat.isFinite() && it.lon.isFinite() &&
+                it.lat in -90.0..90.0 && it.lon in -180.0..180.0
+        }) { "Course points must be finite WGS84 coordinates" }
         val startFitTime = (createdAtEpochSeconds - FIT_EPOCH_OFFSET_SECONDS)
             .coerceAtLeast(0L)
         val distances = cumulativeDistances(points)
@@ -109,9 +114,9 @@ object FitCourse {
         // be unique per course file (FIT SDK course file type
         // doc); a fixed serial can make the device treat a new
         // course as an already-imported one.
-        writeUint32(body, createdAtEpochSeconds)
+        writeUint32(body, serialNumber)
         writeUint32(body, startFitTime)
-        writeUint16(body, (createdAtEpochSeconds and 0xFFFF).toInt())
+        writeUint16(body, (serialNumber and 0xFFFF).toInt())
 
         // course: sport, name
         writeDefinition(

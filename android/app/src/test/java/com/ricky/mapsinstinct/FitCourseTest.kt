@@ -78,6 +78,31 @@ class FitCourseTest {
     }
 
     @Test
+    fun rejectsInvalidCoordinates() {
+        try {
+            FitCourse.buildFitCourse(
+                "x",
+                listOf(GeoPoint(Double.NaN, 139.0), points[1]),
+                1_767_000_000L,
+            )
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun explicitSerialDistinguishesSameSecondCourses() {
+        val a = FitCourse.buildFitCourse(
+            "a", points, 1_767_000_000L, serialNumber = 1L,
+        )
+        val b = FitCourse.buildFitCourse(
+            "a", points, 1_767_000_000L, serialNumber = 2L,
+        )
+        assertTrue(!a.contentEquals(b))
+    }
+
+    @Test
     fun longNameIsTruncated() {
         val fit = FitCourse.buildFitCourse(
             "1234567890123456789012345678901234567890",

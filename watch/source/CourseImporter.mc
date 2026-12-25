@@ -92,6 +92,7 @@ class CourseImporter {
         _downloaded = "-";
         _candidates = "";
         _candidateCount = 0;
+        stopSearchTimer();
         download(false);
         return true;
     }
@@ -159,11 +160,14 @@ class CourseImporter {
             var downloaded = (data as PersistedContent.Iterator).next();
             if (downloaded != null) {
                 _downloaded = downloaded.getName();
-                _intent = downloaded.toIntent();
-                _state = STATE_READY;
-                _statusMethod.invoke(
-                    _downloaded + "\nPress Start", true);
-                return;
+                if (namesMatch(_downloaded, _courseName)) {
+                    _intent = downloaded.toIntent();
+                    _state = STATE_READY;
+                    stopSearchTimer();
+                    _statusMethod.invoke(
+                        _downloaded + "\nPress Start", true);
+                    return;
+                }
             }
             _downloaded = "empty";
         } else {
@@ -188,6 +192,7 @@ class CourseImporter {
             _course = found;
             _intent = found.toIntent();
             _state = STATE_READY;
+            stopSearchTimer();
             _statusMethod.invoke(
                 _courseName + "\nPress Start", true);
             return;
@@ -300,14 +305,25 @@ class CourseImporter {
         if (na.equals(nb)) {
             return true;
         }
-        // Devices may truncate the stored course name.
+        // Devices may truncate the stored course name to 15
+        // characters. Only accept a prefix match at that length:
+        // course names carry a timestamp and random suffix inside
+        // the first 15 characters, while a shorter prefix could
+        // select an older course from the same day.
         var shorter = na.length() < nb.length() ? na : nb;
         var longer = na.length() < nb.length() ? nb : na;
-        if (shorter.length() < 8) {
+        if (shorter.length() != 15) {
             return false;
         }
         var prefix = longer.substring(0, shorter.length());
         return prefix != null && prefix.equals(shorter);
+    }
+
+    private function stopSearchTimer() as Void {
+        var timer = _searchTimer;
+        if (timer != null) {
+            timer.stop();
+        }
     }
 
     // Start button while ready: hand the course to the native
@@ -321,13 +337,16 @@ class CourseImporter {
         try {
             System.exitTo(intent);
         } catch (e) {
-            fail("Could not start\nthe course.\n"
-                 + "Open a native\nactivity and pick\n"
-                 + "the course under\nNavigation.");
+            // Keep the imported course ready so Start can be
+            // retried instead of forcing a new share/download.
+            _statusMethod.invoke(
+                "Could not start\nthe course.\nPress Start\nto retry.",
+                true);
         }
     }
 
     private function fail(text as String) as Void {
+        stopSearchTimer();
         _state = STATE_ERROR;
         _statusMethod.invoke(text, false);
     }

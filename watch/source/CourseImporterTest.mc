@@ -18,7 +18,12 @@ function testCourseNameNormalize(logger as Test.Logger) as Boolean {
 (:test)
 function testCourseNamesMatch(logger as Test.Logger) as Boolean {
     return CourseImporter.namesMatch(
-            "1222-2345 Route 0.7km_course.fit", "1222-2345 Route 0.7km")
+            "1222-234500-abc Route 0.7km_course.fit",
+            "1222-234500-abc Route 0.7km")
+        && CourseImporter.namesMatch(
+            "1222-234500-abc", "1222-234500-abc Route 0.7km")
+        && !CourseImporter.namesMatch(
+            "1222-2345", "1222-234500-abc Route 0.7km")
         && CourseImporter.namesMatch("x", "x")
         && !CourseImporter.namesMatch("x", "y");
 }

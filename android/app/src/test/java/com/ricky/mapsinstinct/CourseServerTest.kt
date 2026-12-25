@@ -76,6 +76,28 @@ class CourseServerTest {
     }
 
     @Test
+    fun duplicateDownloadOfSameKindIsRejected() {
+        val server = CourseServer(
+            fitBytes = byteArrayOf(1),
+            gpxBytes = "<gpx/>".toByteArray(),
+            timeoutMs = 10_000,
+        )
+        val port = server.start()
+        fun get(path: String): Int {
+            val conn = URL("http://127.0.0.1:$port/${server.token}/$path")
+                .openConnection() as HttpURLConnection
+            val code = conn.responseCode
+            conn.disconnect()
+            return code
+        }
+        assertEquals(200, get("course.fit"))
+        assertEquals(410, get("course.fit"))
+        // The GPX fallback is still available after a duplicate FIT.
+        assertEquals(200, get("course.gpx"))
+        server.stop()
+    }
+
+    @Test
     fun tokensAreRandom() {
         assertTrue(CourseServer.randomToken() != CourseServer.randomToken())
     }

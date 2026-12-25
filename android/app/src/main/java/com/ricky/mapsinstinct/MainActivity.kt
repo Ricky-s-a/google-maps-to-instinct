@@ -28,6 +28,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
+import java.security.SecureRandom
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -389,13 +390,20 @@ class MainActivity : Activity() {
                 val simplified = PolylineSimplifier.simplify(route.points)
                 if (generation != processingGeneration) return@thread
                 val now = Date()
-                val prefix = SimpleDateFormat("MMdd-HHmm", Locale.US).format(now)
+                val prefix = SimpleDateFormat("MMdd-HHmmss", Locale.US).format(now)
+                val unique = "%03x".format(SecureRandom().nextInt(0x1000))
                 val distanceKm = String.format(
                     Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
                 )
-                val courseName = "$prefix Route $distanceKm"
+                // Devices may distinguish courses by only the first
+                // 15 characters, so the timestamp and random suffix
+                // must both fit inside that prefix.
+                val courseName = "$prefix-$unique Route $distanceKm"
                 val fit = FitCourse.buildFitCourse(
-                    courseName, simplified, now.time / 1000L,
+                    courseName,
+                    simplified,
+                    now.time / 1000L,
+                    serialNumber = SecureRandom().nextInt().toLong() and 0xFFFFFFFFL,
                 )
                 val gpx = GpxCourse.buildGpx(
                     courseName,

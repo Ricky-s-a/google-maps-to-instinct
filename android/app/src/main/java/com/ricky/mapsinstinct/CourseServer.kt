@@ -21,8 +21,9 @@ import kotlin.concurrent.thread
  * other apps on the phone cannot guess the URL; that token is
  * the only authentication, which matches the threat model of
  * a short-lived loopback server serving a course the user just
- * created. The server stops after two successful
- * downloads (FIT, then the GPX retry) or after [timeoutMs], whichever comes first.
+ * created. Each format is served at most once; the server
+ * stops after both FIT and GPX have been served or after
+ * [timeoutMs], whichever comes first.
  */
 class CourseServer(
     private val fitBytes: ByteArray,
@@ -45,6 +46,8 @@ class CourseServer(
     @Volatile var servedCount: Int = 0
         private set
 
+    private val servedKinds = mutableSetOf<String>()
+
     fun start(): Int {
         check(!running) { "CourseServer already started" }
         val socket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
@@ -63,8 +66,14 @@ class CourseServer(
                     } catch (e: Exception) {
                         break
                     }
-                    handle(client)
-                    if (servedCount >= 2) break
+                    try {
+                        handle(client)
+                    } catch (e: Exception) {
+                        // A malformed or stalled client must not stop
+                        // the server before the watch downloads.
+                        continue
+                    }
+                    if (servedKinds.size >= 2) break
                 }
             } finally {
                 running = false
@@ -89,10 +98,15 @@ class CourseServer(
                 InputStreamReader(socket.getInputStream(), Charsets.US_ASCII),
             )
             val requestLine = reader.readLine() ?: return
-            // Drain headers; the watch sends a plain GET.
-            while (true) {
+            if (requestLine.length > MAX_REQUEST_LINE_LENGTH) return
+            // Drain headers; the watch sends a plain GET. Bound the
+            // work a malformed loopback client can make us do.
+            var headerLines = 0
+            while (headerLines < MAX_HEADER_LINES) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                if (line.length > MAX_REQUEST_LINE_LENGTH) return
+                headerLines += 1
             }
             // makeWebRequest params arrive as a query string
             // (?type=FIT); routing is by path only.
@@ -110,8 +124,15 @@ class CourseServer(
                     return
                 }
             }
+            synchronized(servedKinds) {
+                if (!servedKinds.add(kind)) {
+                    val gone = "already served".toByteArray(Charsets.US_ASCII)
+                    writeResponse(out, 410, "Gone", "text/plain", gone)
+                    return
+                }
+                servedCount = servedKinds.size
+            }
             writeResponse(out, 200, "OK", contentType, body)
-            servedCount += 1
             onServed(kind)
         }
     }
@@ -136,6 +157,8 @@ class CourseServer(
         const val DEFAULT_TIMEOUT_MS = 180_000L
         private const val ACCEPT_POLL_MS = 500
         private const val CLIENT_TIMEOUT_MS = 10_000
+        private const val MAX_REQUEST_LINE_LENGTH = 2_048
+        private const val MAX_HEADER_LINES = 64
 
         internal fun randomToken(): String {
             val bytes = ByteArray(16)
