@@ -284,3 +284,18 @@ function testBackOpensExitConfirmationWhenIdle(
     logger.debug("exit confirmation ok = " + ok);
     return ok;
 }
+
+
+(:test)
+function testGpsHeadingFreshness(logger as Test.Logger) as Boolean {
+    // Walking: fresh GPS heading wins over compass. After the GPS
+    // reading ages out, the compass may take over again.
+    var walking = RouteView.headingSource(
+        1.2, RouteView.isFreshReading(10000, 9000, 5000), true) == 1;
+    var stale = RouteView.headingSource(
+        1.2, RouteView.isFreshReading(16000, 9000, 5000), true) == 2;
+    var missing = !RouteView.isFreshReading(10000, null, 5000);
+    logger.debug("gps heading freshness walking=" + walking
+                 + " stale=" + stale);
+    return walking && stale && missing;
+}
