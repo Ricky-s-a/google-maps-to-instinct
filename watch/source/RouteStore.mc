@@ -1,6 +1,5 @@
 import Toybox.Application;
 import Toybox.Lang;
-import Toybox.System;
 import Toybox.Time;
 
 // Persistent storage for the received route and the recording
@@ -12,7 +11,7 @@ import Toybox.Time;
 // The route stream (up to 4800 ints, see RouteReceiver) is too
 // large for one Storage value: the SDK documents an 8 KB limit
 // per key/value (Core Topics: Persisting Data), so the stream
-// is split into 800-int chunks under separate keys. Two slots
+// is split into 400-int chunks under separate keys. Two slots
 // alternate: a save writes the chunks of the inactive slot
 // first and flips the meta value last, so an exit or a
 // StorageFullException mid-save leaves the previous route
@@ -69,12 +68,13 @@ class StoredRecording {
 }
 
 class RouteStore {
-    // Ints per Storage value. 800 ints stay well under the
+    // Ints per Storage value. 400 ints stay well under the
     // documented 8 KB per-value limit however the device
-    // serializes numbers, and 6 chunks cover the 4800-int
+    // serializes numbers, keep each setValue serialization
+    // allocation small, and 12 chunks cover the 4800-int
     // receiver cap.
-    const CHUNK_INTS = 800;
-    const MAX_CHUNKS = 6;
+    const CHUNK_INTS = 400;
+    const MAX_CHUNKS = 12;
 
     static function nowEpochSec() as Number {
         return Time.now().value();
@@ -93,22 +93,18 @@ class RouteStore {
     }
 
     static function chunkCountFor(totalInts as Number) as Number {
-        return (totalInts + 799) / 800;
+        return (totalInts + 399) / 400;
     }
 
     static function splitChunk(stream as Array<Number>,
                                chunkIndex as Number)
             as Array<Number> {
-        var from = chunkIndex * 800;
-        var to = from + 800;
+        var from = chunkIndex * 400;
+        var to = from + 400;
         if (to > stream.size()) {
             to = stream.size();
         }
-        var chunk = new Array<Number>[to - from];
-        for (var i = from; i < to; i += 1) {
-            chunk[i - from] = stream[i];
-        }
-        return chunk;
+        return stream.slice(from, to);
     }
 
     // Reassembles chunk arrays into one stream, or null when
@@ -119,20 +115,18 @@ class RouteStore {
         if (chunks.size() != RouteStore.chunkCountFor(totalInts)) {
             return null;
         }
-        var stream = new Array<Number>[totalInts];
+        var stream = [] as Array<Number>;
         var offset = 0;
         for (var c = 0; c < chunks.size(); c += 1) {
             var chunk = chunks[c];
             var expected = totalInts - offset;
-            if (expected > 800) {
-                expected = 800;
+            if (expected > 400) {
+                expected = 400;
             }
             if (chunk.size() != expected) {
                 return null;
             }
-            for (var i = 0; i < chunk.size(); i += 1) {
-                stream[offset + i] = chunk[i];
-            }
+            stream.addAll(chunk);
             offset += chunk.size();
         }
         return offset == totalInts ? stream : null;
@@ -145,42 +139,36 @@ class RouteStore {
     // sentAt/transferId are 0 until the phone sends them
     // (issue #64); they are stored from the start so the
     // format does not change when they arrive.
-    static function encodeMeta(slot as Number,
-                               totalInts as Number,
-                               streamVersion as Number,
-                               activityCode as Number,
-                               receivedAtEpochSec as Number,
-                               reversed as Boolean,
-                               sentAtEpochSec as Number,
-                               transferId as Number,
-                               streamChecksum as Number)
-            as Array<Number> {
-        return [1, slot, totalInts,
-                RouteStore.chunkCountFor(totalInts),
-                streamVersion, activityCode, receivedAtEpochSec,
-                reversed ? 1 : 0, sentAtEpochSec, transferId,
-                streamChecksum];
-    }
-
     // Validates a stored meta value, returning it as ints or
     // null. Anything unexpected (older/newer format, torn
     // write, hand-corrupted storage) is rejected whole.
-    static function decodeMeta(value as Object?)
+    private static function decodeInts(value as Object?,
+                                       size as Number)
             as Array<Number>? {
         if (!(value instanceof Array)) {
             return null;
         }
         var array = value as Array;
-        if (array.size() != 11) {
+        if (array.size() != size) {
             return null;
         }
-        var meta = new Array<Number>[11];
-        for (var i = 0; i < 11; i += 1) {
+        var ints = new Array<Number>[size];
+        for (var i = 0; i < size; i += 1) {
             if (!(array[i] instanceof Number)) {
                 return null;
             }
-            meta[i] = (array[i] as Number).toNumber();
+            ints[i] = (array[i] as Number).toNumber();
         }
+        return ints;
+    }
+
+    static function decodeMeta(value as Object?)
+            as Array<Number>? {
+        var meta = RouteStore.decodeInts(value, 11);
+        if (meta == null) {
+            return null;
+        }
+        meta = meta as Array<Number>;
         if (meta[0] != 1
                 || (meta[1] != 0 && meta[1] != 1)
                 || meta[2] < 6 || meta[2] > 4800
@@ -199,32 +187,13 @@ class RouteStore {
     // Recording snapshot layout (format version 1):
     // [1, code, state, startedAtEpochSec, pausedTotalMs,
     //  pauseStartedAtEpochSec]
-    static function encodeRecording(code as Number,
-                                    state as Number,
-                                    startedAtEpochSec as Number,
-                                    pausedTotalMs as Number,
-                                    pauseStartedAtEpochSec as Number)
-            as Array<Number> {
-        return [1, code, state, startedAtEpochSec,
-                pausedTotalMs, pauseStartedAtEpochSec];
-    }
-
     static function decodeRecording(value as Object?)
             as StoredRecording? {
-        if (!(value instanceof Array)) {
+        var decoded = RouteStore.decodeInts(value, 6);
+        if (decoded == null) {
             return null;
         }
-        var array = value as Array;
-        if (array.size() != 6) {
-            return null;
-        }
-        var fields = new Array<Number>[6];
-        for (var i = 0; i < 6; i += 1) {
-            if (!(array[i] instanceof Number)) {
-                return null;
-            }
-            fields[i] = (array[i] as Number).toNumber();
-        }
+        var fields = decoded as Array<Number>;
         // Only an actually-active session is stored: code is a
         // real activity (1-7) and state recording (1) or
         // paused (2), never idle/confirming.
@@ -255,10 +224,16 @@ class RouteStore {
                               receivedAtEpochSec as Number,
                               reversed as Boolean) as Boolean {
         try {
-            var current = RouteStore.decodeMeta(
-                Application.Storage.getValue("routeMeta"));
-            var slot = current == null
-                ? 0 : 1 - (current as Array<Number>)[1];
+            var current = Application.Storage.getValue(
+                "routeMeta");
+            var slot = 0;
+            if (current instanceof Array
+                    && (current as Array).size() == 11
+                    && (current as Array)[1] instanceof Number) {
+                var currentSlot =
+                    ((current as Array)[1] as Number).toNumber();
+                slot = currentSlot == 0 ? 1 : 0;
+            }
             var stream = data.stream;
             var chunkCount = RouteStore.chunkCountFor(
                 stream.size());
@@ -270,16 +245,14 @@ class RouteStore {
             }
             Application.Storage.setValue(
                 "routeMeta",
-                RouteStore.encodeMeta(
-                    slot, stream.size(), data.version,
-                    data.activityCode, receivedAtEpochSec,
-                    reversed, data.sentAtEpochSec,
-                    data.transferId,
-                    RouteStore.checksum(stream))
+                [1, slot, stream.size(), chunkCount,
+                 data.version, data.activityCode,
+                 receivedAtEpochSec, reversed ? 1 : 0,
+                 data.sentAtEpochSec, data.transferId,
+                 RouteStore.checksum(stream)]
                     as Array<Application.PropertyValueType>);
             return true;
         } catch (e) {
-            System.println("Route persist failed: " + e);
             return false;
         }
     }
@@ -313,7 +286,6 @@ class RouteStore {
             if (stream == null
                     || RouteStore.checksum(
                            stream as Array<Number>) != fields[10]) {
-                System.println("Stored route corrupt; ignoring");
                 return null;
             }
             var data = RouteData.fromStreamVersioned(
@@ -328,7 +300,6 @@ class RouteStore {
             return new StoredRoute(route, fields[6],
                                    fields[7] == 1);
         } catch (e) {
-            System.println("Route restore failed: " + e);
             return null;
         }
     }
@@ -337,13 +308,12 @@ class RouteStore {
         try {
             Application.Storage.deleteValue("routeMeta");
             for (var slot = 0; slot < 2; slot += 1) {
-                for (var c = 0; c < 6; c += 1) {
+                for (var c = 0; c < 12; c += 1) {
                     Application.Storage.deleteValue(
                         RouteStore.chunkKey(slot, c));
                 }
             }
         } catch (e) {
-            System.println("Route clear failed: " + e);
         }
     }
 
@@ -356,13 +326,11 @@ class RouteStore {
         try {
             Application.Storage.setValue(
                 "recording",
-                RouteStore.encodeRecording(
-                    code, state, startedAtEpochSec,
-                    pausedTotalMs, pauseStartedAtEpochSec)
+                [1, code, state, startedAtEpochSec,
+                 pausedTotalMs, pauseStartedAtEpochSec]
                     as Array<Application.PropertyValueType>);
             return true;
         } catch (e) {
-            System.println("Recording persist failed: " + e);
             return false;
         }
     }
@@ -372,7 +340,6 @@ class RouteStore {
             return RouteStore.decodeRecording(
                 Application.Storage.getValue("recording"));
         } catch (e) {
-            System.println("Recording restore failed: " + e);
             return null;
         }
     }
@@ -381,7 +348,6 @@ class RouteStore {
         try {
             Application.Storage.deleteValue("recording");
         } catch (e) {
-            System.println("Recording clear failed: " + e);
         }
     }
 

@@ -236,13 +236,13 @@ class RouteView extends WatchUi.View {
                            + data.roadCount + " roads, radius "
                            + data.mapRadiusMeters() + " m");
         }
+        persistRoute();
         if (!_recorder.startForRoute(data.activityCode)
                 && _recorder.isActive() && data.activityCode != 0) {
             System.println("Recording already active; keeping "
                            + ActivityRecorder.labelForCode(
                                _recorder.code()));
         }
-        persistRoute();
         WatchUi.requestUpdate();
     }
 
@@ -328,16 +328,12 @@ class RouteView extends WatchUi.View {
             applyRouteData(route.data, route.receivedAtEpochSec,
                            route.reversed, true);
             restoredRoute = true;
-            System.println("Route restored: "
-                           + route.data.routePointCount
-                           + " points, stale=" + _staleRoute);
         }
         var recording = RouteStore.loadRecording();
         if (recording != null
                 && !_recorder.recoverRecording(
                        recording as StoredRecording)) {
             _recordingRecoverFailed = true;
-            System.println("Recording recovery failed");
         }
         WatchUi.requestUpdate();
         return restoredRoute;

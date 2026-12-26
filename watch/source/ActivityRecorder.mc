@@ -289,9 +289,6 @@ class ActivityRecorder {
             session.stop();
             _state = STATE_PAUSED;
         }
-        System.println("Recording recovered: "
-                       + labelForCode(_code) + " state="
-                       + _state);
         persistSnapshot();
         return true;
     }
