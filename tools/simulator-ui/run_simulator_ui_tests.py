@@ -509,8 +509,12 @@ class Runner:
         self.capture("01-map-version")
         self.key("Down")            # zoom out
         self.capture("02-zoom-out")
+        # The production app starts on the empty no-route
+        # prompt (issue #107), so zooming only changes the
+        # zoom label text, not a map: use a smaller threshold.
         self.assert_changed("zoom-out redraws",
-                            "01-map-version", "02-zoom-out")
+                            "01-map-version", "02-zoom-out",
+                            minimum=0.0001)
         self.key("Up")              # zoom back in
         self.capture("03-zoom-back")
         self.assert_returned("zoom back returns near map",
@@ -523,32 +527,47 @@ class Runner:
         self.capture("05-north-up")
         self.assert_returned("north-up returns near map",
                              "03-zoom-back", "05-north-up")
-        # Pan mode is Menu while not recording; the simulator
-        # maps Menu to the "m" key (holding Up does not deliver
-        # it).  If a future simulator stops delivering it, record
-        # that instead of failing the whole run: pan logic itself
-        # is unit-tested, and the recording-menu step below gets
-        # the same treatment.
+        # Pan while not recording is Menu, then Enter on the
+        # preselected "Pan" item of the route menu (issue
+        # #115 added Reverse next to it); the simulator maps
+        # Menu to the "m" key (holding Up does not deliver it).
+        # If a future simulator stops delivering it, record
+        # that instead of failing the whole run: pan logic
+        # itself is unit-tested, and the recording-menu step
+        # below gets the same treatment.
         self.key("m")
-        self.capture("06-pan-mode")
-        pan = xc.compare(*self.captures["05-north-up"],
-                         *self.captures["06-pan-mode"])
-        if pan["changed_fraction"] >= CHANGED_MIN:
-            self.record("pan mode opens (Menu key)", True, pan)
+        self.capture("06-route-menu")
+        menu = xc.compare(*self.captures["05-north-up"],
+                          *self.captures["06-route-menu"])
+        if menu["changed_fraction"] >= CHANGED_MIN:
+            self.record("route menu opens (Menu key)", True, menu)
+            self.key("Return")      # Pan (preselected)
+            self.capture("06-pan-mode")
+            self.assert_changed("Pan item enters pan mode",
+                                "06-route-menu", "06-pan-mode")
             self.key("Down")        # pan down
             self.capture("07-pan-down")
-            self.assert_changed("pan down redraws",
-                                "06-pan-mode", "07-pan-down")
+            # On the empty no-route prompt (issue #107) panning
+            # moves an invisible center, so the screen does not
+            # change; record the diff instead of asserting a
+            # redraw. Pan geometry is unit-tested, and the
+            # injection scenario pans a real route menu.
+            pan_down = xc.compare(*self.captures["06-pan-mode"],
+                                  *self.captures["07-pan-down"])
+            self.record("pan down on empty prompt", True,
+                        {"note": "no visible change expected",
+                         **pan_down})
             self.key("m")           # leave pan mode
             self.capture("08-pan-exit")
             self.assert_returned("pan exit returns near map",
                                  "05-north-up", "08-pan-exit")
             baseline = "08-pan-exit"
         else:
-            self.record("pan mode opens (Menu key)", True,
-                        {"skipped": "Menu key did not open pan mode "
-                                    "in the simulator", **pan})
-            baseline = "06-pan-mode"
+            self.record("route menu opens (Menu key)", True,
+                        {"skipped": "Menu key did not open the "
+                                    "route menu in the "
+                                    "simulator", **menu})
+            baseline = "06-route-menu"
         # Exit confirmation: Back opens an overlay, Down moves the
         # selection, Back returns.  Deliberately no Enter here:
         # what Enter selects is the Exit screen's own contract
@@ -734,6 +753,39 @@ class Runner:
         self.assert_returned("map returns after data screen",
                              "15-finish-cancelled",
                              "25-map-after-data")
+        # Reverse (issue #115) from the recording menu:
+        # Data, Pan, Pause, Lap, Reverse -- four Downs from
+        # the preselected Data item. The recording keeps
+        # running; remaining/ETA now measure the other way.
+        # Choosing Reverse again restores the original.
+        self.key("m")
+        for _ in range(4):
+            self.key("Down", settle=0.5)
+        self.capture("26-reverse-menu")
+        self.key("Return")          # Reverse
+        reversed_log = self.wait_for_log(
+            "monkeydo-injection.log",
+            "Route reversed: reversed=true", timeout=10)
+        self.record("Reverse from recording menu", reversed_log,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(1)
+        self.capture("27-reversed-map")
+        self.assert_changed("reversed route redraws map",
+                            "25-map-after-data", "27-reversed-map")
+        self.key("m")
+        for _ in range(4):
+            self.key("Down", settle=0.5)
+        self.key("Return")          # Reverse again: restore
+        restored_log = self.wait_for_log(
+            "monkeydo-injection.log",
+            "Route reversed: reversed=false", timeout=10)
+        self.record("Reverse again restores route", restored_log,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(1)
+        self.capture("28-restored-map")
+        self.assert_returned("restored route returns near map",
+                             "25-map-after-data",
+                             "28-restored-map")
 
     def main(self):
         os.makedirs(self.out_dir, exist_ok=True)

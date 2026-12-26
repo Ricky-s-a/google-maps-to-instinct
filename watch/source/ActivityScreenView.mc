@@ -19,8 +19,8 @@ import Toybox.WatchUi;
 // (user feedback: it is in the way while navigating); the
 // elapsed time and the paused state live only here and in
 // the recording menu title. With no recording active this
-// page is never pushed: Menu then enters pan directly, as
-// before.
+// page is never pushed; Menu then opens the route menu
+// (Pan/Reverse, issue #115).
 //
 // Page 3 (issue #108) is the navigation page: remaining
 // distance large, ETA and next-turn distance below. It lives

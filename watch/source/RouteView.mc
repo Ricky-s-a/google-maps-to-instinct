@@ -74,6 +74,9 @@ class RouteView extends WatchUi.View {
     private var _offRoute as OffRouteDetector = new OffRouteDetector();
     private var _lastGpsMeters as Array<Float>?;
     private var _menuOpen as Boolean = false;
+    // True while the held route is reversed (issue #115);
+    // reset when a new route arrives.
+    private var _reversed as Boolean = false;
     private var _menuIndex as Number = 0;
     private var _confirmIndex as Number = 0;
     // Exit confirmation while no recording is active is the
@@ -140,6 +143,7 @@ class RouteView extends WatchUi.View {
         // meaningless in the new route's coordinates.
         _offRoute.reset();
         _lastGpsMeters = null;
+        _reversed = false;
         if (data.hasRoute()) {
             System.println("Route received: " + data.routePointCount
                            + " points, " + data.distanceMeters + " m, "
@@ -220,24 +224,33 @@ class RouteView extends WatchUi.View {
     }
 
     // Menu items for a recorder state (ActivityRecorder STATE_*:
-    // 1 recording, 2 paused; literals because static functions
-    // cannot read another class's consts either). Empty when no
-    // session is active, because Menu then enters pan directly.
-    // "Data" (the activity data screen, issue #102) is
-    // first and preselected, so Menu then Enter opens it
-    // without disturbing any existing map button.
+    // 1 recording, 2 paused, 0 idle; literals because static
+    // functions cannot read another class's consts either).
+    // "Data" (the activity data screen, issue #102) is first
+    // and preselected while recording, so Menu then Enter
+    // opens it without disturbing any existing map button.
+    // "Reverse" (issue #115) sits before "Finish" and is also
+    // on the idle menu, so reversing works with no recording;
+    // that makes idle pan Menu -> Enter (Pan preselected)
+    // instead of Menu alone, the price of giving Reverse an
+    // entry point. The confirming state has no menu.
     static function menuItems(state as Number) as Array<String> {
         if (state == 1) {
-            return ["Data", "Pan", "Pause", "Lap", "Finish"];
+            return ["Data", "Pan", "Pause", "Lap", "Reverse",
+                    "Finish"];
         }
         if (state == 2) {
-            return ["Data", "Pan", "Resume", "Finish"];
+            return ["Data", "Pan", "Resume", "Reverse", "Finish"];
+        }
+        if (state == 0) {
+            return ["Pan", "Reverse"];
         }
         return [] as Array<String>;
     }
 
     // Menu action for an item index: 0 none, 1 pan,
-    // 2 pause/resume, 3 lap, 4 finish, 5 data screen.
+    // 2 pause/resume, 3 lap, 4 finish, 5 data screen,
+    // 6 reverse route.
     static function menuAction(state as Number, index as Number)
             as Number {
         if (state == 1) {
@@ -245,17 +258,54 @@ class RouteView extends WatchUi.View {
             if (index == 1) { return 1; }
             if (index == 2) { return 2; }
             if (index == 3) { return 3; }
-            if (index == 4) { return 4; }
+            if (index == 4) { return 6; }
+            if (index == 5) { return 4; }
             return 0;
         }
         if (state == 2) {
             if (index == 0) { return 5; }
             if (index == 1) { return 1; }
             if (index == 2) { return 2; }
-            if (index == 3) { return 4; }
+            if (index == 3) { return 6; }
+            if (index == 4) { return 4; }
+            return 0;
+        }
+        if (state == 0) {
+            if (index == 0) { return 1; }
+            if (index == 1) { return 6; }
             return 0;
         }
         return 0;
+    }
+
+    function isReversed() as Boolean {
+        return _reversed;
+    }
+
+    // Reverse the held route in place (issue #115): start and
+    // goal swap, turn guidance and remaining distance measure
+    // the other way, and choosing Reverse again restores the
+    // original direction. The recording session is not
+    // touched, so reversing mid-recording cannot break it; the
+    // last known position shifts into the new coordinates so
+    // the map does not jump. No-op without a route (surrounding
+    // map / nothing received yet).
+    function reverseRoute() as Void {
+        if (!_data.hasRoute()) {
+            return;
+        }
+        var goalX = _data.routeX(_data.routePointCount - 1);
+        var goalY = _data.routeY(_data.routePointCount - 1);
+        _data = _data.reversed();
+        _turnDetector = new TurnDetector(_data);
+        _offRoute.reset();
+        if (_lastGpsMeters != null) {
+            var gps = _lastGpsMeters as Array<Float>;
+            _lastGpsMeters = [gps[0] - goalX, gps[1] - goalY];
+        }
+        _reversed = !_reversed;
+        System.println("Route reversed: reversed=" + _reversed);
+        WatchUi.requestUpdate();
     }
 
     static function confirmItems() as Array<String> {
@@ -270,26 +320,25 @@ class RouteView extends WatchUi.View {
     // display: [boxX, boxY, boxWidth, boxHeight, titleY,
     // firstItemY, itemStep]. The 112px box is centered, so on
     // the 176px display its edges sit at x=32 and x=144, inside
-    // the chamfered corners. Five menu items (Data first,
-    // issue #102) plus the title fit the 136px height at a
-    // 20px step.
+    // the chamfered corners. Six menu items (Reverse added,
+    // issue #115) plus the title fit the 144px height at an
+    // 18px step.
     static function overlayLayout(width as Number, height as Number)
             as Array<Number> {
-        return [(width - 112) / 2, 20, 112, 136, 24, 50, 20];
+        return [(width - 112) / 2, 16, 112, 144, 20, 44, 18];
     }
 
-    // Menu button (hold Up): leave pan, open the recording menu,
-    // or enter pan, in that order. While the overlay is open the
-    // delegate ignores Menu, so this is not called then.
+    // Menu button (hold Up): leave pan, or open the menu
+    // (recording menu while a session is active, route menu
+    // with Pan/Reverse otherwise, issue #115). While the
+    // overlay is open the delegate ignores Menu, so this is
+    // not called then.
     function onMenuButton() as Void {
         if (_panMode) {
             exitPanMode();
-        } else if (_recorder.isActive()) {
+        } else {
             _menuOpen = true;
             _menuIndex = 0;
-        } else {
-            togglePanMode();
-            return;
         }
         WatchUi.requestUpdate();
     }
@@ -369,6 +418,8 @@ class RouteView extends WatchUi.View {
             _recorder.togglePause();
         } else if (action == 3) {
             _recorder.addLap();
+        } else if (action == 6) {
+            reverseRoute();
         } else if (action == 4) {
             _confirmIndex = 0;
             _recorder.requestFinish();
@@ -1207,11 +1258,13 @@ class RouteView extends WatchUi.View {
             ? (_recorder.lastFinishFailed()
                 ? "Save failed"
                 : "Finish? " + elapsed)
-            : (_recorder.isRecording()
-                ? ActivityRecorder.labelForCode(_recorder.code())
-                    + " "
-                : "PAUSED ")
-                + elapsed;
+            : (_recorder.isActive()
+                ? (_recorder.isRecording()
+                    ? ActivityRecorder.labelForCode(
+                        _recorder.code()) + " "
+                    : "PAUSED ")
+                    + elapsed
+                : (_reversed ? "Reversed" : "Route"));
         // Title centered left of the subwindow, which would
         // otherwise cover its right end ("Walk 0:15").
         dc.drawText(width / 2 - 12, layout[4], Graphics.FONT_XTINY,
