@@ -23,7 +23,8 @@ watch send uses Connect IQ Mobile SDK protocol version 3 chunks
 with pacing; watch acknowledgements are a bonus signal only
 (issue #24), so the phone distinguishes watch-confirmed delivery
 from unconfirmed delivery. See issues for the roadmap and the
-remaining real-device checks.
+remaining real-device checks. Key decisions and their trade-offs
+are recorded as ADRs in [docs/adr/](docs/adr/README.md).
 
 ## Notes
 
