@@ -1,0 +1,210 @@
+name: Android emulator
+
+# Instrumented tests on a hardware-accelerated API 35 google_apis
+# x86_64 emulator (issue #43). The google_apis image is enough:
+# the app needs no Google account, Play Store or Play services
+# sign-in, and no API key is injected into this workflow.
+#
+# GitHub-hosted Linux x64 runners expose /dev/kvm; the udev step
+# below grants the job user access to it (GitHub's documented
+# recipe). Without it the emulator falls back to software CPU
+# emulation and boot takes an order of magnitude longer.
+#
+# Expected wall time is a few minutes (SDK download + boot +
+# connectedDebugAndroidTest). It runs on pull requests touching
+# the Android app so UI regressions are caught before merge, and
+# can be started manually with workflow_dispatch.
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android-emulator.yml"
+      - "tools/android-emulator.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  instrumented-tests:
+    name: Instrumented tests (API 35 emulator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AVD_NAME: gmi-api35
+      EMULATOR_PORT: "5556"
+      # Pin the AVD location: relying on the default search path
+      # ($ANDROID_AVD_HOME, $ANDROID_SDK_HOME/avd, ~/.android/avd)
+      # let avdmanager and the emulator disagree on the runner.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android-avd
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Enable KVM access for the job user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install emulator and API 35 google_apis system image
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "emulator" \
+            "platform-tools" \
+            "system-images;android-35;google_apis;x86_64"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+
+      - name: Create AVD
+        run: |
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD_NAME" \
+            -k "system-images;android-35;google_apis;x86_64" \
+            --device "pixel_6" \
+            --path "$ANDROID_AVD_HOME/$AVD_NAME.avd" \
+            --force
+          ls -la "$ANDROID_AVD_HOME"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          test -f "$ANDROID_AVD_HOME/$AVD_NAME.ini"
+
+      - name: Boot emulator and run instrumented tests
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p emulator-artifacts
+          "$ANDROID_HOME/emulator/emulator" \
+            -avd "$AVD_NAME" \
+            -no-window -no-audio -no-boot-anim -no-metrics \
+            -accel on -cores 2 -memory 2048 \
+            -gpu swiftshader_indirect \
+            -port "$EMULATOR_PORT" \
+            -no-snapshot \
+            > emulator-artifacts/emulator.log 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" emu kill \
+              >/dev/null 2>&1 || true
+            for _ in $(seq 1 10); do
+              kill -0 "$emulator_pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill "$emulator_pid" >/dev/null 2>&1 || true
+            sleep 2
+            kill -9 "$emulator_pid" >/dev/null 2>&1 || true
+            wait "$emulator_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          boot_started=$(date +%s)
+          if ! timeout 120 "$ANDROID_HOME/platform-tools/adb" wait-for-device; then
+            echo "emulator did not appear on adb within 120s" >&2
+            tail -n 50 emulator-artifacts/emulator.log >&2 || true
+            exit 1
+          fi
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator process exited during boot" >&2
+              tail -n 50 emulator-artifacts/emulator.log >&2 || true
+              exit 1
+            fi
+            booted=$("$ANDROID_HOME/platform-tools/adb" \
+              -s "emulator-$EMULATOR_PORT" shell getprop sys.boot_completed \
+              2>/dev/null | tr -d '\r' || true)
+            if [ "$booted" = "1" ]; then
+              break
+            fi
+            sleep 5
+          done
+          booted=$("$ANDROID_HOME/platform-tools/adb" \
+            -s "emulator-$EMULATOR_PORT" shell getprop sys.boot_completed \
+            | tr -d '\r')
+          echo "sys.boot_completed=$booted after $(( $(date +%s) - boot_started ))s"
+          test "$booted" = "1"
+
+          adb_shell() {
+            "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" shell "$@"
+          }
+          adb_shell settings put global window_animation_scale 0
+          adb_shell settings put global transition_animation_scale 0
+          adb_shell settings put global animator_duration_scale 0
+
+          # Install and instrument manually instead of
+          # connectedDebugAndroidTest: that task uninstalls the
+          # app afterwards, deleting the screenshot/payload files
+          # the tests wrote to external files before they can be
+          # pulled as evidence.
+          cd android
+          timeout 900 ./gradlew --no-daemon --max-workers=2 \
+            assembleDebug assembleDebugAndroidTest
+          cd ..
+          adb_install() {
+            "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
+              install -r "$1"
+          }
+          adb_install android/app/build/outputs/apk/debug/app-debug.apk
+          adb_install \
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          # am instrument exits 0 even on test failure; parse its
+          # summary line instead.
+          adb_shell am instrument -w -r \
+            com.ricky.mapsinstinct.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee emulator-artifacts/instrument.log
+          grep -q "^OK (" emulator-artifacts/instrument.log
+
+          # Evidence: files the tests wrote, plus a share-intent
+          # picker screenshot taken over adb.
+          "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" pull \
+            /sdcard/Android/data/com.ricky.mapsinstinct/files/screenshots \
+            emulator-artifacts/
+          "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" pull \
+            /sdcard/Android/data/com.ricky.mapsinstinct/files/payload \
+            emulator-artifacts/
+          adb_shell pm grant com.ricky.mapsinstinct \
+            android.permission.ACCESS_FINE_LOCATION
+          adb_shell pm grant com.ricky.mapsinstinct \
+            android.permission.ACCESS_COARSE_LOCATION
+          # The extra value needs device-shell quoting: adb joins
+          # its arguments with spaces, so an unquoted value with
+          # spaces is split by the device shell.
+          adb_shell am start -a android.intent.action.SEND -t text/plain \
+            --es android.intent.extra.TEXT \
+            "'Tokyo Station https://www.google.com/maps/place/Tokyo/@35.68,139.76,17z/data=!3d35.681236!4d139.767125'" \
+            -n com.ricky.mapsinstinct/.MainActivity >/dev/null
+          sleep 2
+          "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
+            exec-out screencap -p > emulator-artifacts/share-picker.png
+          ls -laR emulator-artifacts
+
+      - name: Upload emulator artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-emulator-artifacts
+          path: |
+            emulator-artifacts/
+            android/app/build/reports/androidTests/
+            android/app/build/outputs/androidTest-results/
+          retention-days: 7
+          if-no-files-found: ignore

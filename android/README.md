@@ -101,3 +101,11 @@ prompt on the watch if it appears.
   chain (up to 5 hops). If the final URL is a place-name query with no
   coordinates, resolution fails (no geocoding yet). If Google changes the
   format, extraction may need updating.
+
+## Tests
+
+Unit tests, Robolectric UI tests and the recorded-response
+pipeline run in CI on every pull request; instrumented tests run
+on an API 35 emulator in CI (and on the PC emulator once KVM
+access is granted). See
+[../docs/android-simulator-tests.md](../docs/android-simulator-tests.md).
