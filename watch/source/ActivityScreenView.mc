@@ -1,33 +1,41 @@
 import Toybox.Activity;
 import Toybox.Graphics;
 import Toybox.Lang;
+import Toybox.Position;
 import Toybox.System;
+import Toybox.Time;
+import Toybox.Time.Gregorian;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
-// Activity data screen (issue #102), modelled on the native
-// Garmin activity data pages: a large timer field over two
-// smaller fields, Up/Down to switch pages, Enter to pause /
-// resume (the native start/stop button), Back to return to
-// the map, Menu (hold Up) for the recording menu (lap,
+// Activity data screen (issues #102, #133), modelled on the
+// layout conventions of the native Garmin activity data
+// pages (no native assets or fonts): three stacked fields
+// separated by divider lines, a small uppercase label over a
+// large value in each field, the timer's seconds as a small
+// subscript, and heart rate (heart mark + value) in the
+// top-right subwindow. Up/Down switch pages, Enter pauses /
+// resumes (the native start/stop button), Back returns to
+// the map, Menu (hold Up) opens the recording menu (lap,
 // finish, pan). It is opened from the recording menu's
 // "Data" item, so every existing map button keeps its
 // meaning: Up/Down zoom, Enter heading-up toggle, Menu pan /
 // recording menu, Back finish / exit confirmation.
 //
-// The map itself shows no REC / PAUSE / elapsed indicator
-// (user feedback: it is in the way while navigating); the
-// elapsed time and the paused state live only here and in
-// the recording menu title. With no recording active this
-// page is never pushed; Menu then opens the route menu
-// (Pan/Reverse, issue #115).
+// Pages: 1 DISTANCE / TIMER / PACE (SPEED for cycling),
+// 2 ASCENT / HEART RATE / CALORIES, 3 REMAINING / ETA /
+// NEXT TURN (navigation, issue #108), 4 TIME OF DAY (clock
+// face with the date and elapsed timer below, GPS status in
+// the subwindow instead of heart rate, issue #133). Page 4
+// sits after the existing pages so their Up/Down order is
+// unchanged; Up from page 1 wraps straight to the clock.
 //
-// Page 3 (issue #108) is the navigation page: remaining
-// distance large, ETA and next-turn distance below. It lives
-// here rather than on the map so the map stays uncluttered;
-// with no recording active this screen is never pushed, so
-// No-recording navigation has no ETA page (known limitation,
-// recorded on issue #108).
+// The map itself shows no REC / PAUSE / elapsed indicator
+// (ADR-0004); the elapsed time and the paused state live
+// only here and in the recording menu title. With no
+// recording active this screen is never pushed, so
+// No-recording navigation has no ETA or clock page (known
+// limitation, recorded on issue #108).
 //
 // Values come from Activity.getActivityInfo() for the
 // in-app session, except the timer, which uses the
@@ -36,7 +44,7 @@ import Toybox.WatchUi;
 // no value for yet (no GPS distance, no heart-rate lock)
 // read "--" instead of a misleading zero. In the simulator
 // most fields stay "--" because there is no GPS/HR feed;
-// only the timer runs.
+// only the timer and the clock run.
 class ActivityScreenView extends WatchUi.View {
     private var _routeView as RouteView;
     private var _page as Number = 0;
@@ -48,7 +56,7 @@ class ActivityScreenView extends WatchUi.View {
     }
 
     static function pageCount() as Number {
-        return 3;
+        return 4;
     }
 
     // Next-turn field on the navigation page: direction letter
@@ -87,23 +95,110 @@ class ActivityScreenView extends WatchUi.View {
         WatchUi.requestUpdate();
     }
 
-    // Native-style timer: h:mm:ss at any length, so the
-    // field does not change shape at the one-hour mark.
-    static function formatTimer(elapsedMs as Number) as String {
+    // Timer split for the native-style subscript seconds:
+    // the large part is h:mm at any length, so the field
+    // does not change shape at the one-hour mark, and the
+    // small part carries the colon (":34").
+    static function formatTimerMain(elapsedMs as Number)
+            as String {
         var totalSeconds = elapsedMs / 1000;
         if (totalSeconds < 0) {
             totalSeconds = 0;
         }
-        var seconds = totalSeconds % 60;
         var minutes = (totalSeconds / 60) % 60;
         var hours = totalSeconds / 3600;
-        return hours.toString() + ":" + twoDigits(minutes)
-            + ":" + twoDigits(seconds);
+        return hours.toString() + ":" + twoDigits(minutes);
+    }
+
+    static function formatTimerSeconds(elapsedMs as Number)
+            as String {
+        var totalSeconds = elapsedMs / 1000;
+        if (totalSeconds < 0) {
+            totalSeconds = 0;
+        }
+        return ":" + twoDigits(totalSeconds % 60);
+    }
+
+    static function formatTimer(elapsedMs as Number) as String {
+        return formatTimerMain(elapsedMs)
+            + formatTimerSeconds(elapsedMs);
     }
 
     static function twoDigits(value as Number) as String {
         return value < 10
             ? "0" + value.toString() : value.toString();
+    }
+
+    // Clock face (issue #133): large h:mm honouring the
+    // device 24-hour setting, seconds as a small subscript
+    // like the timer, AM/PM only in 12-hour mode.
+    static function formatClockMain(hour as Number,
+                                    minute as Number,
+                                    is24Hour as Boolean)
+            as String {
+        var shownHour = hour;
+        if (!is24Hour) {
+            shownHour = hour % 12;
+            if (shownHour == 0) {
+                shownHour = 12;
+            }
+        }
+        return shownHour.toString() + ":" + twoDigits(minute);
+    }
+
+    static function formatClockSuffix(hour as Number,
+                                      is24Hour as Boolean)
+            as String {
+        if (is24Hour) {
+            return "";
+        }
+        return hour < 12 ? "AM" : "PM";
+    }
+
+    // Date line under the clock: "SAT 27 DEC".
+    // dayOfWeek follows Gregorian.info: 1 is Sunday.
+    static function formatDate(dayOfWeek as Number,
+                               day as Number,
+                               month as Number) as String {
+        var weekdays = ["SUN", "MON", "TUE", "WED", "THU",
+                        "FRI", "SAT"];
+        var months = ["JAN", "FEB", "MAR", "APR", "MAY",
+                      "JUN", "JUL", "AUG", "SEP", "OCT",
+                      "NOV", "DEC"];
+        var weekday = dayOfWeek >= 1 && dayOfWeek <= 7
+            ? weekdays[dayOfWeek - 1] : "---";
+        var monthName = month >= 1 && month <= 12
+            ? months[month - 1] : "---";
+        return weekday + " " + day.toString() + " "
+            + monthName;
+    }
+
+    // GPS status for the clock page subwindow, from
+    // Position.Info.accuracy (QUALITY_* values: 0 not
+    // available, 1 last known, 2 poor, 3 usable, 4 good).
+    // The bar count mirrors the same scale.
+    static function gpsStatusText(accuracy as Number)
+            as String {
+        if (accuracy == 1) {
+            return "LAST";
+        }
+        if (accuracy == 2) {
+            return "POOR";
+        }
+        if (accuracy == 3) {
+            return "OK";
+        }
+        if (accuracy >= 4) {
+            return "GOOD";
+        }
+        return "--";
+    }
+
+    static function gpsBars(accuracy as Number) as Number {
+        if (accuracy < 0) {
+            return 0;
+        }
+        return accuracy > 4 ? 4 : accuracy;
     }
 
     // Pace for foot sports, speed for cycling, like the
@@ -154,15 +249,17 @@ class ActivityScreenView extends WatchUi.View {
         return value == null ? "--" : value.toString();
     }
 
-    static function formatMeters(value as Number?) as String {
+    // totalAscent is a Float in ActivityInfo; show whole
+    // meters like the native field, not "123.000000m".
+    static function formatMeters(value as Float?) as String {
         return value == null
-            ? "--" : value.toString() + "m";
+            ? "--" : value.toNumber().toString() + "m";
     }
 
     function onShow() as Void {
-        // One-second refresh so the timer ticks like the
-        // native page; stopped in onHide so the map does
-        // not redraw for a page nobody sees.
+        // One-second refresh so the timer and clock tick
+        // like the native pages; stopped in onHide so the
+        // map does not redraw for a page nobody sees.
         _refreshTimer = new Timer.Timer();
         (_refreshTimer as Timer.Timer).start(
             method(:onRefresh), 1000, true);
@@ -196,64 +293,101 @@ class ActivityScreenView extends WatchUi.View {
         var heartRate = info == null
             ? null : info.currentHeartRate as Number?;
         var totalAscent = info == null
-            ? null : info.totalAscent as Number?;
+            ? null : info.totalAscent as Float?;
         var calories = info == null
             ? null : info.calories as Number?;
         var paused = _routeView.recorderState() == 2;
         drawTitle(dc, paused);
-        drawSubwindowHeartRate(dc, heartRate);
 
-        if (_page == 0) {
-            drawField(dc, width / 2, 58, "Timer",
-                      formatTimer(_routeView.recorderElapsedMs()),
-                      Graphics.FONT_NUMBER_MEDIUM);
-            dc.drawLine(24, 116, width - 24, 116);
-            drawField(dc, 48, 120, "Distance",
-                      formatDistanceField(distance),
-                      Graphics.FONT_MEDIUM);
-            if (usesPace(_routeView.recorderCode())) {
-                drawField(dc, width - 48, 120, "Pace",
-                          formatPace(currentSpeed),
+        if (_page == 3) {
+            drawClockPage(dc, width);
+        } else {
+            drawSubwindowHeartRate(dc, heartRate);
+            if (_page == 0) {
+                drawField(dc, 54, 26, "DISTANCE",
+                          formatDistanceField(distance),
+                          Graphics.FONT_MEDIUM);
+                drawDivider(dc, width, 66);
+                drawTimerField(dc, width / 2, 70,
+                               _routeView.recorderElapsedMs());
+                drawDivider(dc, width, 120);
+                if (usesPace(_routeView.recorderCode())) {
+                    drawField(dc, width / 2, 124, "PACE",
+                              formatPace(currentSpeed),
+                              Graphics.FONT_MEDIUM);
+                } else {
+                    drawField(dc, width / 2, 124, "SPEED KM/H",
+                              formatSpeedKmh(currentSpeed),
+                              Graphics.FONT_MEDIUM);
+                }
+            } else if (_page == 1) {
+                drawField(dc, 54, 26, "ASCENT",
+                          formatMeters(totalAscent),
+                          Graphics.FONT_MEDIUM);
+                drawDivider(dc, width, 66);
+                drawField(dc, width / 2, 70, "HEART RATE",
+                          formatWhole(heartRate),
+                          Graphics.FONT_NUMBER_MEDIUM);
+                drawDivider(dc, width, 120);
+                drawField(dc, width / 2, 124, "CALORIES",
+                          formatWhole(calories),
                           Graphics.FONT_MEDIUM);
             } else {
-                drawField(dc, width - 48, 120, "Speed km/h",
-                          formatSpeedKmh(currentSpeed),
+                // Navigation page (issue #108): remaining
+                // distance, ETA and next turn. ETA reads
+                // "--" while paused or off route
+                // (EtaEstimator), so a wrong number is
+                // never shown.
+                drawField(dc, 54, 26, "REMAINING",
+                          formatDistanceField(
+                              _routeView.remainingMeters()),
+                          Graphics.FONT_MEDIUM);
+                drawDivider(dc, width, 66);
+                drawField(dc, width / 2, 70, "ETA",
+                          _routeView.etaText(),
+                          Graphics.FONT_MEDIUM);
+                drawDivider(dc, width, 120);
+                drawField(dc, width / 2, 124, "NEXT TURN",
+                          formatNextTurn(
+                              _routeView.nextTurnMeters(),
+                              _routeView.nextTurnDirection()),
                           Graphics.FONT_MEDIUM);
             }
-        } else if (_page == 1) {
-            drawField(dc, width / 2, 58, "Heart Rate",
-                      formatWhole(heartRate),
-                      Graphics.FONT_NUMBER_MEDIUM);
-            dc.drawLine(24, 116, width - 24, 116);
-            drawField(dc, 48, 120, "Ascent",
-                      formatMeters(totalAscent),
-                      Graphics.FONT_MEDIUM);
-            drawField(dc, width - 48, 120, "Calories",
-                      formatWhole(calories),
-                      Graphics.FONT_MEDIUM);
-        } else {
-            // Navigation page (issue #108): remaining distance
-            // large, ETA and next turn below. ETA reads "--"
-            // while paused or off route (EtaEstimator), so a
-            // wrong number is never shown.
-            drawField(dc, width / 2, 58, "Remaining",
-                      formatDistanceField(
-                          _routeView.remainingMeters()),
-                      Graphics.FONT_MEDIUM);
-            dc.drawLine(24, 116, width - 24, 116);
-            // FONT_TINY here: "~1h44m" in FONT_MEDIUM ran into
-            // the chamfered left edge in the simulator
-            // screenshot.
-            drawField(dc, 48, 120, "ETA",
-                      _routeView.etaText(),
-                      Graphics.FONT_TINY);
-            drawField(dc, width - 48, 120, "Next turn",
-                      formatNextTurn(
-                          _routeView.nextTurnMeters(),
-                          _routeView.nextTurnDirection()),
-                      Graphics.FONT_TINY);
         }
-        drawPageDots(dc, width, height);
+        drawPageDots(dc, height);
+    }
+
+    // Clock page (issue #133): TIME OF DAY large with
+    // subscript seconds, the date and the elapsed timer
+    // below a divider, and GPS status in the subwindow
+    // where the other pages keep heart rate. The big time
+    // is centred slightly left so its top corner stays
+    // clear of the subwindow circle.
+    private function drawClockPage(dc as Graphics.Dc,
+                                   width as Number) as Void {
+        var clock = System.getClockTime();
+        var is24Hour = System.getDeviceSettings().is24Hour;
+        var today = Gregorian.info(Time.now(),
+                                   Time.FORMAT_SHORT);
+        drawSubwindowGps(dc);
+        drawSubscriptValue(
+            dc, 80, 42,
+            formatClockMain(clock.hour, clock.min, is24Hour),
+            ":" + twoDigits(clock.sec),
+            formatClockSuffix(clock.hour, is24Hour));
+        dc.drawText(width / 2, 78, Graphics.FONT_XTINY,
+                    "TIME OF DAY",
+                    Graphics.TEXT_JUSTIFY_CENTER);
+        drawDivider(dc, width, 96);
+        drawField(dc, width / 2, 100, "DATE",
+                  formatDate(today.day_of_week as Number,
+                             today.day as Number,
+                             today.month as Number),
+                  Graphics.FONT_MEDIUM);
+        dc.drawText(width / 2, 146, Graphics.FONT_TINY,
+                    "TIMER " + formatTimer(
+                        _routeView.recorderElapsedMs()),
+                    Graphics.TEXT_JUSTIFY_CENTER);
     }
 
     // Activity label top-left, clear of the subwindow.
@@ -263,10 +397,10 @@ class ActivityScreenView extends WatchUi.View {
                                paused as Boolean) as Void {
         if (paused) {
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-            dc.fillRectangle(26, 6, 84, 26);
+            dc.fillRectangle(26, 4, 84, 21);
             dc.setColor(Graphics.COLOR_WHITE,
                         Graphics.COLOR_TRANSPARENT);
-            dc.drawText(68, 8, Graphics.FONT_TINY, "PAUSED",
+            dc.drawText(68, 5, Graphics.FONT_TINY, "PAUSED",
                         Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(Graphics.COLOR_BLACK,
                         Graphics.COLOR_TRANSPARENT);
@@ -278,8 +412,9 @@ class ActivityScreenView extends WatchUi.View {
         }
     }
 
-    // Heart rate in the top-right subwindow on both pages,
-    // like the native pages keep one field there.
+    // Heart rate in the top-right subwindow, like the
+    // native pages keep one field there: a heart mark over
+    // the value.
     private function drawSubwindowHeartRate(
             dc as Graphics.Dc, heartRate as Number?) as Void {
         var box = WatchUi.getSubscreen();
@@ -289,15 +424,65 @@ class ActivityScreenView extends WatchUi.View {
         var centerX = (box.x as Number) + box.width / 2;
         var centerY = (box.y as Number) + box.height / 2;
         dc.drawCircle(centerX, centerY, box.width / 2);
-        dc.drawText(centerX, centerY - 22, Graphics.FONT_XTINY,
-                    "HR", Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(centerX, centerY - 6, Graphics.FONT_TINY,
+        drawHeart(dc, centerX, centerY - 12, 16);
+        dc.drawText(centerX, centerY + 2, Graphics.FONT_SMALL,
                     formatWhole(heartRate),
                     Graphics.TEXT_JUSTIFY_CENTER);
     }
 
-    // One native-style field: small label over a large
-    // value, centered on centerX with the label top at y.
+    // GPS status in the subwindow on the clock page:
+    // label, signal bars and a short status word.
+    private function drawSubwindowGps(dc as Graphics.Dc)
+            as Void {
+        var box = WatchUi.getSubscreen();
+        if (box == null || box.x == null || box.y == null) {
+            return;
+        }
+        var centerX = (box.x as Number) + box.width / 2;
+        var centerY = (box.y as Number) + box.height / 2;
+        var gpsInfo = Position.getInfo();
+        var accuracy = (gpsInfo == null
+            ? 0 : gpsInfo.accuracy) as Number;
+        dc.drawCircle(centerX, centerY, box.width / 2);
+        dc.drawText(centerX, centerY - 27, Graphics.FONT_XTINY,
+                    "GPS", Graphics.TEXT_JUSTIFY_CENTER);
+        var bars = gpsBars(accuracy);
+        for (var i = 0; i < 4; i += 1) {
+            var barHeight = 3 + i * 2;
+            var barX = centerX - 11 + i * 6;
+            var barY = centerY - 2 - barHeight;
+            if (i < bars) {
+                dc.fillRectangle(barX, barY, 4, barHeight);
+            } else {
+                dc.drawRectangle(barX, barY, 4, barHeight);
+            }
+        }
+        dc.drawText(centerX, centerY + 2, Graphics.FONT_XTINY,
+                    gpsStatusText(accuracy),
+                    Graphics.TEXT_JUSTIFY_CENTER);
+    }
+
+    // Filled heart mark drawn from two lobes and a point;
+    // size is the full width in pixels.
+    private function drawHeart(dc as Graphics.Dc,
+                               centerX as Number,
+                               centerY as Number,
+                               size as Number) as Void {
+        var lobeRadius = size / 4;
+        dc.fillCircle(centerX - lobeRadius,
+                      centerY - lobeRadius / 2, lobeRadius);
+        dc.fillCircle(centerX + lobeRadius,
+                      centerY - lobeRadius / 2, lobeRadius);
+        dc.fillPolygon([
+            [centerX - size / 2, centerY - lobeRadius / 2],
+            [centerX + size / 2, centerY - lobeRadius / 2],
+            [centerX, centerY + size / 2],
+        ]);
+    }
+
+    // One native-style field: small uppercase label over a
+    // large value, centered on centerX with the label top
+    // at y.
     private function drawField(dc as Graphics.Dc,
                                centerX as Number, y as Number,
                                label as String, value as String,
@@ -305,20 +490,79 @@ class ActivityScreenView extends WatchUi.View {
             as Void {
         dc.drawText(centerX, y, Graphics.FONT_XTINY, label,
                     Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(centerX, y + 16, valueFont, value,
+        dc.drawText(centerX, y + 14, valueFont, value,
                     Graphics.TEXT_JUSTIFY_CENTER);
     }
 
+    private function drawDivider(dc as Graphics.Dc,
+                                 width as Number,
+                                 y as Number) as Void {
+        dc.drawLine(20, y, width - 20, y);
+    }
+
+    // TIMER field: label over h:mm with the seconds as a
+    // small subscript, the whole value centred as a unit.
+    private function drawTimerField(dc as Graphics.Dc,
+                                    centerX as Number,
+                                    y as Number,
+                                    elapsedMs as Number)
+            as Void {
+        dc.drawText(centerX, y, Graphics.FONT_XTINY, "TIMER",
+                    Graphics.TEXT_JUSTIFY_CENTER);
+        drawSubscriptValue(dc, centerX, y + 14,
+                           formatTimerMain(elapsedMs),
+                           formatTimerSeconds(elapsedMs), "");
+    }
+
+    // Large main value with a smaller bottom-aligned
+    // subscript (seconds) and an optional small suffix
+    // (AM/PM), centred on centerX as one unit.
+    private function drawSubscriptValue(
+            dc as Graphics.Dc, centerX as Number,
+            y as Number, mainText as String,
+            subscriptText as String, suffixText as String)
+            as Void {
+        var mainFont = Graphics.FONT_NUMBER_MEDIUM;
+        var subscriptFont = Graphics.FONT_TINY;
+        var mainWidth = dc.getTextWidthInPixels(mainText,
+                                                mainFont);
+        var subscriptWidth = dc.getTextWidthInPixels(
+            subscriptText, subscriptFont);
+        var suffixWidth = suffixText.equals("")
+            ? 0
+            : dc.getTextWidthInPixels(suffixText,
+                                      Graphics.FONT_XTINY) + 3;
+        var startX = centerX
+            - (mainWidth + subscriptWidth + suffixWidth) / 2;
+        var mainHeight = dc.getFontHeight(mainFont);
+        dc.drawText(startX, y, mainFont, mainText,
+                    Graphics.TEXT_JUSTIFY_LEFT);
+        dc.drawText(startX + mainWidth,
+                    y + mainHeight
+                        - dc.getFontHeight(subscriptFont),
+                    subscriptFont, subscriptText,
+                    Graphics.TEXT_JUSTIFY_LEFT);
+        if (!suffixText.equals("")) {
+            dc.drawText(startX + mainWidth + subscriptWidth + 3,
+                        y + mainHeight
+                            - dc.getFontHeight(
+                                Graphics.FONT_XTINY),
+                        Graphics.FONT_XTINY, suffixText,
+                        Graphics.TEXT_JUSTIFY_LEFT);
+        }
+    }
+
+    // Page indicator down the left edge: the three stacked
+    // fields leave no room for the old bottom-centre dots.
     private function drawPageDots(dc as Graphics.Dc,
-                                  width as Number,
                                   height as Number) as Void {
         var count = pageCount();
-        var startX = width / 2 - (count - 1) * 7;
+        var startY = height / 2 - (count - 1) * 7;
         for (var i = 0; i < count; i += 1) {
             if (i == _page) {
-                dc.fillCircle(startX + i * 14, height - 10, 3);
+                dc.fillCircle(7, startY + i * 14, 3);
             } else {
-                dc.drawCircle(startX + i * 14, height - 10, 3);
+                dc.drawCircle(7, startY + i * 14, 3);
             }
         }
     }
