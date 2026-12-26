@@ -26,6 +26,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
+# Pin the AVD location so avdmanager and the emulator always
+# agree on where the AVD lives.
+export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
 if [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/opt/jdk17" ]; then
     export JAVA_HOME="$HOME/opt/jdk17"
     PATH="$JAVA_HOME/bin:$PATH"
@@ -64,7 +67,7 @@ EOF
 }
 
 cmd_setup() {
-    mkdir -p "$SDK_ROOT"
+    mkdir -p "$SDK_ROOT" "$ANDROID_AVD_HOME"
     yes | "$(sdkmanager_bin)" --sdk_root="$SDK_ROOT" --licenses >/dev/null
     "$(sdkmanager_bin)" --sdk_root="$SDK_ROOT" \
         "cmdline-tools;latest" \
@@ -75,7 +78,9 @@ cmd_setup() {
         -n "$AVD_NAME" \
         -k "$SYSTEM_IMAGE" \
         --device "pixel_6" \
+        --path "$ANDROID_AVD_HOME/$AVD_NAME.avd" \
         --force
+    "$(emulator_bin)" -list-avds | grep -qx "$AVD_NAME"
     "$(emulator_bin)" -version | head -n 1
     echo "AVD $AVD_NAME ready in $SDK_ROOT"
 }
@@ -130,7 +135,11 @@ cmd_wait() {
     local timeout_seconds="${1:-300}"
     local started
     started="$(date +%s)"
-    "$(adb_bin)" wait-for-device
+    if ! timeout 120 "$(adb_bin)" wait-for-device; then
+        echo "emulator did not appear on adb within 120s" >&2
+        tail -n 30 "$LOG_FILE" >&2 || true
+        return 1
+    fi
     while true; do
         local booted
         booted="$("$(adb_bin)" -s "emulator-$PORT" shell \

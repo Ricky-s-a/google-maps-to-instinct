@@ -38,6 +38,10 @@ jobs:
     env:
       AVD_NAME: gmi-api35
       EMULATOR_PORT: "5556"
+      # Pin the AVD location: relying on the default search path
+      # ($ANDROID_AVD_HOME, $ANDROID_SDK_HOME/avd, ~/.android/avd)
+      # let avdmanager and the emulator disagree on the runner.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android-avd
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -74,13 +78,19 @@ jobs:
 
       - name: Create AVD
         run: |
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             -n "$AVD_NAME" \
             -k "system-images;android-35;google_apis;x86_64" \
             --device "pixel_6" \
+            --path "$ANDROID_AVD_HOME/$AVD_NAME.avd" \
             --force
+          ls -la "$ANDROID_AVD_HOME"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          test -f "$ANDROID_AVD_HOME/$AVD_NAME.ini"
 
       - name: Boot emulator and run instrumented tests
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p emulator-artifacts
@@ -96,14 +106,29 @@ jobs:
           cleanup() {
             "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" emu kill \
               >/dev/null 2>&1 || true
+            for _ in $(seq 1 10); do
+              kill -0 "$emulator_pid" 2>/dev/null || break
+              sleep 1
+            done
             kill "$emulator_pid" >/dev/null 2>&1 || true
+            sleep 2
+            kill -9 "$emulator_pid" >/dev/null 2>&1 || true
             wait "$emulator_pid" 2>/dev/null || true
           }
           trap cleanup EXIT
 
           boot_started=$(date +%s)
-          "$ANDROID_HOME/platform-tools/adb" wait-for-device
+          if ! timeout 120 "$ANDROID_HOME/platform-tools/adb" wait-for-device; then
+            echo "emulator did not appear on adb within 120s" >&2
+            tail -n 50 emulator-artifacts/emulator.log >&2 || true
+            exit 1
+          fi
           for _ in $(seq 1 60); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator process exited during boot" >&2
+              tail -n 50 emulator-artifacts/emulator.log >&2 || true
+              exit 1
+            fi
             booted=$("$ANDROID_HOME/platform-tools/adb" \
               -s "emulator-$EMULATOR_PORT" shell getprop sys.boot_completed \
               2>/dev/null | tr -d '\r' || true)
@@ -126,7 +151,7 @@ jobs:
           adb_shell settings put global animator_duration_scale 0
 
           cd android
-          ./gradlew --no-daemon --max-workers=2 connectedDebugAndroidTest
+          timeout 900 ./gradlew --no-daemon --max-workers=2 connectedDebugAndroidTest
           cd ..
 
           # Evidence: launcher screenshot plus the files the tests
