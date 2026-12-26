@@ -692,12 +692,12 @@ class MainActivity : AppCompatActivity() {
     ) {
         if (mockInjection?.origin != null) {
             // An injected origin needs no location permission.
-            showActivityPicker(shared, initialActivity)
+            proceedWithShare(shared, initialActivity)
             return
         }
         when (locationPermissionState()) {
             LocationPermissionState.PRECISE ->
-                showActivityPicker(shared, initialActivity)
+                proceedWithShare(shared, initialActivity)
             LocationPermissionState.APPROXIMATE -> {
                 // Keep the shared text so granting precise location can
                 // resume without re-sharing. Approximate location is too
@@ -713,6 +713,124 @@ class MainActivity : AppCompatActivity() {
                 pendingSharedText = shared
                 pendingInitialActivity = initialActivity
                 requestLocationPermissions()
+            }
+        }
+    }
+
+    /**
+     * Share entry after the permission gate. A coordinate share
+     * goes straight to the activity picker, exactly as before. A
+     * name-only share (issue #58: station, shop or address with
+     * no coordinate, including a short link that resolves to
+     * one) is resolved through a Places candidate search and the
+     * user must pick and confirm the candidate -- name, address,
+     * distance and coordinates -- before the picker; a same-named
+     * place is never routed to unconfirmed. Anything else fails
+     * here with re-share guidance instead of after the picker.
+     */
+    private fun proceedWithShare(
+        shared: String,
+        initialActivity: ActivityType? = null,
+    ) {
+        if (DestinationExtractor.extractRoute(shared) != null) {
+            showActivityPicker(shared, initialActivity)
+            return
+        }
+        if (DestinationExtractor.findShortLink(shared) != null ||
+            DestinationExtractor.extractNameQuery(shared) != null
+        ) {
+            resolveNameShare(shared)
+            return
+        }
+        status.text =
+            "No usable destination found in the shared text. " +
+                "Nothing was sent to the watch. Share a place pin, " +
+                "or a single station, shop or address name; " +
+                "multi-stop shares need each stop as a coordinate pin."
+    }
+
+    /**
+     * Resolves a name-only share to confirmed candidates
+     * (issue #58), reusing the place-search candidate dialog
+     * and map confirmation screen (#105, #150). Confirming
+     * re-enters
+     * [handleSharedText] with the candidate coordinate, so the
+     * activity picker and every send flow (watch route, Garmin
+     * course) are unchanged. Cancelling, finding no candidate,
+     * or a search failure sends nothing.
+     */
+    private fun resolveNameShare(shared: String) {
+        val generation = shareGate.next()
+        val mock = mockInjection
+        status.text = "Resolving shared place name..."
+        thread {
+            try {
+                var query = DestinationExtractor.extractNameQuery(shared)
+                if (query == null) {
+                    // Short link: follow it to the final URL, then
+                    // take a coordinate destination as-is or the
+                    // destination name from that URL. The text
+                    // around the link is not guessed from; it may
+                    // name the origin instead.
+                    val shortLink = DestinationExtractor.findShortLink(shared)
+                    val finalUrl = shortLink?.let { link ->
+                        ShortLinkResolver.resolveFinalUrl(link) { url ->
+                            fetchRedirectLocation(url)
+                        }
+                    }
+                    if (finalUrl != null &&
+                        DestinationExtractor.extractRoute(finalUrl) != null
+                    ) {
+                        runOnUiThread {
+                            if (shareGate.isCurrent(generation)) {
+                                showActivityPicker(finalUrl)
+                            }
+                        }
+                        return@thread
+                    }
+                    query = finalUrl?.let {
+                        DestinationExtractor.extractNameQuery(it)
+                    }
+                }
+                if (query == null) {
+                    runOnUiThread {
+                        if (shareGate.isCurrent(generation)) {
+                            status.text =
+                                "Could not tell which place was shared. " +
+                                    "Nothing was sent to the watch. " +
+                                    "Share the place again as a pin, or " +
+                                    "with its station, shop or address name."
+                        }
+                    }
+                    return@thread
+                }
+                val bias = mock?.origin ?: lastKnownLocation()
+                val candidates = if (mock?.placesResponseJson != null) {
+                    GooglePlaceSearch.parseResponse(mock.placesResponseJson)
+                } else {
+                    GooglePlaceSearch(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                        .search(query, bias)
+                }
+                runOnUiThread {
+                    if (!shareGate.isCurrent(generation)) return@runOnUiThread
+                    if (candidates.isEmpty()) {
+                        status.text =
+                            "No places found for \"$query\". " +
+                                "Nothing was sent to the watch. " +
+                                "Share the place again as a pin or " +
+                                "with its address."
+                    } else {
+                        showPlaceCandidates(candidates, bias)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text =
+                            "Error: ${e.message} " +
+                                "Nothing was sent to the watch."
+                    }
+                }
             }
         }
     }
@@ -806,7 +924,7 @@ class MainActivity : AppCompatActivity() {
                 pendingSharedText = null
                 val initial = pendingInitialActivity
                 pendingInitialActivity = null
-                showActivityPicker(shared, initial)
+                proceedWithShare(shared, initial)
             }
             LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
             LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -845,7 +963,7 @@ class MainActivity : AppCompatActivity() {
                     pendingSharedText = null
                     val initial = pendingInitialActivity
                     pendingInitialActivity = null
-                    showActivityPicker(shared, initial)
+                    proceedWithShare(shared, initial)
                 }
                 LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
                 LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -1648,8 +1766,9 @@ class MainActivity : AppCompatActivity() {
                 val resolvedRoute = sharedRoute
                     ?: error(
                         "No usable coordinates found in shared text. " +
-                            "Name-only stops are not guessed; share " +
-                            "each stop as a coordinate pin.",
+                            "Name-only stops in a multi-stop share " +
+                            "are not guessed; share each stop as a " +
+                            "coordinate pin.",
                     )
                 val resolvedDestination = resolvedRoute.destination
                 val origin = originRef.get()
@@ -1793,8 +1912,9 @@ class MainActivity : AppCompatActivity() {
                 val resolvedRoute = sharedRoute
                     ?: error(
                         "No usable coordinates found in shared text. " +
-                            "Name-only stops are not guessed; share " +
-                            "each stop as a coordinate pin.",
+                            "Name-only stops in a multi-stop share " +
+                            "are not guessed; share each stop as a " +
+                            "coordinate pin.",
                     )
                 val origin = originRef.get()
                     ?: error("Current location unavailable")
@@ -1882,8 +2002,9 @@ class MainActivity : AppCompatActivity() {
         val resolvedRoute = sharedRoute
             ?: error(
                 "No usable coordinates found in shared text. " +
-                    "Name-only stops are not guessed; share " +
-                    "each stop as a coordinate pin.",
+                    "Name-only stops in a multi-stop share " +
+                    "are not guessed; share each stop as a " +
+                    "coordinate pin.",
             )
         val origin = originRef.get()
             ?: error("Current location unavailable")
