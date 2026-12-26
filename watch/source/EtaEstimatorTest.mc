@@ -112,6 +112,7 @@ function testRouteViewEtaAccessors(logger as Test.Logger)
     // subdisplay geometry. Injected positions drive this the
     // same way real fixes do.
     var view = new RouteView();
+    view.setRouteData(RouteData.sample());
     if (view.remainingMeters() != null
             || view.etaSeconds() != null
             || !view.etaText().equals("--")) {

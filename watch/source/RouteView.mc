@@ -537,7 +537,9 @@ class RouteView extends WatchUi.View {
     // speed for the activity otherwise (EtaEstimator); a stale
     // speed (GPS lost) must not keep an old pace alive.
     function remainingMeters() as Float? {
-        if (_lastGpsMeters == null) {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            // No fix yet, or a surrounding map with no route
+            // to measure along (issue #107).
             return null;
         }
         var gps = _lastGpsMeters as Array<Float>;
@@ -545,7 +547,7 @@ class RouteView extends WatchUi.View {
     }
 
     function nextTurnMeters() as Float? {
-        if (_lastGpsMeters == null) {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
             return null;
         }
         var gps = _lastGpsMeters as Array<Float>;
@@ -553,7 +555,7 @@ class RouteView extends WatchUi.View {
     }
 
     function nextTurnDirection() as Number {
-        if (_lastGpsMeters == null) {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
             return 0;
         }
         var gps = _lastGpsMeters as Array<Float>;
