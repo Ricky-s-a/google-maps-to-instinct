@@ -122,6 +122,7 @@ class RouteView extends WatchUi.View {
     private var _restoredRoute as Boolean = false;
     private var _staleRoute as Boolean = false;
     private var _routePersistFailed as Boolean = false;
+    private var _persistPending as Boolean = false;
     private var _recordingRecoverFailed as Boolean = false;
 
     function initialize() {
@@ -302,8 +303,19 @@ class RouteView extends WatchUi.View {
 
     // Persists the held route/map, remembering failure so
     // the map can show NOT SAVED instead of silently losing
-    // the route on the next restart (issue #70).
+    // the route on the next restart (issue #70). Deferred
+    // to the next draw: persisting inside the phone-message
+    // handler OOMed in the simulator (the chunk messages and
+    // receiver buffers are still referenced by caller frames
+    // there, on a 96 KB heap), while by onUpdate they are
+    // gone. persistState (onStop) flushes immediately, so
+    // exiting before the draw still saves.
     private function persistRoute() as Void {
+        _persistPending = true;
+    }
+
+    private function persistRouteNow() as Void {
+        _persistPending = false;
         if (!_hasData) {
             return;
         }
@@ -345,7 +357,7 @@ class RouteView extends WatchUi.View {
     // change, so this is a belt-and-braces flush, not the
     // only save point an abrupt kill would miss.
     function persistState() as Void {
-        persistRoute();
+        persistRouteNow();
         _recorder.persistSnapshot();
     }
 
@@ -1473,6 +1485,9 @@ class RouteView extends WatchUi.View {
     }
 
     function onUpdate(dc as Graphics.Dc) as Void {
+        if (_persistPending) {
+            persistRouteNow();
+        }
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
         dc.clear();
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
