@@ -3,8 +3,11 @@ import Toybox.Math;
 
 // A route plus road underlay, or a route-less surrounding map
 // (issue #107), in the phone -> watch wire format (protocol
-// version 3, see RoutePayload.kt on the Android side; version 1
-// chunks are still accepted, with no recording).
+// version 4, see RoutePayload.kt on the Android side; version 1
+// chunks are still accepted, with no recording). Version 4
+// (issue #112) adds one layer-kind int per line after the line
+// lengths for detailed-map layers; road-only transfers keep
+// the version 3 stream, so roadKind() is 0 for them.
 //
 // routePointCount == 0 means surrounding-map mode: there is no
 // route, no next turn and no remaining distance. The origin is
@@ -20,7 +23,7 @@ import Toybox.Math;
 //
 //   [routePointCount, roadCount, roadPointCount, distanceMeters,
 //    originLatMicrodegrees, originLonMicrodegrees,
-//    roadLengths..., routeXY..., roadXY...]
+//    roadLengths..., (v4: roadKinds...,) routeXY..., roadXY...]
 //
 // Coordinates are integer meters east (x) / north (y) of the origin,
 // which is the first route point. Drawing and turn detection work
@@ -43,14 +46,16 @@ class RouteData {
     // ActivityRecorder CODE_* value from the chunk header, 0 for
     // no recording. Not part of the stream itself.
     var activityCode as Number = 0;
+    // Protocol version of the stream (4 = layer kinds present).
+    var version as Number = 3;
     // Stream index of the first route XY pair / first road XY pair.
     var routeOffset as Number;
     var roadsOffset as Number;
     // Route bounding-box center and radius in meters, cached for the
     // GPS-vs-route centering decision in RouteView.
-    var centerX as Float;
-    var centerY as Float;
-    var radiusMeters as Float;
+    var centerX as Float = 0.0;
+    var centerY as Float = 0.0;
+    var radiusMeters as Float = 0.0;
 
     function initialize(streamIn as Array<Number>) {
         stream = streamIn;
@@ -60,9 +65,25 @@ class RouteData {
         distanceMeters = stream[3];
         originLatMicrodegrees = stream[4];
         originLonMicrodegrees = stream[5];
-        routeOffset = RouteData.STREAM_HEADER_INTS + roadCount;
+        routeOffset = RouteData.STREAM_HEADER_INTS + roadCount
+            + (version >= 4 ? roadCount : 0);
         roadsOffset = routeOffset + routePointCount * 2;
+        computeBounds();
+    }
 
+    // Sets the protocol version after construction (version 4
+    // streams carry layer kinds, shifting the XY offsets) and
+    // recomputes the offsets/bounds. Kept separate so existing
+    // one-argument constructions stay version 3.
+    function setVersion(versionIn as Number) as Void {
+        version = versionIn;
+        routeOffset = RouteData.STREAM_HEADER_INTS + roadCount
+            + (version >= 4 ? roadCount : 0);
+        roadsOffset = routeOffset + routePointCount * 2;
+        computeBounds();
+    }
+
+    private function computeBounds() as Void {
         // Bounding box over the route points, or over the road
         // points in surrounding-map mode, or empty (0, 0).
         var pointCount = routePointCount > 0
@@ -120,6 +141,31 @@ class RouteData {
         return stream[RouteData.STREAM_HEADER_INTS + roadIndex];
     }
 
+    // Layer kind of one line (issue #112): 0 road, 1 contour,
+    // 2 forest/water outline, 3 waterway, 4 railway, 5 lift,
+    // 6 cliff, 7 peak, 8 hut, 9 drinking water. Version 3
+    // streams have no kinds; every line is a road.
+    function roadKind(roadIndex as Number) as Number {
+        if (version < 4) {
+            return 0;
+        }
+        return stream[RouteData.STREAM_HEADER_INTS + roadCount
+                      + roadIndex];
+    }
+
+    // True when any non-road detailed-map layer is present.
+    function hasLayers() as Boolean {
+        if (version < 4) {
+            return false;
+        }
+        for (var r = 0; r < roadCount; r += 1) {
+            if (roadKind(r) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The same route walked backwards (issue #115): route
     // points in reverse order, with the coordinate origin moved
     // to the old goal (the new start) so the first point is
@@ -152,6 +198,10 @@ class RouteData {
                 * 1000000.0);
         for (var r = 0; r < roadCount; r += 1) {
             out[RouteData.STREAM_HEADER_INTS + r] = roadLength(r);
+            if (version >= 4) {
+                out[RouteData.STREAM_HEADER_INTS + roadCount + r]
+                    = roadKind(r);
+            }
         }
         for (var i = 0; i < routePointCount; i += 1) {
             var source = routePointCount - 1 - i;
@@ -165,6 +215,7 @@ class RouteData {
                 = stream[roadsOffset + k * 2 + 1] - goalY;
         }
         var result = new RouteData(out);
+        result.setVersion(version);
         result.activityCode = activityCode;
         return result;
     }
@@ -184,6 +235,15 @@ class RouteData {
     // header 6 ints, at most 500 route points, 750 roads, 1500
     // road points, coordinates within 1000000 m of the origin.
     static function fromStream(streamIn as Array<Number>) as RouteData? {
+        return RouteData.fromStreamVersioned(streamIn, 3);
+    }
+
+    // Version-aware validation: version 4 streams carry one
+    // layer-kind int per line (0-9; kinds 7-9 are 1-point
+    // markers, other lines need at least 2 points).
+    static function fromStreamVersioned(streamIn as Array<Number>,
+                                        version as Number)
+            as RouteData? {
         if (streamIn.size() < 6) {
             return null;
         }
@@ -204,6 +264,7 @@ class RouteData {
             return null;
         }
         var expectedSize = 6 + roads
+            + (version >= 4 ? roads : 0)
             + (routePoints + roadPoints) * 2;
         if (streamIn.size() != expectedSize) {
             return null;
@@ -211,7 +272,12 @@ class RouteData {
         var lengthSum = 0;
         for (var r = 0; r < roads; r += 1) {
             var length = streamIn[6 + r];
-            if (length < 2 || length > 1500) {
+            var kind = version >= 4 ? streamIn[6 + roads + r] : 0;
+            if (kind < 0 || kind > 9) {
+                return null;
+            }
+            var minLength = kind >= 7 ? 1 : 2;
+            if (length < minLength || length > 1500) {
                 return null;
             }
             lengthSum += length;
@@ -219,14 +285,17 @@ class RouteData {
         if (lengthSum != roadPoints) {
             return null;
         }
-        for (var i = 6 + roads; i < streamIn.size(); i += 1) {
+        for (var i = 6 + roads + (version >= 4 ? roads : 0);
+                i < streamIn.size(); i += 1) {
             var value = streamIn[i];
             if (value < -1000000
                     || value > 1000000) {
                 return null;
             }
         }
-        return new RouteData(streamIn);
+        var data = new RouteData(streamIn);
+        data.setVersion(version);
+        return data;
     }
 
     // Empty initial state (issue #107): no route and no map yet.

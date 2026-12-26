@@ -170,7 +170,8 @@ class MockInjectionRobolectricTest {
             // totalInts, activityCode Walk=1.
             val header = lines.first().trim('[', ']')
                 .split(',').map { it.trim().toInt() }
-            assertEquals(RoutePayload.VERSION, header[0])
+            // Recorded roads only: protocol v3 (#112 layers use v4).
+            assertEquals(RoutePayload.ROAD_ONLY_VERSION, header[0])
             assertTrue(header[1] > 0)
             assertEquals(0, header[2])
             assertEquals(lines.size, header[3])

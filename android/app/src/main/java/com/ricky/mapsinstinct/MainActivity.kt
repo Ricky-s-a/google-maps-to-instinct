@@ -37,6 +37,7 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var searchInput: EditText
+    private lateinit var layersButton: Button
     // Created in onCreate: the activity is not attached yet during
     // field initialization, so applicationContext is unavailable.
     private lateinit var sender: GarminRouteSender
@@ -135,6 +136,19 @@ class MainActivity : Activity() {
             text = "Open GPX file"
             setOnClickListener { openGpxFile() }
         }
+        // Detailed-map layer selection (issue #112): chosen on
+        // the phone, generated there, only the result is sent.
+        // Changing the selection takes effect on the next send
+        // (a re-send to the watch), which the dialog states.
+        layersButton = Button(this).apply {
+            text = layersButtonText(selectedLayers())
+            setOnClickListener { showLayerPicker() }
+        }
+        val attribution = TextView(this).apply {
+            text = MapAttribution.TEXT
+            textSize = 12f
+            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX)
+        }
         fun entryParams() = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -170,6 +184,8 @@ class MainActivity : Activity() {
             addView(searchRow, entryParams())
             addView(surroundingMapButton, entryParams())
             addView(gpxButton, entryParams())
+            addView(layersButton, entryParams())
+            addView(attribution)
         }
         setContentView(layout)
         if (savedInstanceState == null) {
@@ -284,7 +300,8 @@ class MainActivity : Activity() {
                 "Share a destination from Google Maps to this app, " +
                 "search a place below, send the surrounding map, " +
                 "or open a GPX file.\n" +
-                "Map data (c) OpenStreetMap contributors."
+                "Map data (c) OpenStreetMap contributors. " +
+                "See Map layers for contour sources."
             return
         }
         handleSharedText(shared)
@@ -822,16 +839,7 @@ class MainActivity : Activity() {
                 // request must not lose the route itself. The failure
                 // reason travels with the send so the final status can
                 // say why there is no underlay (issue #21).
-                val roadResult = if (mock?.overpassResponseJson != null) {
-                    OverpassRoads(
-                        endpoints = listOf(
-                            "https://overpass.example.invalid/api/interpreter",
-                        ),
-                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
-                    ).fetchRoadsResult(simplified)
-                } else {
-                    OverpassRoads().fetchRoadsResult(simplified)
-                }
+                val roadResult = fetchMapLines(simplified)
                 val roadsLabel = if (roadResult.attempts.size > 1) {
                     "roads [" + roadResult.attempts.joinToString(", ") {
                         "${it.endpointHost} ${formatSeconds(it.elapsedMs)} ${it.outcome}"
@@ -993,7 +1001,6 @@ class MainActivity : Activity() {
         route: GpxRoute,
         activityType: ActivityType,
     ) {
-        val mock = mockInjection
         prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
@@ -1003,24 +1010,11 @@ class MainActivity : Activity() {
             try {
                 val simplified = route.simplifiedForWatch()
                 val roadsStartedAtMs = SystemClock.elapsedRealtime()
-                val roadResult = if (mock?.overpassResponseJson != null) {
-                    OverpassRoads(
-                        endpoints = listOf(
-                            "https://overpass.example.invalid/api/interpreter",
-                        ),
-                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
-                    ).fetchRoadsResult(
-                        simplified,
-                        highwayClasses =
-                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
-                    )
-                } else {
-                    OverpassRoads().fetchRoadsResult(
-                        simplified,
-                        highwayClasses =
-                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
-                    )
-                }
+                val roadResult = fetchMapLines(
+                    simplified,
+                    highwayClasses =
+                        OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
+                )
                 val roadsMs =
                     SystemClock.elapsedRealtime() - roadsStartedAtMs
                 if (!shareGate.isCurrent(generation)) return@thread
@@ -1100,16 +1094,9 @@ class MainActivity : Activity() {
             try {
                 val center = mock?.origin ?: currentLocation()
                     ?: error("Current location unavailable")
-                val roadResult = if (mock?.overpassResponseJson != null) {
-                    OverpassRoads(
-                        endpoints = listOf(
-                            "https://overpass.example.invalid/api/interpreter",
-                        ),
-                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
-                    ).fetchSurroundingRoadsResult(center)
-                } else {
-                    OverpassRoads().fetchSurroundingRoadsResult(center)
-                }
+                val roadResult = fetchMapLines(
+                    listOf(center), surroundingCenter = center,
+                )
                 if (!shareGate.isCurrent(generation)) return@thread
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
@@ -1146,6 +1133,133 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+
+    /** Selected detailed-map layers, persisted across launches. */
+    private fun selectedLayers(): Set<MapLayer> =
+        MapLayer.decode(
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_LAYERS, null),
+        )
+
+    private fun layersButtonText(selection: Set<MapLayer>): String =
+        if (selection.isEmpty()) {
+            "Map layers: none"
+        } else {
+            "Map layers: " + MapLayer.entries
+                .filter { it in selection }
+                .joinToString(", ") { it.label }
+        }
+
+    private fun showLayerPicker() {
+        val current = selectedLayers()
+        val checked = MapLayer.entries
+            .map { it in current }
+            .toBooleanArray()
+        AlertDialog.Builder(this)
+            .setTitle("Map layers")
+            .setMessage(
+                "Layers are generated on this phone and sent to " +
+                    "the watch. Changing the selection takes " +
+                    "effect on the next send (re-send to watch).",
+            )
+            .setMultiChoiceItems(
+                MapLayer.entries.map { it.label }.toTypedArray(),
+                checked,
+            ) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("Save") { _, _ ->
+                val selection = MapLayer.entries
+                    .filterIndexed { index, _ -> checked[index] }
+                    .toSet()
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_LAYERS, MapLayer.encode(selection))
+                    .apply()
+                layersButton.text = layersButtonText(selection)
+                status.text = layersButtonText(selection) +
+                    ". Send the route or map again to update " +
+                    "the watch."
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Fetches the selected map layers for a route corridor or a
+     * surrounding map (issue #112): OSM layers from Overpass,
+     * contours generated from elevation tiles, all sharing the
+     * 600-point budget. When contours are on, the other layers
+     * are capped to half the budget first so contours are not
+     * crowded out entirely in dense areas (#111 budget split).
+     * Contour failure degrades to no contours, never no route.
+     * Debug mock shares use recorded responses only, so contour
+     * tiles are not fetched for them.
+     */
+    private fun fetchMapLines(
+        routePoints: List<GeoPoint>,
+        highwayClasses: List<String>? = null,
+        surroundingCenter: GeoPoint? = null,
+    ): RoadFetchResult {
+        val layers = selectedLayers()
+        val mock = mockInjection
+        val overpass = if (mock?.overpassResponseJson != null) {
+            OverpassRoads(
+                endpoints = listOf(
+                    "https://overpass.example.invalid/api/interpreter",
+                ),
+                queryPoster = { _, _, _ -> mock.overpassResponseJson },
+            )
+        } else {
+            OverpassRoads()
+        }
+        val base = if (surroundingCenter != null) {
+            overpass.fetchSurroundingRoadsResult(surroundingCenter, layers)
+        } else {
+            overpass.fetchRoadsResult(
+                routePoints,
+                highwayClasses = highwayClasses,
+                layers = layers,
+            )
+        }
+        if (MapLayer.CONTOURS !in layers || mock != null) return base
+        val center = surroundingCenter ?: GeoPoint(
+            routePoints.map { it.lat }.average(),
+            routePoints.map { it.lon }.average(),
+        )
+        val extent = if (surroundingCenter != null) {
+            OverpassRoads.SURROUNDING_RADIUS_METERS * 2
+        } else {
+            val box = OverpassRoads.boundingBox(routePoints, 0.0)
+            maxOf(box.widthMeters, box.heightMeters)
+                .coerceIn(800.0, ContourGenerator.MAX_EXTENT_METERS)
+        }
+        val contours = ContourGenerator().fetchContours(center, extent)
+        if (contours.lines.isEmpty()) {
+            val reason = contours.failureReason
+            return if (reason == null) {
+                base
+            } else {
+                base.copy(
+                    failureReason = listOfNotNull(
+                        base.failureReason, "contours: $reason",
+                    ).joinToString("; "),
+                )
+            }
+        }
+        val others = LayerBudget.apply(
+            base.roads, LayerBudget.MAX_TOTAL_POINTS / 2,
+        )
+        val remaining = LayerBudget.MAX_TOTAL_POINTS -
+            others.sumOf { it.points.size }
+        // Keep the split explicit: LayerBudget priority alone
+        // would refill the budget with roads and crowd the
+        // contours out again.
+        val contourKept = LayerBudget.apply(contours.lines, remaining)
+        val merged = (others + contourKept).sortedWith(
+            compareBy({ it.kind.drawOrder }, { it.kind.code }),
+        )
+        return base.copy(roads = merged)
     }
 
     private fun resolveSharedRoute(shared: String): SharedRoute? {
@@ -1328,6 +1442,7 @@ class MainActivity : Activity() {
         private const val STATE_PROCESSING = "processing"
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
+        const val PREF_LAYERS = "map_layers"
         private const val BASE_PADDING_PX = 48
 
         /**
