@@ -30,6 +30,16 @@ import Toybox.System;
 // button press cannot end a recording. A route re-sent while a
 // session is active never stops, restarts, or re-types it: the
 // running session wins and only the displayed route changes.
+//
+// Every transition also persists a snapshot (RouteStore,
+// issue #70): if the app exits or is killed while recording,
+// the next launch adopts the unsaved session createSession()
+// hands back, rebuilds the elapsed timer from the snapshot's
+// wall-clock times, and the user can resume or finish it
+// instead of the recording being stranded. A finish
+// confirmation open at exit is stored as paused. The snapshot
+// is cleared only after a successful save/discard, so a failed
+// save (issue #49) still recovers on the next launch.
 class ActivityRecorder {
     // Activity codes, shared with ActivityType.kt on the phone.
     // Append-only: never renumber (mixed old/new versions).
@@ -67,6 +77,12 @@ class ActivityRecorder {
     private var _pausedTotalMs as Number = 0;
     private var _pauseStartedAtMs as Number = 0;
     private var _lastFinishFailed as Boolean = false;
+    // Wall-clock mirrors of the timer fields above, for the
+    // persisted snapshot (System.getTimer does not survive a
+    // restart; epoch seconds do).
+    private var _startedAtEpochSec as Number = 0;
+    private var _pauseStartedAtEpochSec as Number = 0;
+    private var _lastPersistFailed as Boolean = false;
 
     function initialize() {
     }
@@ -192,6 +208,94 @@ class ActivityRecorder {
         return _lastFinishFailed;
     }
 
+    // True when the last snapshot write failed; the view
+    // shows it instead of silently risking the recording on
+    // the next restart (issue #70).
+    function lastPersistFailed() as Boolean {
+        return _lastPersistFailed;
+    }
+
+    // Persists the current session state, or clears the
+    // snapshot while idle. Confirming is stored as paused:
+    // requestFinish already stopped the session, and landing
+    // back in paused after a restart is resumable and
+    // finishable, unlike a stale confirmation.
+    function persistSnapshot() as Void {
+        if (_state == STATE_IDLE || _code == CODE_NONE) {
+            RouteStore.clearRecording();
+            _lastPersistFailed = false;
+            return;
+        }
+        var storedState = _state == STATE_RECORDING
+            ? STATE_RECORDING : STATE_PAUSED;
+        _lastPersistFailed = !RouteStore.saveRecording(
+            _code, storedState, _startedAtEpochSec,
+            _pausedTotalMs, _pauseStartedAtEpochSec);
+    }
+
+    // Adopts a recording left active by a previous app run
+    // (issue #70). createSession returns the existing unsaved
+    // session; start/stop then matches the snapshot state.
+    // Elapsed time is rebuilt from wall-clock times, clamped
+    // so a clock change cannot make it negative. Returns
+    // false without touching anything when a session is
+    // already active here or the snapshot is unusable.
+    function recoverRecording(stored as StoredRecording)
+            as Boolean {
+        if (_state != STATE_IDLE || !isValidCode(stored.code)
+                || stored.code == CODE_NONE
+                || (stored.state != STATE_RECORDING
+                    && stored.state != STATE_PAUSED)) {
+            return false;
+        }
+        if (!(Toybox has :ActivityRecording)) {
+            System.println("ActivityRecording not available");
+            return false;
+        }
+        Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE]);
+        var session = ActivityRecording.createSession({
+            :name => labelForCode(stored.code),
+            :sport => sportForCode(stored.code),
+            :subSport => subSportForCode(stored.code)
+        });
+        var nowEpochSec = RouteStore.nowEpochSec();
+        var nowMs = System.getTimer();
+        var startedAgeMs = (nowEpochSec
+            - stored.startedAtEpochSec) * 1000;
+        if (startedAgeMs < 0) {
+            startedAgeMs = 0;
+        }
+        _session = session;
+        _lastFinishFailed = false;
+        _code = stored.code;
+        _wasRecording = false;
+        _startedAtEpochSec = stored.startedAtEpochSec;
+        _startedAtMs = nowMs - startedAgeMs;
+        _pausedTotalMs = stored.pausedTotalMs;
+        _pauseStartedAtEpochSec = stored.pauseStartedAtEpochSec;
+        var pauseAgeMs = (nowEpochSec
+            - stored.pauseStartedAtEpochSec) * 1000;
+        if (pauseAgeMs < 0 || stored.pauseStartedAtEpochSec == 0) {
+            pauseAgeMs = 0;
+        }
+        _pauseStartedAtMs = nowMs - pauseAgeMs;
+        if (stored.state == STATE_RECORDING) {
+            session.start();
+            _state = STATE_RECORDING;
+        } else {
+            // Already stopped before the exit; stop again in
+            // case the system kept it running, so the paused
+            // snapshot and the FIT file agree.
+            session.stop();
+            _state = STATE_PAUSED;
+        }
+        System.println("Recording recovered: "
+                       + labelForCode(_code) + " state="
+                       + _state);
+        persistSnapshot();
+        return true;
+    }
+
     // Starts recording for a newly received route. Returns false
     // without touching anything when the code asks for no
     // recording, is unknown, or a session is already active (a
@@ -218,8 +322,10 @@ class ActivityRecorder {
         _code = code;
         _wasRecording = false;
         _startedAtMs = System.getTimer();
+        _startedAtEpochSec = RouteStore.nowEpochSec();
         _pausedTotalMs = 0;
         _pauseStartedAtMs = _startedAtMs;
+        _pauseStartedAtEpochSec = _startedAtEpochSec;
         // createSession returns the existing session if one was
         // left unsaved by a previous app run; start() then resumes
         // it under its original sport. Adopt it either way so the
@@ -227,6 +333,7 @@ class ActivityRecorder {
         session.start();
         _state = nextState(_state, EVENT_START, false);
         System.println("Recording started: " + labelForCode(code));
+        persistSnapshot();
         return true;
     }
 
@@ -239,8 +346,10 @@ class ActivityRecorder {
         if (_state == STATE_RECORDING) {
             session.stop();
             _pauseStartedAtMs = System.getTimer();
+            _pauseStartedAtEpochSec = RouteStore.nowEpochSec();
             _state = nextState(_state, EVENT_PAUSE, false);
             System.println("Recording paused");
+            persistSnapshot();
             return true;
         }
         if (_state == STATE_PAUSED) {
@@ -248,6 +357,7 @@ class ActivityRecorder {
             _pausedTotalMs += System.getTimer() - _pauseStartedAtMs;
             _state = nextState(_state, EVENT_RESUME, false);
             System.println("Recording resumed");
+            persistSnapshot();
             return true;
         }
         return false;
@@ -273,9 +383,11 @@ class ActivityRecorder {
         if (_wasRecording) {
             (_session as ActivityRecording.Session).stop();
             _pauseStartedAtMs = System.getTimer();
+            _pauseStartedAtEpochSec = RouteStore.nowEpochSec();
         }
         _lastFinishFailed = false;
         _state = nextState(_state, EVENT_FINISH_REQUEST, _wasRecording);
+        persistSnapshot();
         return true;
     }
 
@@ -288,6 +400,7 @@ class ActivityRecorder {
             _pausedTotalMs += System.getTimer() - _pauseStartedAtMs;
         }
         _state = nextState(_state, EVENT_CANCEL_FINISH, _wasRecording);
+        persistSnapshot();
         return true;
     }
 
@@ -320,6 +433,10 @@ class ActivityRecorder {
             _lastFinishFailed = true;
             System.println(save ? "Recording save failed"
                                 : "Recording discard failed");
+            // Keep the snapshot: if the app exits now, the
+            // next launch recovers the session for another
+            // save attempt instead of losing it silently.
+            persistSnapshot();
             return false;
         }
         _lastFinishFailed = false;
@@ -330,6 +447,8 @@ class ActivityRecorder {
                            _wasRecording);
         _code = CODE_NONE;
         _wasRecording = false;
+        RouteStore.clearRecording();
+        _lastPersistFailed = false;
         // Back to the pre-recording sensor set (compass heading
         // events in RouteView do not need an enabled sensor).
         Sensor.setEnabledSensors([]);
