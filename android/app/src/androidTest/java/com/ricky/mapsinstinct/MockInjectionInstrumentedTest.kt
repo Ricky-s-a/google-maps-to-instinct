@@ -65,7 +65,11 @@ class MockInjectionInstrumentedTest {
         while (System.currentTimeMillis() < deadline) {
             summary = payloadFile("route-payload-summary.txt")
                 .takeIf { it.exists() }?.readText().orEmpty()
-            if (summary.contains("distanceMeters=$distanceMeters")) {
+            // Route first, underlay follow-up second (#65):
+            // wait for both sections of the summary.
+            if (summary.contains("distanceMeters=$distanceMeters") &&
+                summary.contains("underlayVersion=")
+            ) {
                 return summary
             }
             Thread.sleep(200)
@@ -86,11 +90,28 @@ class MockInjectionInstrumentedTest {
             val chunks = payloadFile("route-payload-chunks.jsonl")
             assertTrue(chunks.absolutePath, chunks.length() > 0)
             val lines = chunks.readLines().filter { it.isNotBlank() }
-            assertTrue(summary, summary.contains("chunks=${lines.size}"))
-            val header = lines.first().trim('[', ']')
+            fun headerOf(line: String): List<Int> = line.trim('[', ']')
                 .split(',').map { it.trim().toInt() }
+            // First transfer: route only (v3, Walk). Second:
+            // version 5 road-underlay follow-up, activity 0.
+            val header = headerOf(lines.first())
+            assertTrue(summary, summary.contains("chunks=${header[3]}"))
             assertEquals(RoutePayload.ROAD_ONLY_VERSION, header[0])
             assertEquals(ActivityType.WALK.code, header[5])
+            val underlayLines = lines.drop(header[3])
+            assertTrue(underlayLines.isNotEmpty())
+            val underlayHeader = headerOf(underlayLines.first())
+            assertEquals(
+                RoutePayload.UNDERLAY_UPDATE_VERSION, underlayHeader[0],
+            )
+            assertEquals(underlayLines.size, underlayHeader[3])
+            assertEquals(0, underlayHeader[5])
+            assertTrue(
+                summary,
+                summary.contains(
+                    "underlayChunks=${underlayHeader[3]}",
+                ),
+            )
 
             onView(withText(containsString("mock file")))
                 .check(matches(isDisplayed()))
