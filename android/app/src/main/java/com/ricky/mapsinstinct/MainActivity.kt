@@ -877,7 +877,7 @@ class MainActivity : AppCompatActivity() {
     private fun showGpxModeDialog(route: GpxRoute) {
         status.text = GpxParser.summary(route) +
             "\nChoose how to send it to the watch."
-        gpxModeDialog = AlertDialog.Builder(this)
+        gpxModeDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Send GPX route")
             .setItems(
                 arrayOf(
