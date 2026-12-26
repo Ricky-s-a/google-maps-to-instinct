@@ -88,4 +88,22 @@ class ShortLinkResolverTest {
         assertEquals(GeoPoint(35.681236, 139.767125), result)
         assertEquals(false, fetched)
     }
+
+    @Test fun resolveRouteKeepsIntermediates() {
+        val fetch = redirects(
+            mapOf(
+                "https://maps.app.goo.gl/abc123" to
+                    "https://www.google.com/maps/dir/35.681236,139.767125/" +
+                    "35.714167,139.777222/35.710063,139.810700/@35.70,139.79,13z",
+            )
+        )
+        val route = ShortLinkResolver.resolveRoute(
+            "https://maps.app.goo.gl/abc123", fetch,
+        )
+        assertEquals(GeoPoint(35.710063, 139.810700), route?.destination)
+        assertEquals(
+            listOf(GeoPoint(35.714167, 139.777222)),
+            route?.intermediates,
+        )
+    }
 }

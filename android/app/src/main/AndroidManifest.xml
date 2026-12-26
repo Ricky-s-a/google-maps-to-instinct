@@ -9,9 +9,10 @@
     <queries>
         <package android:name="com.garmin.android.apps.connectmobile" />
     </queries>
-    <application android:label="Maps to Instinct" android:theme="@android:style/Theme.Material.Light">
+    <application android:label="Maps to Instinct" android:theme="@style/Theme.MapsToInstinct">
         <activity android:name=".MainActivity" android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -21,6 +22,25 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- GPX file opened from a file manager / route app (#106) -->
+            <intent-filter android:label="Send GPX route to Instinct">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/gpx+xml" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/xml" />
+            </intent-filter>
+            <!-- GPX file shared from a route app (#106) -->
+            <intent-filter android:label="Send GPX route to Instinct">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/gpx+xml" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/xml" />
             </intent-filter>
         </activity>
         <!-- Shares generated GPX courses from cacheDir/courses (issue #50). -->

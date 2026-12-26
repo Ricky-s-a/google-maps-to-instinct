@@ -1,0 +1,35 @@
+<layouts>
+    <!-- Exit confirmation (issue #96), built from Personality UI
+         selectors instead of the system WatchUi.Confirmation:
+         the system dialog has no configurable default and its
+         reject input (Down) could not be fired in the simulator,
+         so this page keeps the old overlay's interaction
+         (default Cancel, Up/Down to move, Enter to select,
+         Back to stay) with native prompt styling. Title, icon,
+         background, font, and colors come from the instinct2x
+         personality.mss selectors (prompt title area left of the
+         subwindow, question icon inside it); only the two item
+         rows use explicit geometry, because the menu item
+         selector (58px rows) does not fit a title plus two
+         rows on the 176px display. Item rows stay inside the
+         chamfered corners (x 32..144) and below the subwindow. -->
+    <layout id="ExitConfirmLayout">
+        <drawable id="DarkBackground" />
+        <bitmap id="questionIcon" personality="system_icon_dark__question
+                                               prompt_loc__title_icon
+                                               prompt_size__title_icon" />
+        <text-area id="title" text="@Strings.ExitConfirmTitle"
+                   personality="prompt_color_dark__title
+                                prompt_size__title
+                                prompt_loc__title
+                                prompt_font__title" />
+        <text-area id="exitItem" text="@Strings.ExitConfirmExit"
+                   x="32" y="76" width="112" height="32"
+                   personality="confirmation_color_dark__body
+                                confirmation_font__body" />
+        <text-area id="cancelItem" text="@Strings.ExitConfirmCancel"
+                   x="32" y="114" width="112" height="32"
+                   personality="confirmation_color_dark__body
+                                confirmation_font__body" />
+    </layout>
+</layouts>

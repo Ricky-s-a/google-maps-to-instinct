@@ -4,7 +4,8 @@ Draws the route polyline (3px) over a thin road underlay (1px),
 with flag markers at the start (hollow) and goal (filled), plus
 the current GPS position and heading, on the Instinct 2X
 (176x176 monochrome). Up/down buttons zoom
-(200m / 400m / 800m / 1600m / 3200m across the screen).
+(200m / 400m / 800m / 1600m / 3200m / 6400m across the screen;
+6400m is the wide-map overview, issue #113).
 Enter toggles heading-up (map rotates so the smoothed heading
 points up, with a north indicator badge top-left) and
 north-up (issue #22). The heading comes from GPS at 0.5 m/s
@@ -168,7 +169,7 @@ sport/sub-sport mapping, the recording state transitions
 confirmation), and the real FIT session flow in the simulator
 (createSession -> start -> lap -> pause/resume -> finish
 confirmation/cancel -> save, discard from paused, and every
-activity code 1-6; issue #42). The real-session tests
+activity code 1-7; issues #42, #105). The real-session tests
 save/discard simulator sessions, so run the test build in the
 simulator only, never sideloaded on a real watch (the save
 would create a real activity). Test functions are excluded
@@ -200,6 +201,22 @@ disables). `CIQ_SDK_BIN`, `DEVICE`, `DEVELOPER_KEY`, `XVFB_BIN`,
 script header. This covers unit/internal-integration checks only:
 BLE transfer and ACKs, compass behaviour, vibration, and FIT save
 to Garmin Connect sync still need a real-device E2E run.
+
+Simulator UI tests (issue #43) screenshot the representative
+screens headlessly -- map/version, zoom, heading-up, pan, Exit
+confirmation, and, via a test-only injection app that feeds chunks
+through the real receiver, the injected route with REC indicator,
+Finish confirmation and recording menu -- and assert on pixel
+differences between screens:
+
+```sh
+tools/simulator-ui/run-simulator-ui-tests.sh
+```
+
+See `tools/simulator-ui/README.md` for prerequisites (xdotool),
+the assertion model, and what still needs a real device. Like the
+unit tests, this runs PC-locally only: GitHub Actions has no
+Connect IQ SDK, device definition or signing key.
 
 ## Status
 

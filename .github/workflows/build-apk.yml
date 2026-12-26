@@ -1,0 +1,62 @@
+name: Build APK (with API key)
+
+# Manual only. The API key comes from the GOOGLE_ROUTES_API_KEY
+# repository secret and is never injected into pull-request CI.
+# The resulting APK contains the key, so it is kept as a short-lived
+# artifact and must not be attached to a public release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build debug APK with API key
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Write secrets.properties from GitHub Secret
+        env:
+          GOOGLE_ROUTES_API_KEY: ${{ secrets.GOOGLE_ROUTES_API_KEY }}
+        run: |
+          if [ -z "$GOOGLE_ROUTES_API_KEY" ]; then
+            echo "GOOGLE_ROUTES_API_KEY secret is not set" >&2
+            exit 1
+          fi
+          printf 'GOOGLE_ROUTES_API_KEY=%s\n' "$GOOGLE_ROUTES_API_KEY" > secrets.properties
+          chmod 600 secrets.properties
+
+      - name: Test and build debug APK
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: maps-to-instinct-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+          if-no-files-found: error

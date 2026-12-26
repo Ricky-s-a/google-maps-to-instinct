@@ -16,18 +16,28 @@ import Toybox.WatchUi;
 //           confirmation                    confirmation
 //           (default Cancel)
 //   Menu (hold Up)
-//           enter pan mode  leave pan mode  (ignored)
-//           (recording active: open the recording menu instead;
-//            pan is its first item, and pan still auto-returns
-//            after 20s idle)
+//           open route menu leave pan mode  (ignored)
+//           (Pan preselected, Reverse second, issue #115;
+//            recording active: open the recording menu instead,
+//            "Data" is its first item and opens the activity
+//            data screen (issue #102), pan is second and still
+//            auto-returns after 20s idle)
+//
+// The activity data screen (ActivityScreenView, issue #102)
+// has its own delegate with the native data-page allocation:
+// Up/Down switch pages, Enter pauses / resumes, Back returns
+// to the map, Menu returns to the map with the recording
+// menu open. No map button changed meaning to add it.
 //
 // Recording starts automatically when a route with an activity
 // type arrives (issue #23). Back in normal mode never exits at
 // once: while a recording is active it opens the save/discard
 // confirmation, so a stray press cannot lose the activity, and
-// while idle it opens an Exit/Cancel confirmation defaulting to
-// Cancel. Pause, resume, lap, and finish live in the Menu
-// overlay.
+// while idle it opens the exit confirmation page defaulting
+// to Cancel (ExitConfirmView, issue #96). Pause, resume, lap,
+// and finish live in the Menu overlay; elapsed time and the
+// paused state are shown on the activity data screen, not on
+// the map (issue #102).
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
@@ -78,9 +88,20 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
             _view.panScreen(-1, 0);
             return true;
         }
+        if (_view.shouldOpenExitConfirmation()) {
+            // Exit confirmation page (issue #96), defaulting
+            // to Cancel: a stray Back followed by Enter stays,
+            // leaving takes a deliberate move to Exit first.
+            var confirmView = new ExitConfirmView();
+            WatchUi.pushView(
+                confirmView,
+                new ExitConfirmDelegate(confirmView, _view),
+                WatchUi.SLIDE_IMMEDIATE);
+            return true;
+        }
         // Handles overlay close/cancel and opens the finish
-        // (recording) or exit (idle) confirmation; never exits
-        // at once, so a stray press is harmless.
+        // confirmation while recording; never exits at once,
+        // so a stray press is harmless.
         return _view.onBackButton();
     }
 
@@ -91,3 +112,4 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 }
+

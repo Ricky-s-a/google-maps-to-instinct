@@ -19,11 +19,13 @@ function testActivityCodeMapping(logger as Test.Logger) as Boolean {
     // Codes are the wire contract with ActivityType.kt.
     var ok = ActivityRecorder.isValidCode(0)
         && ActivityRecorder.isValidCode(6)
-        && !ActivityRecorder.isValidCode(7)
+        && ActivityRecorder.isValidCode(7)
+        && !ActivityRecorder.isValidCode(8)
         && !ActivityRecorder.isValidCode(-1)
         && ActivityRecorder.labelForCode(0).equals("None")
         && ActivityRecorder.labelForCode(1).equals("Walk")
         && ActivityRecorder.labelForCode(3).equals("Trail Run")
+        && ActivityRecorder.labelForCode(7).equals("Motorbike")
         && ActivityRecorder.labelForCode(99).equals("None")
         && ActivityRecorder.sportForCode(1)
             == Activity.SPORT_WALKING
@@ -37,6 +39,8 @@ function testActivityCodeMapping(logger as Test.Logger) as Boolean {
             == Activity.SPORT_MOUNTAINEERING
         && ActivityRecorder.sportForCode(6)
             == Activity.SPORT_CYCLING
+        && ActivityRecorder.sportForCode(7)
+            == Activity.SPORT_MOTORCYCLING
         && ActivityRecorder.subSportForCode(3)
             == Activity.SUB_SPORT_TRAIL
         && ActivityRecorder.subSportForCode(1)
@@ -272,4 +276,15 @@ function testRealSessionEveryActivityCode(
     }
     logger.debug("real session every code ok = " + ok);
     return ok;
+}
+
+
+(:test)
+function testSaveFailureItems(logger as Test.Logger) as Boolean {
+    var items = RouteView.confirmItemsAfterFailure();
+    logger.debug("save failure items=" + items[0]);
+    return items.size() == 3
+        && items[0].equals("Retry Save")
+        && items[1].equals("Discard")
+        && items[2].equals("Cancel");
 }

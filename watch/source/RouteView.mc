@@ -11,13 +11,23 @@ import Toybox.WatchUi;
 // Draws the route polyline over a thin road underlay, with flag
 // markers at the start (hollow) and goal (filled), plus the
 // current GPS position and heading. Zoom levels are meters across
-// the screen width. Until the first route arrives from the Android
-// companion app (issue #3), a built-in sample route is shown. The
-// top-right circular subdisplay shows the distance to the next
-// turn (with a direction arrow) and the remaining distance to
-// the destination, marked with a flag (issues #10, #19).
+// the screen width. Until the first payload arrives from the
+// Android companion app, a "no route" prompt is shown instead of
+// a sample route (issue #107). A route-less payload is a
+// surrounding map: roads around the phone's location, no route
+// line, no flags, and the subdisplay shows MAP plus the map age
+// (or OUT when the position has left the fetched area) instead
+// of turn/remaining distances. With a route, the top-right
+// circular subdisplay shows the distance to the next turn (with
+// a direction arrow) and the remaining distance to the
+// destination, marked with a flag (issues #10, #19).
 class RouteView extends WatchUi.View {
     private var _data as RouteData;
+    // False until the first payload (route or surrounding map)
+    // arrives; _data is RouteData.empty() with a meaningless
+    // origin until then (issue #107).
+    private var _hasData as Boolean = false;
+    private var _dataReceivedAtMs as Number = 0;
     private var _zoomLevels as Array<Float> = zoomLevels();
     private var _zoomIndex as Number = 1;
     private var _position as Position.Location?;
@@ -34,6 +44,12 @@ class RouteView extends WatchUi.View {
     private var _mapHeading as Float = 0.0;
     private var _hasMapHeading as Boolean = false;
     private var _speed as Float?;
+    private var _speedAtMs as Number?;
+    // Smoothed GPS speed for the ETA estimate (issue #108);
+    // raw fixes jitter too much to divide by directly.
+    private var _smoothedSpeed as Float?;
+    private var _gpsHeading as Float?;
+    private var _gpsHeadingAtMs as Number?;
     private var _compassHeading as Float?;
     // Pan (issue #28): world-meter offset added to the view
     // center while panning, so the route ahead can be inspected.
@@ -50,15 +66,22 @@ class RouteView extends WatchUi.View {
     // existing pan entry point is preserved when not recording
     // and stays one menu item away while recording.
     private var _recorder as ActivityRecorder = new ActivityRecorder();
+    // Off-route detection (issue #109) and the last position in
+    // route meters, fed by onPosition (real GPS) or directly by
+    // the simulator injection app through onGpsMeters. The map
+    // and subdisplay read this instead of converting the GPS
+    // fix on every redraw, so both paths behave identically.
+    private var _offRoute as OffRouteDetector = new OffRouteDetector();
+    private var _lastGpsMeters as Array<Float>?;
     private var _menuOpen as Boolean = false;
+    // True while the held route is reversed (issue #115);
+    // reset when a new route arrives.
+    private var _reversed as Boolean = false;
     private var _menuIndex as Number = 0;
     private var _confirmIndex as Number = 0;
-    // Exit confirmation while no recording is active: Back opens
-    // it instead of exiting at once, so a stray Back/SET press
-    // cannot drop the user out of the route display. Cancel is
-    // the default selection (see exitConfirmDefaultIndex).
-    private var _exitConfirmOpen as Boolean = false;
-    private var _exitIndex as Number = 1;
+    // Exit confirmation while no recording is active is the
+    // ExitConfirmView page pushed by RouteDelegate (issue
+    // #96); it is not part of this view's overlay.
     // Plan B course import (issue #53): status text from
     // CourseImporter, drawn as a centered box over the map.
     // Enter/Start while ready hands the course to the native
@@ -69,8 +92,45 @@ class RouteView extends WatchUi.View {
 
     function initialize() {
         View.initialize();
-        _data = RouteData.sample();
+        _data = RouteData.empty();
         _turnDetector = new TurnDetector(_data);
+    }
+
+    function hasData() as Boolean {
+        return _hasData;
+    }
+
+    function hasRoute() as Boolean {
+        return _hasData && _data.hasRoute();
+    }
+
+    // Surrounding-map status for the banner/subdisplay
+    // (issue #107): 0 = fresh and covering the position,
+    // 1 = position outside the fetched radius, 2 = map older
+    // than OLD_MAP_MS, 3 = no data yet. Route mode is always 0.
+    // A stale or out-of-coverage map is never presented as the
+    // current surroundings without this marker.
+    static function mapStatus(hasData as Boolean,
+                              hasRoute as Boolean,
+                              gpsDistanceFromOriginMeters as Float?,
+                              mapRadiusMeters as Number,
+                              ageMs as Number) as Number {
+        if (!hasData) {
+            return 3;
+        }
+        if (hasRoute) {
+            return 0;
+        }
+        if (gpsDistanceFromOriginMeters != null
+                && mapRadiusMeters > 0
+                && (gpsDistanceFromOriginMeters as Float)
+                    > mapRadiusMeters.toFloat()) {
+            return 1;
+        }
+        if (ageMs > 900000) {
+            return 2;
+        }
+        return 0;
     }
 
     // Replaces the displayed route with one received from the phone.
@@ -82,15 +142,27 @@ class RouteView extends WatchUi.View {
     function setRouteData(data as RouteData) as Void {
         exitPanMode();
         _menuOpen = false;
-        _exitConfirmOpen = false;
         _courseStatus = null;
         _courseReady = false;
         _data = data;
+        _hasData = true;
+        _dataReceivedAtMs = System.getTimer();
         _turnDetector = new TurnDetector(data);
-        System.println("Route received: " + data.routePointCount
-                       + " points, " + data.distanceMeters + " m, "
-                       + data.roadCount + " roads, activity code "
-                       + data.activityCode);
+        // The old route's excursion state and last position are
+        // meaningless in the new route's coordinates.
+        _offRoute.reset();
+        _lastGpsMeters = null;
+        _reversed = false;
+        if (data.hasRoute()) {
+            System.println("Route received: " + data.routePointCount
+                           + " points, " + data.distanceMeters + " m, "
+                           + data.roadCount + " roads, activity code "
+                           + data.activityCode);
+        } else {
+            System.println("Surrounding map received: "
+                           + data.roadCount + " roads, radius "
+                           + data.mapRadiusMeters() + " m");
+        }
         if (!_recorder.startForRoute(data.activityCode)
                 && _recorder.isActive() && data.activityCode != 0) {
             System.println("Recording already active; keeping "
@@ -155,117 +227,185 @@ class RouteView extends WatchUi.View {
         return _recorder.isActive();
     }
 
+    // Accessors for the activity data screen (issue #102),
+    // which reads the recorder through this view so the
+    // session stays owned here.
+    function recorderCode() as Number {
+        return _recorder.code();
+    }
+
+    function recorderElapsedMs() as Number {
+        return _recorder.elapsedMs();
+    }
+
+    function togglePauseRecording() as Void {
+        _recorder.togglePause();
+    }
+
+    // Opens the recording menu overlay; used when the data
+    // screen hands back to the map with Menu, so lap and
+    // finish stay reachable from there.
+    function openRecordingMenu() as Void {
+        if (_recorder.isActive()) {
+            _menuOpen = true;
+            _menuIndex = 0;
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Pushes the activity data screen (issue #102). Only
+    // reachable from the recording menu, which only exists
+    // while a session is active, so No recording never
+    // shows it.
+    function openDataScreen() as Void {
+        System.println("ActivityScreen: open");
+        var screenView = new ActivityScreenView(self);
+        WatchUi.pushView(
+            screenView,
+            new ActivityScreenDelegate(screenView, self),
+            WatchUi.SLIDE_IMMEDIATE);
+    }
+
     function isOverlayOpen() as Boolean {
-        return _menuOpen || _recorder.isConfirming()
-            || _exitConfirmOpen;
+        return _menuOpen || _recorder.isConfirming();
     }
 
-    function isExitConfirmOpen() as Boolean {
-        return _exitConfirmOpen;
-    }
-
-    function exitConfirmIndex() as Number {
-        return _exitIndex;
+    // Back while idle (no menu, no finish confirmation, no
+    // recording) opens the exit confirmation instead of
+    // exiting at once. RouteDelegate pushes ExitConfirmView
+    // when this is true.
+    function shouldOpenExitConfirmation() as Boolean {
+        return !_menuOpen && !_recorder.isConfirming()
+            && !_recorder.isActive();
     }
 
     // Menu items for a recorder state (ActivityRecorder STATE_*:
-    // 1 recording, 2 paused; literals because static functions
-    // cannot read another class's consts either). Empty when no
-    // session is active, because Menu then enters pan directly.
+    // 1 recording, 2 paused, 0 idle; literals because static
+    // functions cannot read another class's consts either).
+    // "Data" (the activity data screen, issue #102) is first
+    // and preselected while recording, so Menu then Enter
+    // opens it without disturbing any existing map button.
+    // "Reverse" (issue #115) sits before "Finish" and is also
+    // on the idle menu, so reversing works with no recording;
+    // that makes idle pan Menu -> Enter (Pan preselected)
+    // instead of Menu alone, the price of giving Reverse an
+    // entry point. The confirming state has no menu.
     static function menuItems(state as Number) as Array<String> {
         if (state == 1) {
-            return ["Pan", "Pause", "Lap", "Finish"];
+            return ["Data", "Pan", "Pause", "Lap", "Reverse",
+                    "Finish"];
         }
         if (state == 2) {
-            return ["Pan", "Resume", "Finish"];
+            return ["Data", "Pan", "Resume", "Reverse", "Finish"];
+        }
+        if (state == 0) {
+            return ["Pan", "Reverse"];
         }
         return [] as Array<String>;
     }
 
     // Menu action for an item index: 0 none, 1 pan,
-    // 2 pause/resume, 3 lap, 4 finish.
+    // 2 pause/resume, 3 lap, 4 finish, 5 data screen,
+    // 6 reverse route.
     static function menuAction(state as Number, index as Number)
             as Number {
         if (state == 1) {
-            if (index == 0) { return 1; }
-            if (index == 1) { return 2; }
-            if (index == 2) { return 3; }
-            if (index == 3) { return 4; }
+            if (index == 0) { return 5; }
+            if (index == 1) { return 1; }
+            if (index == 2) { return 2; }
+            if (index == 3) { return 3; }
+            if (index == 4) { return 6; }
+            if (index == 5) { return 4; }
             return 0;
         }
         if (state == 2) {
+            if (index == 0) { return 5; }
+            if (index == 1) { return 1; }
+            if (index == 2) { return 2; }
+            if (index == 3) { return 6; }
+            if (index == 4) { return 4; }
+            return 0;
+        }
+        if (state == 0) {
             if (index == 0) { return 1; }
-            if (index == 1) { return 2; }
-            if (index == 2) { return 4; }
+            if (index == 1) { return 6; }
             return 0;
         }
         return 0;
+    }
+
+    function isReversed() as Boolean {
+        return _reversed;
+    }
+
+    // Reverse the held route in place (issue #115): start and
+    // goal swap, turn guidance and remaining distance measure
+    // the other way, and choosing Reverse again restores the
+    // original direction. The recording session is not
+    // touched, so reversing mid-recording cannot break it; the
+    // last known position shifts into the new coordinates so
+    // the map does not jump. No-op without a route (surrounding
+    // map / nothing received yet).
+    function reverseRoute() as Void {
+        if (!_data.hasRoute()) {
+            return;
+        }
+        var goalX = _data.routeX(_data.routePointCount - 1);
+        var goalY = _data.routeY(_data.routePointCount - 1);
+        _data = _data.reversed();
+        _turnDetector = new TurnDetector(_data);
+        _offRoute.reset();
+        if (_lastGpsMeters != null) {
+            var gps = _lastGpsMeters as Array<Float>;
+            _lastGpsMeters = [gps[0] - goalX, gps[1] - goalY];
+        }
+        _reversed = !_reversed;
+        System.println("Route reversed: reversed=" + _reversed);
+        WatchUi.requestUpdate();
     }
 
     static function confirmItems() as Array<String> {
         return ["Save", "Discard", "Cancel"];
     }
 
-    // Exit confirmation shown by Back while no recording is
-    // active. The default selection is Cancel, so pressing
-    // Enter (SET) right after a stray Back stays in the app;
-    // leaving takes a deliberate move to Exit first.
-    static function exitConfirmItems() as Array<String> {
-        return ["Exit", "Cancel"];
-    }
-
-    static function exitConfirmDefaultIndex() as Number {
-        return 1;
-    }
-
-    // Recording indicator layout: [boxX, boxY, boxWidth,
-    // boxHeight, circleX, circleY, textX, textY]. Top-left,
-    // below the north badge (center 38,38, radius 13), clear of
-    // the cut-off corner and of the top-right subdisplay. The
-    // white backing box knocks out route lines behind the text.
-    static function recIndicatorLayout() as Array<Number> {
-        return [24, 54, 78, 24, 34, 66, 44, 54];
+    static function confirmItemsAfterFailure() as Array<String> {
+        return ["Retry Save", "Discard", "Cancel"];
     }
 
     // Menu / confirmation overlay layout for a width x height
     // display: [boxX, boxY, boxWidth, boxHeight, titleY,
     // firstItemY, itemStep]. The 112px box is centered, so on
     // the 176px display its edges sit at x=32 and x=144, inside
-    // the chamfered corners; four 23px items plus the title fit
-    // the 124px height.
+    // the chamfered corners. Six menu items (Reverse added,
+    // issue #115) plus the title fit the 144px height at an
+    // 18px step.
     static function overlayLayout(width as Number, height as Number)
             as Array<Number> {
-        return [(width - 112) / 2, 26, 112, 124, 30, 56, 23];
+        return [(width - 112) / 2, 16, 112, 144, 20, 44, 18];
     }
 
-    // Menu button (hold Up): leave pan, open the recording menu,
-    // or enter pan, in that order. While the overlay is open the
-    // delegate ignores Menu, so this is not called then.
+    // Menu button (hold Up): leave pan, or open the menu
+    // (recording menu while a session is active, route menu
+    // with Pan/Reverse otherwise, issue #115). While the
+    // overlay is open the delegate ignores Menu, so this is
+    // not called then.
     function onMenuButton() as Void {
         if (_panMode) {
             exitPanMode();
-        } else if (_recorder.isActive()) {
+        } else {
             _menuOpen = true;
             _menuIndex = 0;
-        } else {
-            togglePanMode();
-            return;
         }
         WatchUi.requestUpdate();
     }
 
-    // Back button outside pan mode. Always handled, so a stray
-    // press never exits at once: it closes the menu, cancels
-    // the finish or exit confirmation, opens the finish
-    // confirmation while a recording is active, or opens the
-    // exit confirmation (default Cancel) while idle. Leaving
-    // the app takes selecting Exit in that confirmation.
+    // Back button outside pan mode, while an overlay is open
+    // or a recording is active: closes the menu, cancels the
+    // finish confirmation, or opens the finish confirmation.
+    // While idle RouteDelegate pushes the exit confirmation
+    // page instead (shouldOpenExitConfirmation), so this
+    // returns false then and never exits at once.
     function onBackButton() as Boolean {
-        if (_exitConfirmOpen) {
-            _exitConfirmOpen = false;
-            WatchUi.requestUpdate();
-            return true;
-        }
         if (_menuOpen) {
             _menuOpen = false;
             WatchUi.requestUpdate();
@@ -282,10 +422,7 @@ class RouteView extends WatchUi.View {
             WatchUi.requestUpdate();
             return true;
         }
-        _exitIndex = exitConfirmDefaultIndex();
-        _exitConfirmOpen = true;
-        WatchUi.requestUpdate();
-        return true;
+        return false;
     }
 
     // Up/Down while the overlay is open: move the selection,
@@ -294,9 +431,6 @@ class RouteView extends WatchUi.View {
         if (_recorder.isConfirming()) {
             var count = confirmItems().size();
             _confirmIndex = (_confirmIndex + delta + count) % count;
-        } else if (_exitConfirmOpen) {
-            var exitCount = exitConfirmItems().size();
-            _exitIndex = (_exitIndex + delta + exitCount) % exitCount;
         } else if (_menuOpen) {
             var items = menuItems(_recorder.state());
             if (items.size() == 0) {
@@ -323,22 +457,15 @@ class RouteView extends WatchUi.View {
             WatchUi.requestUpdate();
             return;
         }
-        if (_exitConfirmOpen) {
-            _exitConfirmOpen = false;
-            if (_exitIndex == 0) {
-                // No recording is active here (Back opens the
-                // finish confirmation instead while one is), so
-                // exiting cannot strand a FIT session.
-                System.exit();
-            }
-            WatchUi.requestUpdate();
-            return;
-        }
         if (!_menuOpen) {
             return;
         }
         var action = menuAction(_recorder.state(), _menuIndex);
         _menuOpen = false;
+        if (action == 5) {
+            openDataScreen();
+            return;
+        }
         if (action == 1) {
             togglePanMode();
             return;
@@ -347,6 +474,8 @@ class RouteView extends WatchUi.View {
             _recorder.togglePause();
         } else if (action == 3) {
             _recorder.addLap();
+        } else if (action == 6) {
+            reverseRoute();
         } else if (action == 4) {
             _confirmIndex = 0;
             _recorder.requestFinish();
@@ -372,7 +501,12 @@ class RouteView extends WatchUi.View {
             return;
         }
         _compassHeading = info.heading;
-        if (headingSource(_speed, false, true) == 2
+        var nowMs = System.getTimer();
+        var speed = isFreshReading(nowMs, _speedAtMs, 5000)
+            ? _speed : null;
+        var hasGpsHeading = _gpsHeading != null
+            && isFreshReading(nowMs, _gpsHeadingAtMs, 5000);
+        if (headingSource(speed, hasGpsHeading, true) == 2
                 && applyHeading(info.heading as Float, 0.4, 0.035)) {
             WatchUi.requestUpdate();
         }
@@ -426,9 +560,33 @@ class RouteView extends WatchUi.View {
         return normalizeAngle(next - previous).abs() > deadband;
     }
 
+    // A GPS heading/speed reading is fresh for a few seconds.
+    // Sensor events arrive about once a second and position events
+    // can pause, so stale GPS values must not keep the compass
+    // suppressed after stopping (issue #62).
+    static function isFreshReading(nowMs as Number,
+                                   readingAtMs as Number?,
+                                   maxAgeMs as Number) as Boolean {
+        if (readingAtMs == null) {
+            return false;
+        }
+        var ageMs = nowMs - (readingAtMs as Number);
+        return ageMs >= 0 && ageMs <= maxAgeMs;
+    }
+
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
         _speed = info.speed;
+        if (info.speed != null) {
+            var speed = info.speed as Float;
+            _smoothedSpeed = _smoothedSpeed == null
+                ? speed
+                : (_smoothedSpeed as Float) * 0.7 + speed * 0.3;
+        }
+        var nowMs = System.getTimer();
+        _speedAtMs = info.speed != null ? nowMs : null;
+        _gpsHeading = info.heading;
+        _gpsHeadingAtMs = info.heading != null ? nowMs : null;
         var source = headingSource(_speed, info.heading != null,
                                    _compassHeading != null);
         if (source == 1) {
@@ -436,14 +594,105 @@ class RouteView extends WatchUi.View {
         } else if (source == 2) {
             applyHeading(_compassHeading as Float, 0.4, 0.035);
         }
-        if (_position != null) {
+        if (_position != null && _hasData) {
             var gps = gpsMeters();
-            var direction = _turnDetector.checkPosition(gps[0], gps[1]);
-            if (direction != 0) {
-                vibrateForTurn(direction);
-            }
+            onGpsMeters(gps[0], gps[1], nowMs);
         }
         WatchUi.requestUpdate();
+    }
+
+    // Position pipeline shared by real GPS fixes and the
+    // simulator injection app (issue #109): turn alerts and
+    // off-route detection both run here, so an injected
+    // position exercises exactly the production path. nowMs is
+    // a millisecond timestamp (System.getTimer for real fixes;
+    // synthetic values let the injection app confirm an
+    // excursion without waiting out the 10s window).
+    function onGpsMeters(xMeters as Float, yMeters as Float,
+                         nowMs as Number) as Void {
+        _lastGpsMeters = [xMeters, yMeters];
+        if (!_data.hasRoute()) {
+            // Surrounding map: no turns to alert and no route
+            // to be off (issue #107).
+            WatchUi.requestUpdate();
+            return;
+        }
+        var direction = _turnDetector.checkPosition(xMeters, yMeters);
+        if (direction != 0) {
+            vibrateForTurn(direction);
+        }
+        var distance = _turnDetector.nearestDistanceMeters(
+            xMeters, yMeters);
+        var transition = _offRoute.update(distance, nowMs);
+        if (transition == 1) {
+            vibrateOffRoute();
+        } else if (transition == -1) {
+            System.println("Back on route");
+        }
+        WatchUi.requestUpdate();
+    }
+
+    function isOffRoute() as Boolean {
+        return _offRoute.isOffRoute();
+    }
+
+    // Remaining distance / next turn / ETA for the activity
+    // data screen's third page (issue #108), read through this
+    // view like the recorder accessors above. All null / "--"
+    // before the first position fix. The ETA uses the smoothed
+    // GPS speed while it is fresh and moving, and the assumed
+    // speed for the activity otherwise (EtaEstimator); a stale
+    // speed (GPS lost) must not keep an old pace alive.
+    function remainingMeters() as Float? {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            // No fix yet, or a surrounding map with no route
+            // to measure along (issue #107).
+            return null;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.remainingMeters(gps[0], gps[1]);
+    }
+
+    function nextTurnMeters() as Float? {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            return null;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.nextTurnMeters(gps[0], gps[1]);
+    }
+
+    function nextTurnDirection() as Number {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            return 0;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.nextTurnDirection(gps[0], gps[1]);
+    }
+
+    function etaSeconds() as Number? {
+        var remaining = remainingMeters();
+        if (remaining == null) {
+            return null;
+        }
+        var speed = isFreshReading(System.getTimer(),
+                                   _speedAtMs, 10000)
+            ? _smoothedSpeed : null;
+        var code = _recorder.isActive()
+            ? _recorder.code() : _data.activityCode;
+        // Recorder state 2 is paused (see ActivityRecorder).
+        return EtaEstimator.estimateSeconds(
+            remaining, speed, code,
+            _recorder.state() == 2, _offRoute.isOffRoute());
+    }
+
+    function etaText() as String {
+        return EtaEstimator.formatEta(etaSeconds());
+    }
+
+    // Last known position in route meters, or null before the
+    // first fix (and right after a new route arrives).
+    function lastGpsMeters() as Array<Float>? {
+        return _lastGpsMeters;
     }
 
     // Current GPS position in meters east/north of the route origin.
@@ -465,6 +714,23 @@ class RouteView extends WatchUi.View {
     // distinguishable without looking at the screen. The println
     // makes alert firing visible in the simulator console, where
     // vibration itself cannot be felt.
+    // Off-route alert (issue #109): three long pulses, distinct
+    // from both turn patterns (two short / one long), fired
+    // once when the excursion is confirmed. The println is the
+    // simulator-visible marker, as with turn alerts.
+    private function vibrateOffRoute() as Void {
+        System.println("Off route");
+        if (Attention has :vibrate) {
+            Attention.vibrate([
+                new Attention.VibeProfile(100, 300),
+                new Attention.VibeProfile(0, 150),
+                new Attention.VibeProfile(100, 300),
+                new Attention.VibeProfile(0, 150),
+                new Attention.VibeProfile(100, 300)
+            ]);
+        }
+    }
+
     private function vibrateForTurn(direction as Number) as Void {
         System.println("Turn alert: " + (direction < 0 ? "left" : "right"));
         if (Attention has :vibrate) {
@@ -498,10 +764,13 @@ class RouteView extends WatchUi.View {
 
     // Zoom levels in meters across the screen width (issue #20:
     // 3200m added so a long route overall shape and the current
-    // position within it can be grasped; road detail is expected
-    // to crush at that scale).
+    // position within it can be grasped; issue #113: 6400m added
+    // as the wide-map overview now that the road underlay covers
+    // twice the area -- corridor 500m each side, surrounding map
+    // 1600m box -- thinned to a major-road skeleton at that
+    // scale instead of blank edges).
     static function zoomLevels() as Array<Float> {
-        return [200.0, 400.0, 800.0, 1600.0, 3200.0];
+        return [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
     }
 
     function currentZoomMeters() as Float {
@@ -647,6 +916,16 @@ class RouteView extends WatchUi.View {
         return [32, height - 30, width / 2];
     }
 
+    // ETA label layout: [x, y] above the mode label, same left
+    // edge inside the safe area. One row above the version
+    // label: at height-54 the ETA text ("ETA ~1h44m") ran into
+    // the version/commit text in the simulator screenshot.
+    static function etaLabelLayout(width as Number,
+                                   height as Number)
+            as Array<Number> {
+        return [32, height - 78];
+    }
+
     // World offset (meters east/north of the view center) to
     // screen offset in meters (right/down), for a map rotated so
     // headingRad points up. Heading 0 is north-up: east is right,
@@ -692,17 +971,23 @@ class RouteView extends WatchUi.View {
         var centerY = _data.centerY;
         var gpsX = 0.0;
         var gpsY = 0.0;
-        var hasGps = _position != null;
+        var hasGps = _lastGpsMeters != null;
         if (hasGps) {
-            var gps = gpsMeters();
+            var gps = _lastGpsMeters as Array<Float>;
             gpsX = gps[0];
             gpsY = gps[1];
             var dxMeters = gpsX - _data.centerX;
             var dyMeters = gpsY - _data.centerY;
             var distanceMeters = Math.sqrt(dxMeters * dxMeters
                                            + dyMeters * dyMeters);
-            if (distanceMeters <= _zoomLevels[_zoomIndex] * 2.0
-                    + _data.radiusMeters) {
+            if (!_data.hasRoute()
+                    || distanceMeters <= _zoomLevels[_zoomIndex] * 2.0
+                        + _data.radiusMeters) {
+                // Surrounding map stays centered on the current
+                // position even outside the fetched area; the
+                // OUT OF MAP marker says the roads no longer
+                // cover here instead of silently re-centering
+                // on the stale map (issue #107).
                 centerX = gpsX;
                 centerY = gpsY;
             }
@@ -748,7 +1033,7 @@ class RouteView extends WatchUi.View {
                     || (prevX >= width && x >= width)
                     || (prevY < 0 && y < 0)
                     || (prevY >= height && y >= height);
-                // At wide zooms (3200m across 176px) many segments
+                // At wide zooms (6400m across 176px) many segments
                 // collapse onto a single pixel; drawing them is
                 // wasted work, and skipping keeps the last drawn
                 // point as the segment start.
@@ -764,7 +1049,9 @@ class RouteView extends WatchUi.View {
             roadOffset += length * 2;
         }
 
-        // Route line
+        // Route line and flags, only when a route is loaded;
+        // a surrounding map is roads only (issue #107).
+        if (_data.hasRoute()) {
         dc.setPenWidth(3);
         var routePrevDx = _data.routeX(0) - centerX;
         var routePrevDy = _data.routeY(0) - centerY;
@@ -817,6 +1104,7 @@ class RouteView extends WatchUi.View {
                       halfWidth + (destOffset[0] / metersPerPixel).toNumber(),
                       halfHeight + (destOffset[1] / metersPerPixel).toNumber(),
                       true, width);
+        }
 
         // Current position + heading arrow, drawn only when it falls
         // inside the visible area (it is off screen when the view is
@@ -839,8 +1127,35 @@ class RouteView extends WatchUi.View {
                     dc.setPenWidth(1);
                 }
             }
-        } else {
+        } else if (_hasData) {
             dc.drawText(width / 2, 8, Graphics.FONT_XTINY, "GPS...", Graphics.TEXT_JUSTIFY_CENTER);
+        }
+
+        if (!_hasData) {
+            dc.drawText(width / 2, halfHeight - 24, Graphics.FONT_SMALL,
+                        "NO ROUTE", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(width / 2, halfHeight + 4, Graphics.FONT_XTINY,
+                        "Send route or map", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(width / 2, halfHeight + 28, Graphics.FONT_XTINY,
+                        "from phone", Graphics.TEXT_JUSTIFY_CENTER);
+        } else if (!_data.hasRoute()) {
+            var gpsDistance = null;
+            if (hasGps) {
+                gpsDistance = Math.sqrt(gpsX * gpsX + gpsY * gpsY)
+                    .toFloat();
+            }
+            var status = mapStatus(
+                true, false, gpsDistance, _data.mapRadiusMeters(),
+                System.getTimer() - _dataReceivedAtMs);
+            if (status == 1 || status == 2) {
+                dc.drawText(width / 2, 8, Graphics.FONT_XTINY,
+                            status == 1 ? "OUT OF MAP" : "OLD MAP",
+                            Graphics.TEXT_JUSTIFY_CENTER);
+            }
+            // OSM attribution for the road linework (issue #71
+            // tracks the full attribution design).
+            dc.drawText(8, height - 52, Graphics.FONT_XTINY, "(c)OSM",
+                        Graphics.TEXT_JUSTIFY_LEFT);
         }
 
         // Zoom scale and mode labels, inside the safe area
@@ -849,11 +1164,48 @@ class RouteView extends WatchUi.View {
         var label = zoomLabel(_zoomLevels[_zoomIndex]);
         dc.drawText(bottom[2], bottom[1], Graphics.FONT_XTINY, label, Graphics.TEXT_JUSTIFY_CENTER);
 
+        // Version/commit, bottom right above the zoom label, so a
+        // real-device check can confirm phone and watch builds match
+        // (issue #67). BuildInfo is updated by the build procedure.
+        dc.drawText(width - 24, bottom[1] - 24, Graphics.FONT_XTINY,
+                    BuildInfo.VERSION + " " + BuildInfo.COMMIT,
+                    Graphics.TEXT_JUSTIFY_RIGHT);
+
         // Mode label, bottom left: PAN while panning, HDG in
         // heading-up, N-UP in north-up.
         dc.drawText(bottom[0], bottom[1], Graphics.FONT_XTINY,
                     _panMode ? "PAN" : (_headingUp ? "HDG" : "N-UP"),
                     Graphics.TEXT_JUSTIFY_LEFT);
+
+        // Remaining time on the map (issue #108): next turn and
+        // remaining distance live in the subdisplay, and the ETA
+        // sits above the mode label so all three are visible
+        // without leaving the map. The 62px subdisplay has no
+        // room for a third row at readable size (its two rows
+        // already fill the circle), so the ETA goes here
+        // instead of shrinking the subdisplay text. Hidden
+        // before the first fix and while paused or off route
+        // (no meaningful ETA then; the data screen page shows
+        // "--"), which also keeps it clear of the off-route
+        // banner. This is remaining time, not elapsed time, so
+        // the no-REC/elapsed-on-map rule (issue #102) stands.
+        var eta = etaSeconds();
+        if (eta != null) {
+            var etaLayout = etaLabelLayout(width, height);
+            var etaLabel = "ETA " + EtaEstimator.formatEta(eta);
+            // White backing so route/road lines do not strike
+            // through the text.
+            var etaWidth = dc.getTextWidthInPixels(
+                etaLabel, Graphics.FONT_XTINY);
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+            dc.fillRectangle(etaLayout[0] - 2, etaLayout[1],
+                             etaWidth + 4, 23);
+            dc.setColor(Graphics.COLOR_BLACK,
+                        Graphics.COLOR_TRANSPARENT);
+            dc.drawText(etaLayout[0], etaLayout[1],
+                        Graphics.FONT_XTINY, etaLabel,
+                        Graphics.TEXT_JUSTIFY_LEFT);
+        }
 
         if (_headingUp) {
             // North indicator badge, top left (the subdisplay
@@ -897,7 +1249,14 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
-        drawRecordingIndicator(dc);
+        if (_data.hasRoute() && _offRoute.isOffRoute()) {
+            drawOffRouteBanner(dc, width, height);
+        }
+
+        // No REC / PAUSE / elapsed indicator on the map
+        // (issue #102): it gets in the way while navigating.
+        // Elapsed time and the paused state live on the
+        // activity data screen and in the menu title.
         drawSubdisplay(dc);
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
@@ -905,32 +1264,35 @@ class RouteView extends WatchUi.View {
         drawCourseStatus(dc, width, height);
     }
 
-    // Small recording indicator (issue #23), top-left below the
-    // north badge: filled circle + "REC" while recording, hollow
-    // circle + "PAUSE" while paused or confirming finish. Nothing
-    // is drawn when no session is active, so the navigation-only
-    // display is unchanged.
-    private function drawRecordingIndicator(dc as Graphics.Dc) as Void {
-        if (!_recorder.isActive()) {
-            return;
-        }
-        var layout = recIndicatorLayout();
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
-        dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-        dc.drawRectangle(layout[0], layout[1], layout[2], layout[3]);
-        if (_recorder.isRecording()) {
-            dc.fillCircle(layout[4], layout[5], 5);
-            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
-                        "REC", Graphics.TEXT_JUSTIFY_LEFT);
-        } else {
-            dc.drawCircle(layout[4], layout[5], 5);
-            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
-                        "PAUSE", Graphics.TEXT_JUSTIFY_LEFT);
-        }
+    // Off-route banner layout: [x, y, width, height], centered
+    // below the map center and above the version label and
+    // bottom labels (simulator screenshot: at height-58 the
+    // banner covered the version/commit text), clear of the
+    // subdisplay and the north badge.
+    static function offRouteBannerLayout(width as Number,
+                                         height as Number)
+            as Array<Number> {
+        return [(width - 104) / 2, height - 80, 104, 22];
     }
 
-    // Recording menu / finish / exit confirmation overlay
+    // Inverted banner while off route (issue #109), drawn over
+    // the map so it is visible at any zoom; it disappears as
+    // soon as the position is back within the return threshold.
+    private function drawOffRouteBanner(dc as Graphics.Dc,
+                                        width as Number,
+                                        height as Number) as Void {
+        var layout = offRouteBannerLayout(width, height);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(width / 2, layout[1] + layout[3] / 2,
+                    Graphics.FONT_XTINY, "OFF ROUTE",
+                    Graphics.TEXT_JUSTIFY_CENTER
+                    | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+    }
+
+    // Recording menu / finish confirmation overlay
     // (issue #23).
     // Up/Down move, Enter selects, Back closes/cancels (see
     // RouteDelegate). Drawn last so it covers the map and part
@@ -952,22 +1314,29 @@ class RouteView extends WatchUi.View {
         var confirming = _recorder.isConfirming();
         var elapsed = ActivityRecorder.formatElapsed(
             _recorder.elapsedMs());
-        var title = _exitConfirmOpen
-            ? "Exit?"
-            : (confirming
-                ? "Finish? " + elapsed
-                : (_recorder.isRecording() ? "REC " : "PAUSE ")
-                    + elapsed);
-        dc.drawText(width / 2, layout[4], Graphics.FONT_XTINY, title,
+        var title = confirming
+            ? (_recorder.lastFinishFailed()
+                ? "Save failed"
+                : "Finish? " + elapsed)
+            : (_recorder.isActive()
+                ? (_recorder.isRecording()
+                    ? ActivityRecorder.labelForCode(
+                        _recorder.code()) + " "
+                    : "PAUSED ")
+                    + elapsed
+                : (_reversed ? "Reversed" : "Route"));
+        // Title centered left of the subwindow, which would
+        // otherwise cover its right end ("Walk 0:15").
+        dc.drawText(width / 2 - 12, layout[4], Graphics.FONT_XTINY,
+                    title,
                     Graphics.TEXT_JUSTIFY_CENTER);
 
-        var items = _exitConfirmOpen
-            ? exitConfirmItems()
-            : (confirming
-                ? confirmItems() : menuItems(_recorder.state()));
-        var selected = _exitConfirmOpen
-            ? _exitIndex
-            : (confirming ? _confirmIndex : _menuIndex);
+        var items = confirming
+            ? (_recorder.lastFinishFailed()
+                ? confirmItemsAfterFailure()
+                : confirmItems())
+            : menuItems(_recorder.state());
+        var selected = confirming ? _confirmIndex : _menuIndex;
         for (var i = 0; i < items.size(); i += 1) {
             var itemY = layout[5] + i * layout[6];
             if (i == selected) {
@@ -1007,11 +1376,45 @@ class RouteView extends WatchUi.View {
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
         dc.drawCircle(centerX, centerY, radius);
 
+        if (!_data.hasRoute()) {
+            // Surrounding map / no data (issue #107): no turn
+            // arrow, no remaining distance. MAP over the map
+            // age in minutes, OUT when the position has left
+            // the fetched area, -- before the first payload.
+            dc.drawText(centerX, centerY - 18, Graphics.FONT_TINY,
+                        "MAP", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawLine(centerX - 18, centerY + 4,
+                        centerX + 18, centerY + 4);
+            var mapText = "--";
+            if (_hasData) {
+                var gpsDistance = null;
+                if (_lastGpsMeters != null) {
+                    var gps = _lastGpsMeters as Array<Float>;
+                    gpsDistance = Math.sqrt(
+                        gps[0] * gps[0] + gps[1] * gps[1]).toFloat();
+                }
+                var status = mapStatus(
+                    true, false, gpsDistance,
+                    _data.mapRadiusMeters(),
+                    System.getTimer() - _dataReceivedAtMs);
+                if (status == 1) {
+                    mapText = "OUT";
+                } else {
+                    var ageMinutes = (System.getTimer()
+                        - _dataReceivedAtMs) / 60000;
+                    mapText = ageMinutes.toString() + "m";
+                }
+            }
+            dc.drawText(centerX, centerY + 4, Graphics.FONT_XTINY,
+                        mapText, Graphics.TEXT_JUSTIFY_CENTER);
+            return;
+        }
+
         var nextTurnText = "--";
         var remainingText = "--";
         var nextDirection = 0;
-        if (_position != null) {
-            var gps = gpsMeters();
+        if (_lastGpsMeters != null) {
+            var gps = _lastGpsMeters as Array<Float>;
             var nextTurn = _turnDetector.nextTurnMeters(gps[0], gps[1]);
             if (nextTurn != null) {
                 nextTurnText = formatDistance(nextTurn);
@@ -1112,7 +1515,7 @@ class RouteView extends WatchUi.View {
     // goal flag is filled; the start flag is hollow (white fill
     // with a black outline, which also knocks out the route
     // line behind it). Fixed pixel size, so it stays visible at
-    // every zoom level from 200m to 3200m.
+    // every zoom level from 200m to 6400m.
     private function drawRouteFlag(dc as Graphics.Dc, x as Number,
                                    y as Number, filled as Boolean,
                                    width as Number) as Void {

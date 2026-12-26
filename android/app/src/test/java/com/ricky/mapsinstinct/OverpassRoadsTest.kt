@@ -35,7 +35,7 @@ class OverpassRoadsTest {
         assertTrue(query.endsWith(");out geom qt;"))
         // More than one segment term, each south,west,north,east.
         assertTrue(query.split("way[").size > 2)
-        assertTrue(query.contains("(35.757754,139.8672"))
+        assertTrue(query.contains("(35.755508,139.864"))
         // Short routes drop service/path but keep footway (issue #21).
         assertFalse(query.contains("service"))
         assertFalse(query.contains("|path"))
@@ -425,5 +425,137 @@ class OverpassRoadsTest {
             ),
             OverpassRoads.DEFAULT_ENDPOINTS,
         )
+    }
+
+    @Test fun surroundingMapQueryIncludesTrailsInOneBox() {
+        var capturedQuery: String? = null
+        val result = OverpassRoads(
+            endpoints = listOf("https://overpass.example/api"),
+            queryPoster = { _, query, _ ->
+                capturedQuery = query
+                oneRoadJson
+            },
+        ).fetchSurroundingRoadsResult(GeoPoint(35.7638, 139.8698))
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+        val query = capturedQuery!!
+        // One box term only, trails included, service excluded.
+        assertEquals(2, query.split("way[").size)
+        assertTrue(query, query.contains("path"))
+        assertTrue(query, query.contains("track"))
+        assertTrue(query, query.contains("steps"))
+        assertFalse(query.contains("service"))
+        // 800 m half-side (issue #113, doubled): south is about
+        // 0.007186 degrees below the center.
+        assertTrue(query, query.contains("35.7566"))
+    }
+
+    // Issue #113 wide-map LOD: detail band near the route keeps
+    // every class at fine tolerance; the wide band keeps only
+    // the major-road skeleton, thinned harder, within the same
+    // 600-point budget (issue #111).
+    private fun zigzagRoad(
+        highway: String,
+        baseLat: Double,
+        baseLon: Double = 139.8700,
+        count: Int = 20,
+    ): RoadWay = RoadWay(
+        highway,
+        (0 until count).map {
+            GeoPoint(baseLat + it * 0.001, baseLon + if (it % 2 == 0) 0.0 else 0.001)
+        },
+    )
+
+    @Test fun wideBandDropsMinorClassesButDetailBandKeepsThem() {
+        val center = GeoPoint(35.7600, 139.8700)
+        // ~0 m from center (detail) vs ~700 m north (wide band
+        // of the 800 m surrounding map).
+        val nearFootway = zigzagRoad("footway", 35.7590)
+        val farFootway = zigzagRoad("footway", 35.7663)
+        val farPrimary = zigzagRoad("primary", 35.7663, baseLon = 139.8800)
+        val kept = OverpassRoads.simplifyRoadsLod(
+            listOf(nearFootway, farFootway, farPrimary),
+            focusPoints = listOf(center),
+            detailRadiusMeters = OverpassRoads.SURROUNDING_DETAIL_RADIUS_METERS,
+        )
+        assertEquals(listOf("footway", "primary"), kept.map { it.highway })
+        assertEquals(800.0, OverpassRoads.SURROUNDING_RADIUS_METERS, 0.0)
+        assertEquals(500.0, OverpassRoads.DEFAULT_PADDING_METERS, 0.0)
+    }
+
+    @Test fun wideBandShareSurvivesDetailFloodWithinBudget() {
+        val center = GeoPoint(35.7600, 139.8700)
+        // Detail band alone could fill far more than 600 points.
+        val detailFlood = (0 until 40).map {
+            zigzagRoad("residential", 35.7590, baseLon = 139.8650 + it * 0.0002)
+        }
+        val wideSkeleton = (0 until 10).map {
+            zigzagRoad("primary", 35.7663, baseLon = 139.8600 + it * 0.002)
+        }
+        val kept = OverpassRoads.simplifyRoadsLod(
+            detailFlood + wideSkeleton,
+            focusPoints = listOf(center),
+            detailRadiusMeters = OverpassRoads.SURROUNDING_DETAIL_RADIUS_METERS,
+        )
+        val total = kept.sumOf { it.points.size }
+        assertTrue("total $total over budget", total <= OverpassRoads.MAX_TOTAL_POINTS)
+        // The wide skeleton is present despite the detail flood:
+        // wide zoom does not go blank around a dense center.
+        assertTrue(kept.any { it.highway == "primary" })
+        val widePoints = kept.filter { it.highway == "primary" }
+            .sumOf { it.points.size }
+        assertTrue(
+            "wide share $widePoints",
+            widePoints <= OverpassRoads.WIDE_POINT_BUDGET +
+                OverpassRoads.MAX_POINTS_PER_WAY,
+        )
+        // Surrounding-map transfer stays within 3 chunks at the
+        // full 600-point budget (480 ints/chunk, issue #111).
+        val encoded = RoutePayload.encodeSurroundingMap(
+            center, kept, radiusMeters = 800, transferId = 1,
+        )
+        assertTrue(
+            "chunks ${encoded.chunks.size}",
+            encoded.chunks.size <= 3,
+        )
+        assertTrue(encoded.roadPointCount <= 600)
+    }
+
+    @Test fun detailBandUsesLeftoverWhenWideBandIsSparse() {
+        val center = GeoPoint(35.7600, 139.8700)
+        // No wide roads at all: detail may use the whole budget,
+        // so near-zoom detail is not capped at its 400 share.
+        val detailOnly = (0 until 40).map {
+            zigzagRoad("residential", 35.7590, baseLon = 139.8650 + it * 0.0002)
+        }
+        val kept = OverpassRoads.simplifyRoadsLod(
+            detailOnly,
+            focusPoints = listOf(center),
+            detailRadiusMeters = OverpassRoads.SURROUNDING_DETAIL_RADIUS_METERS,
+        )
+        val total = kept.sumOf { it.points.size }
+        assertTrue("total $total", total > OverpassRoads.DETAIL_POINT_BUDGET)
+        assertTrue(total <= OverpassRoads.MAX_TOTAL_POINTS)
+    }
+
+    @Test fun routeCorridorDetailBandFollowsRouteLine() {
+        val route = listOf(GeoPoint(35.7600, 139.8700), GeoPoint(35.7700, 139.8700))
+        // Footway 100 m east of the route midpoint: detail band.
+        // Footway 450 m east: wide band, dropped as minor.
+        // Primary 450 m east: wide skeleton, kept.
+        fun eastRoad(highway: String, lonOffset: Double) = RoadWay(
+            highway,
+            (0..10).map { GeoPoint(35.7600 + it * 0.001, 139.8700 + lonOffset) },
+        )
+        val kept = OverpassRoads.simplifyRoadsLod(
+            listOf(
+                eastRoad("footway", 0.0011),
+                eastRoad("footway", 0.0050),
+                eastRoad("primary", 0.0050),
+            ),
+            focusPoints = route,
+            detailRadiusMeters = OverpassRoads.DETAIL_CORRIDOR_METERS,
+        )
+        assertEquals(listOf("footway", "primary"), kept.map { it.highway })
     }
 }

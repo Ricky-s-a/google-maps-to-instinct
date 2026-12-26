@@ -191,27 +191,46 @@ function testRecordingMenuItemsAndActions(logger as Test.Logger)
         as Boolean {
     // Recorder states: 0 idle, 1 recording, 2 paused,
     // 3 confirming. Actions: 0 none, 1 pan, 2 pause/resume,
-    // 3 lap, 4 finish. Pan stays reachable while recording.
+    // 3 lap, 4 finish, 5 data screen, 6 reverse. "Data" is
+    // first and preselected (issue #102); pan stays reachable
+    // while recording; "Reverse" (issue #115) sits before
+    // "Finish" and is on the idle menu too.
     var recording = RouteView.menuItems(1);
     var paused = RouteView.menuItems(2);
-    var ok = recording.size() == 4
-        && recording[0].equals("Pan")
-        && recording[1].equals("Pause")
-        && recording[2].equals("Lap")
-        && recording[3].equals("Finish")
-        && RouteView.menuAction(1, 0) == 1
-        && RouteView.menuAction(1, 1) == 2
-        && RouteView.menuAction(1, 2) == 3
-        && RouteView.menuAction(1, 3) == 4
-        && RouteView.menuAction(1, 4) == 0
-        && paused.size() == 3
-        && paused[1].equals("Resume")
-        && RouteView.menuAction(2, 0) == 1
-        && RouteView.menuAction(2, 1) == 2
-        && RouteView.menuAction(2, 2) == 4
-        && RouteView.menuAction(2, 3) == 0
-        // No menu while idle or confirming: Menu pans / is ignored.
-        && RouteView.menuItems(0).size() == 0
+    var idle = RouteView.menuItems(0);
+    var ok = recording.size() == 6
+        && recording[0].equals("Data")
+        && recording[1].equals("Pan")
+        && recording[2].equals("Pause")
+        && recording[3].equals("Lap")
+        && recording[4].equals("Reverse")
+        && recording[5].equals("Finish")
+        && RouteView.menuAction(1, 0) == 5
+        && RouteView.menuAction(1, 1) == 1
+        && RouteView.menuAction(1, 2) == 2
+        && RouteView.menuAction(1, 3) == 3
+        && RouteView.menuAction(1, 4) == 6
+        && RouteView.menuAction(1, 5) == 4
+        && RouteView.menuAction(1, 6) == 0
+        && paused.size() == 5
+        && paused[0].equals("Data")
+        && paused[2].equals("Resume")
+        && paused[3].equals("Reverse")
+        && RouteView.menuAction(2, 0) == 5
+        && RouteView.menuAction(2, 1) == 1
+        && RouteView.menuAction(2, 2) == 2
+        && RouteView.menuAction(2, 3) == 6
+        && RouteView.menuAction(2, 4) == 4
+        && RouteView.menuAction(2, 5) == 0
+        // Idle menu: Pan preselected, Reverse second; the data
+        // screen stays unreachable with No recording. No menu
+        // while confirming.
+        && idle.size() == 2
+        && idle[0].equals("Pan")
+        && idle[1].equals("Reverse")
+        && RouteView.menuAction(0, 0) == 1
+        && RouteView.menuAction(0, 1) == 6
+        && RouteView.menuAction(0, 2) == 0
         && RouteView.menuItems(3).size() == 0
         && RouteView.confirmItems().size() == 3
         && RouteView.confirmItems()[0].equals("Save")
@@ -222,65 +241,127 @@ function testRecordingMenuItemsAndActions(logger as Test.Logger)
 }
 
 (:test)
-function testRecordingIndicatorAndOverlayLayout(
-        logger as Test.Logger) as Boolean {
-    // Indicator box sits below the north badge (bottom edge
-    // y=51) and clear of the top-left chamfer and subdisplay.
-    var rec = RouteView.recIndicatorLayout();
-    var recOk = rec[0] >= 24 && rec[1] > 51
-        && rec[0] + rec[2] <= 110
-        && rec[1] + rec[3] <= 90
-        && rec[4] > rec[0] && rec[6] > rec[4];
+function testOverlayLayout(logger as Test.Logger) as Boolean {
     // Overlay box on the 176x176 display: edges inside the
-    // chamfered corners, four items fit above the box bottom.
+    // chamfered corners, six items (Reverse added, issue
+    // #115) fit above the box bottom. (The map has no REC
+    // indicator layout any more, issue #102.)
     var overlay = RouteView.overlayLayout(176, 176);
-    var lastItemBottom = overlay[5] + 3 * overlay[6] + overlay[6];
+    var lastItemBottom = overlay[5] + 5 * overlay[6] + overlay[6];
     var overlayOk = overlay[0] >= 32
         && overlay[0] + overlay[2] <= 144
-        && overlay[1] >= 26
-        && overlay[1] + overlay[3] <= 150
+        && overlay[1] + overlay[3] <= 160
         && lastItemBottom <= overlay[1] + overlay[3];
-    logger.debug("rec layout = " + rec + " overlay = " + overlay);
-    return recOk && overlayOk;
+    logger.debug("overlay = " + overlay);
+    return overlayOk;
 }
 
 (:test)
-function testBackOpensExitConfirmationWhenIdle(
+function testExitConfirmDefaultAndMove(
         logger as Test.Logger) as Boolean {
     var view = new RouteView();
-    // No session: Back opens the exit confirmation instead of
-    // exiting at once, defaulting to Cancel so Enter (SET)
-    // right after a stray Back stays in the app.
-    var opened = !view.isRecordingActive()
+    // Idle: Back opens the exit confirmation page (pushed by
+    // RouteDelegate) instead of exiting at once, and the view
+    // itself does not handle Back in that state.
+    var idleOpens = !view.isRecordingActive()
         && !view.isOverlayOpen()
-        && view.onBackButton()
-        && view.isExitConfirmOpen()
-        && view.isOverlayOpen()
-        && RouteView.exitConfirmItems().size() == 2
-        && RouteView.exitConfirmItems()[0].equals("Exit")
-        && RouteView.exitConfirmItems()[1].equals("Cancel")
-        && view.exitConfirmIndex()
-            == RouteView.exitConfirmDefaultIndex()
-        && RouteView.exitConfirmItems()[view.exitConfirmIndex()]
+        && view.shouldOpenExitConfirmation()
+        && !view.onBackButton();
+    // Default selection is Cancel, so Enter right after a
+    // stray Back stays in the app (issue #96).
+    var confirm = new ExitConfirmView();
+    var defaultCancel = ExitConfirmView.items().size() == 2
+        && ExitConfirmView.items()[0].equals("Exit")
+        && ExitConfirmView.items()[1].equals("Cancel")
+        && confirm.selectedIndex()
+            == ExitConfirmView.defaultIndex()
+        && ExitConfirmView.items()[confirm.selectedIndex()]
             .equals("Cancel");
-    // Selecting the default (Cancel) closes it and stays.
-    view.overlaySelect();
-    var cancelledBySelect = !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    // Reopen, move to Exit and back to Cancel (wrapping), then
-    // Back itself cancels the confirmation. Exit is never
-    // selected here: it would terminate the test runner.
-    view.onBackButton();
-    view.overlayMove(1);
-    var wrappedToExit = view.exitConfirmIndex() == 0;
-    view.overlayMove(-1);
-    var backToCancel = view.exitConfirmIndex()
-        == RouteView.exitConfirmDefaultIndex();
-    var cancelledByBack = view.onBackButton()
-        && !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    var ok = opened && cancelledBySelect && wrappedToExit
-        && backToCancel && cancelledByBack;
-    logger.debug("exit confirmation ok = " + ok);
+    // Down moves Cancel -> Exit, Down again wraps to Cancel,
+    // Up moves Cancel -> Exit and back (two items toggle).
+    confirm.move(1);
+    var downToExit = confirm.selectedIndex() == 0;
+    confirm.move(1);
+    var downWraps = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    confirm.move(-1);
+    var upToExit = confirm.selectedIndex() == 0;
+    confirm.move(-1);
+    var upBackToCancel = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    var ok = idleOpens && defaultCancel && downToExit
+        && downWraps && upToExit && upBackToCancel;
+    logger.debug("exit confirm selection ok = " + ok);
     return ok;
+}
+
+(:test)
+function testExitConfirmShouldExitGuard(
+        logger as Test.Logger) as Boolean {
+    // Enter exits only with Exit selected and no recording
+    // active. The default (Cancel) never exits, and a
+    // recording that started while the page was open (route
+    // received) blocks exit so the FIT session is not
+    // stranded. System.exit itself is never called here: it
+    // would terminate the test runner.
+    var exitIdle = ExitConfirmView.shouldExit(0, false);
+    var cancelIdle = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), false);
+    var exitRecording = !ExitConfirmView.shouldExit(0, true);
+    var cancelRecording = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), true);
+    var ok = exitIdle && cancelIdle && exitRecording
+        && cancelRecording;
+    logger.debug("exit confirm guard ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testGpsHeadingFreshness(logger as Test.Logger) as Boolean {
+    // Walking: fresh GPS heading wins over compass. After the GPS
+    // reading ages out, the compass may take over again.
+    var walking = RouteView.headingSource(
+        1.2, RouteView.isFreshReading(10000, 9000, 5000), true) == 1;
+    var stale = RouteView.headingSource(
+        1.2, RouteView.isFreshReading(16000, 9000, 5000), true) == 2;
+    var missing = !RouteView.isFreshReading(10000, null, 5000);
+    logger.debug("gps heading freshness walking=" + walking
+                 + " stale=" + stale);
+    return walking && stale && missing;
+}
+
+(:test)
+function testInitialStateHasNoRoute(logger as Test.Logger) as Boolean {
+    // Issue #107: no sample route at startup.
+    var view = new RouteView();
+    logger.debug("hasData=" + view.hasData());
+    return !view.hasData() && !view.hasRoute();
+}
+
+(:test)
+function testMapStatus(logger as Test.Logger) as Boolean {
+    var noData = RouteView.mapStatus(false, false, null, 400, 0) == 3;
+    var route = RouteView.mapStatus(true, true, 9999.0, 400, 9999999) == 0;
+    var fresh = RouteView.mapStatus(true, false, 100.0, 400, 60000) == 0;
+    var out = RouteView.mapStatus(true, false, 401.0, 400, 60000) == 1;
+    var old = RouteView.mapStatus(true, false, 100.0, 400, 900001) == 2;
+    // Out-of-coverage wins over age: it is the actionable state.
+    var outOld = RouteView.mapStatus(true, false, 900.0, 400, 9999999) == 1;
+    logger.debug("map status ok");
+    return noData && route && fresh && out && old && outOld;
+}
+
+(:test)
+function testSurroundingMapViewState(logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    var data = RouteData.fromStream(
+        [0, 1, 2, 400, 35763800, 139869800, 2, -100, 0, 100, 0]);
+    if (data == null) {
+        return false;
+    }
+    view.setRouteData(data as RouteData);
+    // GPS in map mode must not trigger turn/off-route state.
+    view.onGpsMeters(500.0, 500.0, 1000);
+    logger.debug("map view hasRoute=" + view.hasRoute());
+    return view.hasData() && !view.hasRoute() && !view.isOffRoute();
 }
