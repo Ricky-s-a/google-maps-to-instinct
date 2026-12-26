@@ -7,6 +7,10 @@ the activity while navigating.
 
 ## Status
 
+- Material 3 entry screen (issue #123): launching the app shows
+  cards for place search, surrounding map, GPX follow and settings
+  with large pill buttons, following the system light/dark theme.
+  The share flow below is unchanged and adds its dialogs on top.
 - Share intent receiver (`ACTION_SEND`, text/plain): implemented
 - Activity picker (issue #23): on share, choose Walk (default) /
   Run / Trail run / Hike / Mountaineering / Cycling / Motorbike /
@@ -25,7 +29,8 @@ the activity while navigating.
   them (no waypoint markers / arrival detection, no protocol
   change). A name-only stop fails closed instead of being dropped
   or guessed; confirmed name resolution is issue #58.
-- GPX import (issue #106): "Open GPX file" button, plus VIEW /
+- GPX import (issue #106): the "GPXファイルを開く" button on the
+  entry card, plus VIEW /
   SEND intent filters for `application/gpx+xml` (and XML types),
   so a GPX exported from a trail/route app can be opened or
   shared straight into this app. Track points win over route
