@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -464,6 +465,98 @@ class MainActivityRobolectricTest {
                     statusText(activity),
                     statusText(activity).contains("nothing was sent"),
                 )
+            }
+        }
+    }
+
+
+    private fun gpxIntent(gpx: String): Intent {
+        val uri = Uri.parse("content://synthetic/route.gpx")
+        org.robolectric.Shadows.shadowOf(
+            RuntimeEnvironment.getApplication().contentResolver,
+        ).registerInputStream(
+            uri,
+            java.io.ByteArrayInputStream(gpx.toByteArray(Charsets.UTF_8)),
+        )
+        return Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            action = Intent.ACTION_VIEW
+            setDataAndType(uri, "application/gpx+xml")
+        }
+    }
+
+    private fun waitForStatus(
+        activity: MainActivity,
+        needle: String,
+    ): String {
+        var waitedMs = 0
+        var status = statusText(activity)
+        while (!status.contains(needle) && waitedMs < 5_000) {
+            Thread.sleep(50)
+            idle()
+            waitedMs += 50
+            status = statusText(activity)
+        }
+        return status
+    }
+
+    @Test
+    fun launchShowsOpenGpxButton() {
+        ActivityScenario.launch<MainActivity>(
+            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Open GPX file"),
+                )
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("open a GPX file"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun validGpxViewIntentShowsSummaryAndPickerWithoutPermission() {
+        // No location permission granted: GPX import must not
+        // need it, the route start is in the file (#106).
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="35.0000" lon="139.0000"/>
+              <trkpt lat="35.0050" lon="139.0040"/>
+              <trkpt lat="35.0100" lon="139.0100"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        ActivityScenario.launch<MainActivity>(gpxIntent(gpx)).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "Synthetic Trail")
+                assertTrue(status, status.contains("3 points"))
+                assertTrue(status, status.contains("Choose the activity"))
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                clickDialogButton(dialog, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun invalidGpxShowsReasonAndSendsNothing() {
+        ActivityScenario.launch<MainActivity>(
+            gpxIntent("<html>not a route</html>"),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "not GPX")
+                assertTrue(status, status.contains("Nothing was sent"))
+                assertTrue(latestDialog()?.isShowing != true)
             }
         }
     }
