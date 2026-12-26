@@ -230,4 +230,168 @@ class DestinationExtractorTest {
         assertEquals(skytree, route?.destination)
         assertEquals(emptyList<GeoPoint>(), route?.intermediates)
     }
+
+    // --- Name-only shares (issue #58) ---
+    // extractNameQuery only yields the search string; a candidate
+    // must still be confirmed before anything is routed or sent.
+
+    @Test fun nameQueryFromPlaceSegmentIgnoresViewport() {
+        val text = "https://www.google.com/maps/place/Example+Station/" +
+            "@35.681236,139.767125,17z"
+        assertNull(DestinationExtractor.extract(text))
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery(text),
+        )
+    }
+
+    @Test fun nameQueryFromSearchSegmentAndQueryParam() {
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/search/Example+Station/" +
+                    "@35.695,139.780,14z",
+            ),
+        )
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/search/?api=1" +
+                    "&query=Example+Station",
+            ),
+        )
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/@35.681236,139.767125,17z" +
+                    "?q=Example+Station",
+            ),
+        )
+    }
+
+    @Test fun nameQueryFromSingleDirectionsDestination() {
+        // Named origin is ignored; only the destination is searched.
+        assertEquals(
+            "Example Skytree",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/Example+Station/" +
+                    "Example+Skytree/@35.695,139.780,14z",
+            ),
+        )
+        assertEquals(
+            "Example Skytree",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir//Example+Skytree",
+            ),
+        )
+        assertEquals(
+            "Example Skytree",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/?api=1" +
+                    "&origin=35.681236,139.767125" +
+                    "&destination=Example+Skytree",
+            ),
+        )
+    }
+
+    @Test fun nameQueryFromBareSharedText() {
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery("Example Station"),
+        )
+        // Name plus address lines collapse into one query.
+        assertEquals(
+            "Example Shop 1 Example Town",
+            DestinationExtractor.extractNameQuery(
+                "Example Shop\n1 Example Town",
+            ),
+        )
+    }
+
+    @Test fun nameQueryKeepsPlusCodePlus() {
+        assertEquals(
+            "8Q7XMP2M+2F",
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/place/8Q7XMP2M%2B2F",
+            ),
+        )
+    }
+
+    @Test fun nameQueryRejectsCoordinateShares() {
+        // Coordinate shares need no name resolution and must keep
+        // going straight to the picker.
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/place/35.681236,139.767125",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/@35.681236,139.767125,17z",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery("35.681236, 139.767125"),
+        )
+    }
+
+    @Test fun nameQueryRejectsMultiStopNameStops() {
+        // Named intermediates / a named destination after a stop
+        // stay fail-closed: each stop must be a coordinate pin.
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/35.681236,139.767125/" +
+                    "Example+Station/35.710063,139.810700",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/35.681236,139.767125/" +
+                    "35.714167,139.777222/Example+Skytree",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/?api=1" +
+                    "&waypoints=Example+Station" +
+                    "&destination=Example+Skytree",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/?api=1" +
+                    "&daddr=Example+Station+to:Example+Skytree",
+            ),
+        )
+    }
+
+    @Test fun nameQueryRejectsAmbiguousOrForeignShares() {
+        // Origin only: no destination to search for.
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/dir/?api=1" +
+                    "&origin=Example+Station",
+            ),
+        )
+        // Short link: resolve first, do not guess from around it.
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "Example Station https://maps.app.goo.gl/abc123XYZ",
+            ),
+        )
+        // Non-Google host and two different destinations.
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://example.com/maps/place/Example+Station",
+            ),
+        )
+        assertNull(
+            DestinationExtractor.extractNameQuery(
+                "https://www.google.com/maps/place/Example+Station " +
+                    "https://www.google.com/maps/place/Other+Station",
+            ),
+        )
+        assertNull(DestinationExtractor.extractNameQuery(""))
+        assertNull(DestinationExtractor.extractNameQuery("   "))
+    }
 }

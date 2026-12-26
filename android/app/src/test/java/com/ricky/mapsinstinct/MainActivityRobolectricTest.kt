@@ -476,6 +476,183 @@ class MainActivityRobolectricTest {
     }
 
 
+    private fun nameShareIntent(placesJson: String): Intent =
+        Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            action = Intent.ACTION_SEND
+            type = "text/plain"
+            // Name-only place share (#58): no coordinate anywhere,
+            // only a viewport that must not be used as destination.
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "https://www.google.com/maps/place/Example+Station/" +
+                    "@35.695,139.780,14z",
+            )
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 35.681236)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", 139.767125)
+            putExtra("com.ricky.mapsinstinct.mock.PLACES_JSON", placesJson)
+        }
+
+    private fun awaitDialog(): AlertDialog? {
+        var dialog = latestDialog()
+        var waitedMs = 0
+        while ((dialog == null || !dialog.isShowing) && waitedMs < 5_000) {
+            Thread.sleep(50)
+            idle()
+            waitedMs += 50
+            dialog = latestDialog()
+        }
+        return dialog
+    }
+
+    @Test
+    fun nameOnlyShareConfirmsCandidateBeforePicker() {
+        // Synthetic Places fixture (#58): two same-named stations,
+        // so the user must tell them apart by address/distance.
+        val placesJson = """
+            {"places": [
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "1 Example Town, Tokyo",
+               "location": {"latitude": 35.714167,
+                            "longitude": 139.777222}},
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "9 Other Town, Osaka",
+               "location": {"latitude": 34.702485,
+                            "longitude": 135.495951}}
+            ]}
+        """.trimIndent()
+        ActivityScenario.launch<MainActivity>(
+            nameShareIntent(placesJson),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                // No activity picker yet: candidates come first and
+                // nothing is routed or sent before confirmation.
+                val dialog = awaitDialog()
+                assertNotNull("candidate dialog not shown", dialog)
+                val candidateTexts =
+                    dialogTexts(dialog!!).joinToString("\n")
+                assertTrue(candidateTexts, candidateTexts.contains("Example Town"))
+                assertTrue(candidateTexts, candidateTexts.contains("Other Town"))
+                assertTrue(candidateTexts, candidateTexts.contains("km away"))
+                val list = dialog.listView
+                assertNotNull("candidate list not found", list)
+                list.performItemClick(
+                    list.getChildAt(0) ?: list, 0,
+                    list.getItemIdAtPosition(0),
+                )
+                idle()
+                val confirm = latestDialog()
+                assertNotNull("confirmation dialog not shown", confirm)
+                val confirmTexts = dialogTexts(confirm!!).joinToString("\n")
+                assertTrue(confirmTexts, confirmTexts.contains("Example Station"))
+                assertTrue(confirmTexts, confirmTexts.contains("Example Town"))
+                assertTrue(confirmTexts, confirmTexts.contains("35.714167"))
+                // Screenshot evidence of the confirmation dialog,
+                // rendered the same way as the picker screenshot.
+                val decor = confirm.window!!.decorView
+                val width = 1080
+                val height = 1600
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(
+                        width, View.MeasureSpec.EXACTLY,
+                    ),
+                    View.MeasureSpec.makeMeasureSpec(
+                        height, View.MeasureSpec.EXACTLY,
+                    ),
+                )
+                decor.layout(0, 0, width, height)
+                val bitmap = Bitmap.createBitmap(
+                    width, height, Bitmap.Config.ARGB_8888,
+                )
+                decor.draw(Canvas(bitmap))
+                val colours = HashSet<Int>()
+                var y = 0
+                while (y < height) {
+                    var x = 0
+                    while (x < width) {
+                        colours.add(bitmap.getPixel(x, y))
+                        x += 16
+                    }
+                    y += 16
+                }
+                assertTrue("screenshot looks blank: $colours", colours.size > 4)
+                val outDir = File("build/robolectric-screenshots")
+                    .apply { mkdirs() }
+                val outFile = File(outDir, "name-share-confirmation.png")
+                FileOutputStream(outFile).use { stream ->
+                    assertTrue(
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream),
+                    )
+                }
+                assertTrue(outFile.absolutePath, outFile.length() > 1_000)
+                // Only after confirmation does the activity picker
+                // appear; cancelling it still sends nothing.
+                clickDialogButton(confirm, "Use this place")
+                val picker = latestDialog()
+                assertNotNull("activity picker not shown", picker)
+                val pickerList = picker!!.listView
+                val pickerLabels = (0 until pickerList.adapter.count).map {
+                    pickerList.adapter.getItem(it).toString()
+                }
+                assertTrue(pickerLabels.toString(), pickerLabels.contains("Walk"))
+                clickDialogButton(picker, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun nameOnlyShareWithNoCandidatesSendsNothing() {
+        ActivityScenario.launch<MainActivity>(
+            nameShareIntent("""{"places": []}"""),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                var waitedMs = 0
+                while (!statusText(activity).contains("No places found") &&
+                    waitedMs < 5_000
+                ) {
+                    Thread.sleep(50)
+                    idle()
+                    waitedMs += 50
+                }
+                val status = statusText(activity)
+                assertTrue(status, status.contains("No places found"))
+                assertTrue(status, status.contains("Nothing was sent"))
+                assertTrue(status, status.contains("Share the place again"))
+                val dialog = latestDialog()
+                assertTrue(
+                    "no picker/candidate dialog expected",
+                    dialog == null || !dialog.isShowing,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun multiStopNameShareGuidesReshareWithoutPicker() {
+        grantPreciseLocation()
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "Example+Station/35.710063,139.810700"
+        ActivityScenario.launch<MainActivity>(shareIntent(text)).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = statusText(activity)
+                assertTrue(status, status.contains("Nothing was sent"))
+                assertTrue(status, status.contains("coordinate pin"))
+                val dialog = latestDialog()
+                assertTrue(
+                    "no picker expected for an ambiguous share",
+                    dialog == null || !dialog.isShowing,
+                )
+            }
+        }
+    }
+
     private fun gpxIntent(gpx: String): Intent {
         val uri = Uri.parse("content://synthetic/route.gpx")
         org.robolectric.Shadows.shadowOf(

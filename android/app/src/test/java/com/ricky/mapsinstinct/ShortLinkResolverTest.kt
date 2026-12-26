@@ -106,4 +106,66 @@ class ShortLinkResolverTest {
             route?.intermediates,
         )
     }
+
+    @Test fun resolveFinalUrlFollowsChainToNameOnlyUrl() {
+        // A short link whose final URL is name-only (#58): the
+        // caller extracts the name from the final URL and resolves
+        // it through a confirmed candidate search.
+        val fetch = redirects(
+            mapOf(
+                "https://maps.app.goo.gl/abc123" to
+                    "https://www.google.com/maps?link=abc123",
+                "https://www.google.com/maps?link=abc123" to
+                    "https://www.google.com/maps/search/?api=1" +
+                    "&query=Example+Station",
+            )
+        )
+        val finalUrl = ShortLinkResolver.resolveFinalUrl(
+            "https://maps.app.goo.gl/abc123", fetch,
+        )
+        assertEquals(
+            "https://www.google.com/maps/search/?api=1" +
+                "&query=Example+Station",
+            finalUrl,
+        )
+        assertEquals(
+            "Example Station",
+            DestinationExtractor.extractNameQuery(finalUrl!!),
+        )
+    }
+
+    @Test fun resolveFinalUrlStopsOnCycleAndBound() {
+        val cycle = redirects(
+            mapOf(
+                "https://maps.app.goo.gl/abc123" to "https://example.com/loop",
+                "https://example.com/loop" to "https://maps.app.goo.gl/abc123",
+            )
+        )
+        assertNull(
+            ShortLinkResolver.resolveFinalUrl(
+                "https://maps.app.goo.gl/abc123", cycle,
+            ),
+        )
+        var fetchCount = 0
+        val endless: (String) -> String? = { url ->
+            fetchCount++
+            "$url/next"
+        }
+        assertNull(
+            ShortLinkResolver.resolveFinalUrl(
+                "https://maps.app.goo.gl/abc123", endless,
+            ),
+        )
+        // One fetch past the bound proves the chain kept going.
+        assertEquals(ShortLinkResolver.MAX_REDIRECTS + 1, fetchCount)
+    }
+
+    @Test fun resolveFinalUrlReturnsStartWhenNoRedirect() {
+        assertEquals(
+            "https://maps.app.goo.gl/abc123",
+            ShortLinkResolver.resolveFinalUrl(
+                "https://maps.app.goo.gl/abc123",
+            ) { null },
+        )
+    }
 }
