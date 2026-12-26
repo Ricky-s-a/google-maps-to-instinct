@@ -232,10 +232,14 @@ cmd_share() {
         com.ricky.mapsinstinct android.permission.ACCESS_FINE_LOCATION || true
     "$(adb_bin)" -s "emulator-$PORT" shell pm grant \
         com.ricky.mapsinstinct android.permission.ACCESS_COARSE_LOCATION || true
+    # adb joins shell arguments with spaces, so the extra value
+    # must be single-quoted for the device shell or a value with
+    # spaces is split apart there.
+    local quoted_text="'${text//\'/\'\\\'\'}'"
     "$(adb_bin)" -s "emulator-$PORT" shell am start \
         -a android.intent.action.SEND \
         -t text/plain \
-        --es android.intent.extra.TEXT "$text" \
+        --es android.intent.extra.TEXT "$quoted_text" \
         -n com.ricky.mapsinstinct/.MainActivity
 }
 

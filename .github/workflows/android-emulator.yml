@@ -185,9 +185,12 @@ jobs:
             android.permission.ACCESS_FINE_LOCATION
           adb_shell pm grant com.ricky.mapsinstinct \
             android.permission.ACCESS_COARSE_LOCATION
+          # The extra value needs device-shell quoting: adb joins
+          # its arguments with spaces, so an unquoted value with
+          # spaces is split by the device shell.
           adb_shell am start -a android.intent.action.SEND -t text/plain \
             --es android.intent.extra.TEXT \
-            "Tokyo Station https://www.google.com/maps/place/Tokyo/@35.68,139.76,17z/data=!3d35.681236!4d139.767125" \
+            "'Tokyo Station https://www.google.com/maps/place/Tokyo/@35.68,139.76,17z/data=!3d35.681236!4d139.767125'" \
             -n com.ricky.mapsinstinct/.MainActivity >/dev/null
           sleep 2
           "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
