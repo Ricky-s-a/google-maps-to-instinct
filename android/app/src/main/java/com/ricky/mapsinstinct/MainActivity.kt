@@ -35,8 +35,8 @@ class MainActivity : Activity() {
     // field initialization, so applicationContext is unavailable.
     private lateinit var sender: ConnectIqGarminRouteSender
 
-    /** Incremented per share so stale background work cannot send. */
-    @Volatile private var processingGeneration = 0
+    /** Latest-share gate so stale background work cannot send (#59). */
+    private val shareGate = ShareGenerationGate()
 
     /** Shared text waiting for the location-permission result, if any. */
     private var pendingSharedText: String? = null
@@ -112,8 +112,10 @@ class MainActivity : Activity() {
 
     private fun handleIntent(intent: Intent?) {
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
-        // A new share supersedes any picker or processing still open
-        // for the previous one.
+        // A new share supersedes any picker, processing, or sending
+        // still open for the previous one. Invalidate first so an old
+        // background thread cannot start a send after this point.
+        stopPreviousShare()
         activityPicker?.dismiss()
         activityPicker = null
         permissionDialog?.dismiss()
@@ -250,8 +252,14 @@ class MainActivity : Activity() {
     }
 
     private fun cancelPendingShare() {
+        stopPreviousShare()
         pendingSharedText = null
         status.text = "Cancelled; nothing was sent to the watch."
+    }
+
+    private fun stopPreviousShare() {
+        shareGate.invalidate()
+        if (::sender.isInitialized) sender.cancel()
     }
 
     private fun openAppSettings() {
@@ -264,7 +272,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        processingGeneration += 1
+        shareGate.invalidate()
         activityPicker?.dismiss()
         activityPicker = null
         permissionDialog?.dismiss()
@@ -297,10 +305,12 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
+                stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
             .setOnCancelListener {
                 activityPicker = null
+                stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
             .show()
@@ -323,7 +333,7 @@ class MainActivity : Activity() {
     }
 
     private fun startProcessing(shared: String, activityType: ActivityType) {
-        val generation = ++processingGeneration
+        val generation = shareGate.next()
         val shareStartedAtMs = SystemClock.elapsedRealtime()
         status.text = "Resolving destination..."
         thread {
@@ -353,7 +363,7 @@ class MainActivity : Activity() {
                     ALREADY_ARRIVED_MAX_METERS
                 ) {
                     runOnUiThread {
-                        if (generation == processingGeneration) {
+                        if (shareGate.isCurrent(generation)) {
                             status.text =
                                 "You are already at the destination; " +
                                     "nothing was sent to the watch."
@@ -375,7 +385,7 @@ class MainActivity : Activity() {
                     route.distanceMeters <= ALREADY_ARRIVED_MAX_METERS
                 ) {
                     runOnUiThread {
-                        if (generation == processingGeneration) {
+                        if (shareGate.isCurrent(generation)) {
                             status.text =
                                 "You are already at the destination; " +
                                     "nothing was sent to the watch."
@@ -386,9 +396,9 @@ class MainActivity : Activity() {
                 val routeMs =
                     SystemClock.elapsedRealtime() - routeStartedAtMs
                 val simplified = PolylineSimplifier.simplify(route.points)
-                if (generation != processingGeneration) return@thread
+                if (!shareGate.isCurrent(generation)) return@thread
                 runOnUiThread {
-                    if (generation == processingGeneration) {
+                    if (shareGate.isCurrent(generation)) {
                         status.text = "Fetching surrounding roads..."
                     }
                 }
@@ -410,13 +420,13 @@ class MainActivity : Activity() {
                     PhaseTiming(roadsLabel, roadResult.elapsedMs),
                 )
                 runOnUiThread {
-                    if (generation == processingGeneration) {
+                    if (shareGate.isCurrent(generation)) {
                         sender.send(
                             route, simplified, roadResult.roads,
                             roadResult.failureReason, activityType,
                             priorTimings, shareStartedAtMs,
                         ) { message ->
-                            if (generation == processingGeneration) {
+                            if (shareGate.isCurrent(generation)) {
                                 status.text = message
                             }
                         }
@@ -424,7 +434,7 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    if (generation == processingGeneration) {
+                    if (shareGate.isCurrent(generation)) {
                         status.text = "Error: ${e.message}"
                     }
                 }
