@@ -53,6 +53,8 @@ dependencies {
     // documented form; the AAR declares no transitive runtime
     // dependencies (verified via the debugRuntimeClasspath report).
     implementation("com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar")
+    // FileProvider for handing the GPX course to Garmin Connect (issue #50).
+    implementation("androidx.core:core:1.13.1")
     // Material 3 components (cards, pill buttons, dialogs, DayNight
     // theme) for the entry screen (issue #123). 1.12.0 is the stable
     // line matching compileSdk 35 / AGP 8.7; it brings AppCompat and

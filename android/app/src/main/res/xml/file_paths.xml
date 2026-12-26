@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GPX courses generated for the Garmin Connect hand-off (issue #50)
+     live in cacheDir/courses and are shared via FileProvider. -->
+<paths>
+    <cache-path name="courses" path="courses/" />
+</paths>
