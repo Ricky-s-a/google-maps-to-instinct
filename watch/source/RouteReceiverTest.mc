@@ -431,3 +431,43 @@ function testInvalidChunkDoesNotDestroyTransfer(
     return survivedOk && collector.routes.size() == 1
         && ackEquals(collector.lastAck(), 62, 1, 2, 1);
 }
+
+(:test)
+function testSurroundingMapReceived(logger as Test.Logger) as Boolean {
+    // Route-less stream (issue #107): 0 route points, 2 roads,
+    // distance field = 400 m coverage radius. Even with an
+    // activity code in the header, no recording may start.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute));
+    var stream = [0, 2, 4, 400, 35763800, 139869800,
+                  2, 2,
+                  -100, -100, 100, -100,
+                  -100, 100, 100, 100];
+    receiver.handleMessage(chunkOfV2(stream, 77, 0, 1));
+    logger.debug("map routes=" + collector.routes.size());
+    if (collector.routes.size() != 1) {
+        return false;
+    }
+    var data = collector.routes[0];
+    return !data.hasRoute()
+        && data.mapRadiusMeters() == 400
+        && data.roadCount == 2
+        && data.activityCode == 0
+        && ackEqualsVersion(collector.lastAck(), 2, 77, 0, 1, 1);
+}
+
+(:test)
+function testEmptySurroundingMapAndInvalidRouteCounts(
+        logger as Test.Logger) as Boolean {
+    // Empty map (fetch-failure clear) is valid; 1 route point
+    // and a truncated stream are not.
+    var empty = RouteData.fromStream(
+        [0, 0, 0, 400, 35763800, 139869800]);
+    var onePoint = RouteData.fromStream(
+        [1, 0, 0, 0, 35763800, 139869800, 0, 0]);
+    var truncated = RouteData.fromStream([0, 1, 2, 400, 35763800]);
+    logger.debug("empty map ok = " + (empty != null));
+    return empty != null && !(empty as RouteData).hasRoute()
+        && onePoint == null && truncated == null;
+}

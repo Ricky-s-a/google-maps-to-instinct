@@ -218,7 +218,10 @@ class RouteReceiver {
         _completedTransferId = transferId;
         _completedTotalChunks = totalChunks;
         _completedVersion = version;
-        routeData.activityCode = receivedActivityCode;
+        // A surrounding map (issue #107) never starts a
+        // recording, whatever the header carried.
+        routeData.activityCode = routeData.hasRoute()
+            ? receivedActivityCode : 0;
         _routeMethod.invoke(routeData);
         acknowledge(version, transferId, chunkIndex, totalChunks, 1);
     }
