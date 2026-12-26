@@ -46,6 +46,14 @@ class RouteData {
     // ActivityRecorder CODE_* value from the chunk header, 0 for
     // no recording. Not part of the stream itself.
     var activityCode as Number = 0;
+    // Wall-clock time the phone sent this route, epoch
+    // seconds, 0 when unknown (old phone app; issue #64).
+    // Not part of the stream itself.
+    var sentAtEpochSec as Number = 0;
+    // Transfer id this route arrived with, 0 when unknown
+    // (restored routes keep theirs; issue #64 binds the
+    // sent-time message to it).
+    var transferId as Number = 0;
     // Protocol version of the stream (4 = layer kinds present).
     var version as Number = 3;
     // Stream index of the first route XY pair / first road XY pair.
@@ -217,6 +225,8 @@ class RouteData {
         var result = new RouteData(out);
         result.setVersion(version);
         result.activityCode = activityCode;
+        result.sentAtEpochSec = sentAtEpochSec;
+        result.transferId = transferId;
         return result;
     }
 

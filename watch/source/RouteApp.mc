@@ -8,6 +8,13 @@ import Toybox.WatchUi;
 // IQ phone-app message channel. Messages queued while the app is
 // not running are delivered when it opens, so sharing a destination
 // before opening Maps Route on the watch still works.
+//
+// The last received route and any active recording are
+// persisted (RouteStore, issue #70) and restored here at
+// launch, before phone messages are registered, so a queued
+// fresh route still replaces the restored one. Restoring
+// never auto-starts a recording; only a recording that was
+// actually active at exit is adopted again.
 class RouteApp extends Application.AppBase {
     private var _view as RouteView;
     private var _receiver as RouteReceiver;
@@ -21,6 +28,7 @@ class RouteApp extends Application.AppBase {
                                       method(:onRerouteKey));
         _courseImporter = new CourseImporter(method(:onCourseStatus));
         _view.setCourseStartMethod(method(:onCourseStart));
+        _view.restorePersistedState();
         if (Communications has :registerForPhoneAppMessages) {
             Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
         }
@@ -28,6 +36,13 @@ class RouteApp extends Application.AppBase {
 
     function getInitialView() as [Views] or [Views, InputDelegates] {
         return [_view, new RouteDelegate(_view)];
+    }
+
+    // Flush the held route and recording snapshot on exit
+    // (issue #70). Both are also persisted at every change,
+    // so an abrupt kill between changes loses neither.
+    function onStop(state as Dictionary?) as Void {
+        _view.persistState();
     }
 
     function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {

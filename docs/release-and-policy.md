@@ -60,22 +60,24 @@ permission to reuse the code.
       Connect IQ Store (#27)
 - [ ] Decide signing-key custody and update procedure (#27)
 - [ ] Show matching Android/watch version and commit on device (#67)
-- [ ] Decide whether a received route persists across app restart,
-      and its expiry if it does (#70)
+- [x] Decide whether a received route persists across app restart,
+      and its expiry if it does (#70): it persists, 30-minute
+      freshness window, restoration never auto-starts recording
 - [ ] Complete real-device checks for transfer, recording save,
       sync, and native-course start (#49, #61, #72)
 
 ## Route persistence decision (#70)
 
-Current behavior: the received route is kept in memory only.
-Reopening the watch app shows the sample route until the phone sends
-a new route, and no recording auto-starts from a stale route.
-
-Before changing this, decide:
-
-- whether persistence is still needed if plan B native courses
-  become the primary flow;
-- maximum route age for restoration;
-- whether restoration may ever auto-start recording (current
-  recommendation: no);
-- storage failure behavior and how it is shown to the user.
+Decided and implemented in #70: the received route (or
+surrounding map) persists in Application Storage and is
+restored on launch. Restoration never auto-starts a
+recording; a route older than 30 minutes shows OLD ROUTE and
+its activity can only be started manually from the route
+menu. A recording active at exit is adopted again from its
+snapshot (finish confirmation comes back as paused) and can
+be resumed or saved/discarded. Storage/recovery failures
+show NOT SAVED / NOT RESTORED instead of failing silently.
+The reroute API key stays memory-only, so a restored route
+cannot auto-reroute until a fresh share. Real-device
+confirmation of FIT-session survival and Storage behavior
+is still open.

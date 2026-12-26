@@ -29,11 +29,13 @@ the protocol version 3 chunk header. When the route arrives and
 validates, `source/ActivityRecorder.mc` starts a FIT session of
 that type in this app (heart-rate sensor enabled first, GPS
 already continuous), so the activity syncs to Garmin Connect
-while the map keeps showing. A filled-circle REC indicator
-(hollow PAUSE when paused) sits top-left below the north badge.
-While recording, holding Menu opens a menu (Pan / Pause or
-Resume / Lap / Finish; Up/Down move, Enter selects, Back
-closes) instead of entering pan directly, and Back opens the
+while the map keeps showing. The map itself shows no REC,
+PAUSE or elapsed time (ADR-0004); those live on the activity
+data screen reached from the recording menu.
+While recording, holding Menu opens a menu (Data / Pan / Pause
+or Resume / Lap / Reverse / Finish; Up/Down move, Enter
+selects, Back closes) instead of entering pan directly, and
+Back opens the
 Save / Discard / Cancel confirmation instead of exiting, so a
 stray press cannot lose the activity. With no recording active,
 Back likewise opens an Exit / Cancel confirmation defaulting
@@ -53,9 +55,28 @@ for acknowledgements, issues #24/#47, and this receiver buffers
 out-of-order chunks), `source/RouteData.mc` validates and
 holds it, and the view swaps it in. Messages queued while the app
 is not running are delivered when it opens. Until the first route
-arrives, a built-in sample route near Kanamachi is shown. The
-received route is kept in memory only; reopening the app shows the
-sample again until the phone sends a new route.
+arrives, a "no route" prompt is shown (issue #107).
+
+Persistence (issue #70): the received route (or surrounding
+map), including a reversed or rerouted form, is stored in
+Application Storage (`source/RouteStore.mc`, chunked across
+keys under the 8 KB per-value limit, two alternating slots
+with a checksum) and restored on the next launch. Restoring
+never auto-starts a recording. A route older than 30 minutes
+from its receive time shows an OLD ROUTE banner; its activity
+type, when it has one, can still be started deliberately from
+the route menu (Menu, then Start). A recording that was
+active when the app exited is adopted again from its
+persisted snapshot (a finish confirmation open at exit comes
+back as paused), so it can be resumed or saved/discarded
+instead of being stranded; the snapshot clears only after a
+successful save/discard. Storage or recovery failures show a
+NOT SAVED / NOT RESTORED banner instead of failing silently.
+The reroute API key is never persisted (memory only,
+issue #119), so a restored route cannot auto-reroute until
+the phone shares again. Whether the FIT session and Storage
+behave this way on a real watch still needs a device check;
+the simulator only proves the logic.
 
 The top-right circular subdisplay (62x62) shows distances along the
 route: a bent arrow pointing the way the next turn goes (straight
