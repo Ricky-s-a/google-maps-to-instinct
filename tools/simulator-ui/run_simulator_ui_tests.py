@@ -722,6 +722,14 @@ class Runner:
         self.assert_changed("Down switches to ETA page",
                             "21-activity-data-page2",
                             "21b-activity-data-page3-eta")
+        # Page 4 (issue #133): TIME OF DAY clock face with
+        # GPS status in the subwindow.
+        self.key("Down")
+        self.capture("21c-activity-data-page4-clock")
+        self.assert_changed("Down switches to clock page",
+                            "21b-activity-data-page3-eta",
+                            "21c-activity-data-page4-clock")
+        self.key("Up")              # page 3 again
         self.key("Up")              # page 2 again
         self.key("Up")              # back to page 1
         self.capture("22-activity-data-page1-back")
