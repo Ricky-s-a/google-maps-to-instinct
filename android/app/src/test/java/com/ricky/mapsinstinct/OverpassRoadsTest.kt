@@ -426,4 +426,27 @@ class OverpassRoadsTest {
             OverpassRoads.DEFAULT_ENDPOINTS,
         )
     }
+
+    @Test fun surroundingMapQueryIncludesTrailsInOneBox() {
+        var capturedQuery: String? = null
+        val result = OverpassRoads(
+            endpoints = listOf("https://overpass.example/api"),
+            queryPoster = { _, query, _ ->
+                capturedQuery = query
+                oneRoadJson
+            },
+        ).fetchSurroundingRoadsResult(GeoPoint(35.7638, 139.8698))
+        assertEquals(null, result.failureReason)
+        assertEquals(1, result.roads.size)
+        val query = capturedQuery!!
+        // One box term only, trails included, service excluded.
+        assertEquals(2, query.split("way[").size)
+        assertTrue(query, query.contains("path"))
+        assertTrue(query, query.contains("track"))
+        assertTrue(query, query.contains("steps"))
+        assertFalse(query.contains("service"))
+        // 400 m half-side: south is about 0.003593 degrees below.
+        assertTrue(query, query.contains("35.7602"))
+    }
+
 }

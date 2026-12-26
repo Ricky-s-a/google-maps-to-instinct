@@ -57,6 +57,9 @@ class MainActivity : Activity() {
     /** Shared text waiting for the location-permission result, if any. */
     private var pendingSharedText: String? = null
 
+    /** Surrounding-map send waiting for location permission (#107). */
+    private var pendingSurroundingMap = false
+
     /** Share currently in the activity picker, for recreation (#60). */
     private var pickerSharedText: String? = null
 
@@ -81,6 +84,7 @@ class MainActivity : Activity() {
         status = TextView(this).apply {
             textSize = 18f
             text = "Maps to Instinct ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})"
+            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, 0)
         }
         // Minimal in-app place search entry (issue #105): a query
         // field plus button under the status text. The full entry
@@ -113,9 +117,24 @@ class MainActivity : Activity() {
             )
             addView(searchButton)
         }
-        val root = LinearLayout(this).apply {
+        // Surrounding-map entry point (issue #107): like the
+        // competitor's companion app, the map around the current
+        // location can be sent without sharing a destination.
+        val surroundingMapButton = Button(this).apply {
+            text = "Send surrounding map to watch"
+            setOnClickListener { requestSurroundingMap() }
+        }
+        fun entryParams() = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            setMargins(
+                BASE_PADDING_PX, BASE_PADDING_PX,
+                BASE_PADDING_PX, BASE_PADDING_PX,
+            )
+        }
+        val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX)
             // targetSdk 35 enforces edge-to-edge on Android 15+: the content
             // view is laid out from the top of the screen, behind the status
             // bar and the framework ActionBar. Without insets padding the
@@ -124,22 +143,23 @@ class MainActivity : Activity() {
             setOnApplyWindowInsetsListener { view, insets ->
                 val (insetTop, insetBottom) = systemBarInsets(insets)
                 view.setPadding(
-                    BASE_PADDING_PX,
+                    0,
                     edgeToEdgePaddingPx(
-                        BASE_PADDING_PX,
+                        0,
                         insetTop,
                         actionBarHeightPx(),
                         Build.VERSION.SDK_INT,
                     ),
-                    BASE_PADDING_PX,
-                    edgeToEdgePaddingPx(BASE_PADDING_PX, insetBottom, 0, Build.VERSION.SDK_INT),
+                    0,
+                    edgeToEdgePaddingPx(0, insetBottom, 0, Build.VERSION.SDK_INT),
                 )
                 insets
             }
             addView(status)
-            addView(searchRow)
+            addView(searchRow, entryParams())
+            addView(surroundingMapButton, entryParams())
         }
-        setContentView(root)
+        setContentView(layout)
         if (savedInstanceState == null) {
             handleIntent(intent)
         } else {
@@ -233,7 +253,8 @@ class MainActivity : Activity() {
             status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
                 "(${BuildConfig.GIT_COMMIT})\n" +
                 "Share a destination from Google Maps to this app, " +
-                "or search a place below."
+                "search a place below, or send the surrounding map.\n" +
+                "Map data (c) OpenStreetMap contributors."
             return
         }
         handleSharedText(shared)
@@ -300,6 +321,27 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_LOCATION_PERMISSION) return
         locationPermissionRequestInFlight = false
+        if (pendingSurroundingMap) {
+            when (
+                LocationPermissionPolicy.fromGrantResults(
+                    permissions = permissions,
+                    grantResults = grantResults,
+                    finePermission = Manifest.permission.ACCESS_FINE_LOCATION,
+                    coarsePermission = Manifest.permission.ACCESS_COARSE_LOCATION,
+                    grantedValue = PackageManager.PERMISSION_GRANTED,
+                )
+            ) {
+                LocationPermissionState.PRECISE -> {
+                    pendingSurroundingMap = false
+                    startSurroundingMap()
+                }
+                LocationPermissionState.APPROXIMATE ->
+                    showApproximateLocationDialog()
+                LocationPermissionState.DENIED ->
+                    showLocationDeniedDialog()
+            }
+            return
+        }
         val shared = pendingSharedText ?: return
         when (
             LocationPermissionPolicy.fromGrantResults(
@@ -321,6 +363,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingSurroundingMap && permissionDialog == null &&
+            !locationPermissionRequestInFlight &&
+            locationPermissionState() == LocationPermissionState.PRECISE
+        ) {
+            pendingSurroundingMap = false
+            startSurroundingMap()
+            return
+        }
         // Returning from App settings after granting precise location
         // resumes the kept share instead of requiring a re-share.
         val shared = pendingSharedText
@@ -380,6 +430,7 @@ class MainActivity : Activity() {
     private fun cancelPendingShare() {
         stopPreviousShare()
         pendingSharedText = null
+        pendingSurroundingMap = false
         status.text = "Cancelled; nothing was sent to the watch."
     }
 
@@ -742,6 +793,108 @@ class MainActivity : Activity() {
                             processingInFlight = false
                             if (shareGate.isCurrent(generation)) {
                                 status.text = message
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Surrounding-map entry (issue #107). Permission first, like
+     * a share; the actual fetch/send is [startSurroundingMap].
+     */
+    private fun requestSurroundingMap() {
+        stopPreviousShare()
+        activityPicker?.dismiss()
+        activityPicker = null
+        pendingSharedText = null
+        if (mockInjection?.origin != null) {
+            startSurroundingMap()
+            return
+        }
+        when (locationPermissionState()) {
+            LocationPermissionState.PRECISE -> startSurroundingMap()
+            LocationPermissionState.APPROXIMATE -> {
+                pendingSurroundingMap = true
+                showApproximateLocationDialog()
+            }
+            LocationPermissionState.DENIED -> {
+                pendingSurroundingMap = true
+                requestLocationPermissions()
+            }
+        }
+    }
+
+    /**
+     * Fetches roads around the current location and sends them
+     * as a route-less map. Manual sends only (no continuous
+     * re-fetch): each tap is one Overpass query and at most a
+     * 600-point / 3-chunk transfer. A failed fetch still sends
+     * an empty map centered here, so a stale map from somewhere
+     * else is never left on the watch as if it were current;
+     * the status text carries the failure reason.
+     */
+    private fun startSurroundingMap() {
+        val mock = mockInjection
+        if (mock != null) {
+            sender.cancel()
+            sender = DebugMockSeam.createSender(this, mock)
+            senderIsMock = true
+        } else if (senderIsMock) {
+            sender.cancel()
+            sender = ConnectIqGarminRouteSender(this)
+            senderIsMock = false
+        }
+        processingInFlight = true
+        val generation = shareGate.next()
+        val startedAtMs = SystemClock.elapsedRealtime()
+        status.text = "Fetching surrounding roads..."
+        thread {
+            try {
+                val center = mock?.origin ?: currentLocation()
+                    ?: error("Current location unavailable")
+                val roadResult = if (mock?.overpassResponseJson != null) {
+                    OverpassRoads(
+                        endpoints = listOf(
+                            "https://overpass.example.invalid/api/interpreter",
+                        ),
+                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
+                    ).fetchSurroundingRoadsResult(center)
+                } else {
+                    OverpassRoads().fetchSurroundingRoadsResult(center)
+                }
+                if (!shareGate.isCurrent(generation)) return@thread
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        sender.sendSurroundingMap(
+                            center,
+                            roadResult.roads,
+                            OverpassRoads.SURROUNDING_RADIUS_METERS.toInt(),
+                            roadResult.failureReason,
+                            listOf(PhaseTiming("roads", roadResult.elapsedMs)),
+                            startedAtMs,
+                        ) { message ->
+                            processingInFlight = false
+                            if (shareGate.isCurrent(generation)) {
+                                status.text = if (
+                                    roadResult.failureReason != null
+                                ) {
+                                    message + "\nRoad fetch failed: " +
+                                        roadResult.failureReason +
+                                        "; an empty map was sent so the " +
+                                        "old map is not shown as current."
+                                } else {
+                                    message
+                                }
                             }
                         }
                     }

@@ -21,6 +21,12 @@ import kotlin.math.roundToInt
  *   [version, transferId, chunkIndex, totalChunks, totalInts,
  *    activityCode, ints...]
  *
+ * routePointCount == 0 is a route-less surrounding map
+ * (issue #107, see [encodeSurroundingMap]): the origin is the
+ * map center, distanceMeters carries the coverage radius, and
+ * activityCode is always 0. An older watch app rejects such a
+ * stream, so the watch must be updated first, as with version 3.
+ *
  * activityCode (issue #23) is the [ActivityType.code] the watch
  * records as a FIT activity while navigating, or 0 for no recording.
  * It rides in every chunk header, so the watch knows the type even
@@ -102,12 +108,54 @@ object RoutePayload {
         transferId: Int,
         activityType: ActivityType,
     ): EncodedTransfer {
-        require(transferId > 0) { "transferId must be positive: $transferId" }
         require(simplified.size >= 2) { "route needs at least 2 points" }
-
         val routePoints = capRoutePoints(simplified)
+        return encodeStream(
+            origin = routePoints.first(),
+            routePoints = routePoints,
+            distanceMeters = route.distanceMeters.roundToInt()
+                .coerceAtLeast(0),
+            roads = roads,
+            transferId = transferId,
+            activityType = activityType,
+        )
+    }
+
+    /**
+     * Encodes a route-less surrounding map (issue #107): roads
+     * around [center] with no route line, no destination and no
+     * recording. distanceMeters carries [radiusMeters] (the
+     * fetched coverage radius) so the watch can mark the map
+     * OUT OF MAP once the position leaves it. Empty [roads] is
+     * valid and clears a stale map after a failed fetch.
+     */
+    fun encodeSurroundingMap(
+        center: GeoPoint,
+        roads: List<RoadWay>,
+        radiusMeters: Int,
+        transferId: Int,
+    ): EncodedTransfer {
+        require(radiusMeters > 0) { "radius must be positive" }
+        return encodeStream(
+            origin = center,
+            routePoints = emptyList(),
+            distanceMeters = radiusMeters,
+            roads = roads,
+            transferId = transferId,
+            activityType = ActivityType.NONE,
+        )
+    }
+
+    private fun encodeStream(
+        origin: GeoPoint,
+        routePoints: List<GeoPoint>,
+        distanceMeters: Int,
+        roads: List<RoadWay>,
+        transferId: Int,
+        activityType: ActivityType,
+    ): EncodedTransfer {
+        require(transferId > 0) { "transferId must be positive: $transferId" }
         val keptRoads = capRoads(roads)
-        val origin = routePoints.first()
         val metersPerDegLon = METERS_PER_DEG_LAT *
             cos(Math.toRadians(origin.lat)).coerceAtLeast(0.01)
 
@@ -125,7 +173,7 @@ object RoutePayload {
         stream.add(routePoints.size)
         stream.add(keptRoads.size)
         stream.add(roadPointCount)
-        stream.add(route.distanceMeters.roundToInt().coerceAtLeast(0))
+        stream.add(distanceMeters)
         stream.add((origin.lat * 1_000_000).roundToInt())
         stream.add((origin.lon * 1_000_000).roundToInt())
         keptRoads.forEach { stream.add(it.points.size) }
