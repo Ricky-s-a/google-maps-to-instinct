@@ -1,0 +1,9 @@
+# Test-only build (issue #43): the production watch sources,
+# unchanged, plus the SimulatorUiTestApp entry point in source/.
+# The production watch/monkey.jungle does not reference this file,
+# so nothing here can leak into a sideloaded build.  (:test)
+# functions in the production sources are excluded from this
+# non-test build by the compiler, as usual.
+project.manifest = manifest.xml
+base.sourcePath = source;../../../watch/source
+base.resourcePath = ../../../watch/resources

@@ -1,0 +1,4 @@
+# Screenshots, logs and results.json from local runs: evidence for
+# the run that produced them, not reference images for git.
+out/
+__pycache__/
