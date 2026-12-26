@@ -13,7 +13,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -27,7 +26,7 @@ import java.io.FileOutputStream
 
 /**
  * Material 3 card entry screen (issue #123): card structure, the
- * disabled GPX placeholder (#106 not merged yet), the settings entry,
+ * GPX entry (#106), the settings entry,
  * and light/dark screenshot evidence rendered with native graphics.
  * The share flow itself stays covered by
  * [MainActivityRobolectricTest].
@@ -134,10 +133,11 @@ class MaterialEntryRobolectricTest {
                         pill.minHeight >= (56 * density).toInt() - 1,
                     )
                 }
-                // GPX follow (#106) is a placeholder until it lands:
-                // visible, but disabled so it cannot pretend to work.
-                val gpx = pills.first { it.text?.toString() == "準備中" }
-                assertFalse(gpx.isEnabled)
+                // GPX follow (#106) opens the system file picker.
+                val gpx = pills.first {
+                    it.text?.toString() == "GPXファイルを開く"
+                }
+                assertTrue(gpx.isEnabled)
             }
         }
     }

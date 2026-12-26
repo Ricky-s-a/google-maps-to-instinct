@@ -73,6 +73,9 @@ class MainActivity : AppCompatActivity() {
     /** Share currently in the activity picker, for recreation (#60). */
     private var pickerSharedText: String? = null
 
+    /** GPX route currently in the activity picker (#106). */
+    private var pickerGpxRoute: GpxRoute? = null
+
     /** True while route processing/sending is in flight (#60). */
     private var processingInFlight = false
 
@@ -126,8 +129,7 @@ class MainActivity : AppCompatActivity() {
      * or map onto the watch; the Google Maps share flow is unchanged
      * and only adds its dialogs on top of this screen. Card order
      * matches the features behind them: place search (#105),
-     * surrounding map (#107), GPX follow (#106, placeholder until it
-     * lands), then settings.
+     * surrounding map (#107), GPX follow (#106), then settings.
      */
     private fun buildEntryScreen(): View {
         status = TextView(this).apply {
@@ -158,10 +160,10 @@ class MainActivity : AppCompatActivity() {
         val surroundingMapButton = pillButton("周辺地図を送る") {
             requestSurroundingMap()
         }
-        // GPX import (#106) is not merged yet; the card is a disabled
-        // placeholder so the entry does not need rebuilding when it
-        // lands, and nothing pretends to work before then.
-        val gpxButton = pillButton("準備中") {}.apply { isEnabled = false }
+        // GPX import entry point (issue #106): system file picker.
+        // Files can also arrive through the VIEW / SEND intent
+        // filters in the manifest.
+        val gpxButton = pillButton("GPXファイルを開く") { openGpxFile() }
         val settingsButton = pillButton("アプリ設定を開く", filled = false) {
             openAppSettings()
         }
@@ -344,6 +346,10 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PENDING_SHARED, pendingSharedText)
         outState.putString(STATE_PICKER_SHARED, pickerSharedText)
+        // The parsed GPX route itself is not put in the bundle
+        // (it can be large); recreation asks for the file again
+        // instead of silently sending something stale (#106).
+        outState.putBoolean(STATE_PICKER_GPX, pickerGpxRoute != null)
         outState.putBoolean(STATE_PROCESSING, processingInFlight)
     }
 
@@ -356,10 +362,14 @@ class MainActivity : AppCompatActivity() {
     private fun restoreShareState(savedInstanceState: Bundle) {
         pendingSharedText = savedInstanceState.getString(STATE_PENDING_SHARED)
         val pickerShared = savedInstanceState.getString(STATE_PICKER_SHARED)
+        val pickerWasGpx = savedInstanceState.getBoolean(STATE_PICKER_GPX)
         val wasProcessing = savedInstanceState.getBoolean(STATE_PROCESSING)
         when {
             wasProcessing -> status.text =
                 "Share processing was interrupted. Share the destination again."
+            pickerWasGpx -> status.text =
+                "GPX import was interrupted. Open the GPX file again; " +
+                    "nothing was sent to the watch."
             pickerShared != null -> showActivityPicker(pickerShared)
             pendingSharedText != null -> status.text =
                 "Location permission is needed to route from your current location."
@@ -388,6 +398,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIntent(intent: Intent?) {
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
+        val gpxUri = gpxUriFromIntent(intent)
         // A new share supersedes any picker, processing, or sending
         // still open for the previous one. Invalidate first so an old
         // background thread cannot start a send after this point.
@@ -403,6 +414,14 @@ class MainActivity : AppCompatActivity() {
         mockInjection = DebugMockSeam.fromIntent(intent)
         searchDialog?.dismiss()
         searchDialog = null
+        if (gpxUri != null) {
+            // A GPX file opened/shared into the app (#106). The
+            // file is parsed before any picker or send, so a
+            // broken file shows its reason and starts nothing.
+            pendingSharedText = null
+            handleGpxUri(gpxUri)
+            return
+        }
         if (shared.isNullOrBlank()) {
             // A debug mock without a share still drives the search
             // entry (recorded Places response, issue #105); a plain
@@ -771,9 +790,31 @@ class MainActivity : AppCompatActivity() {
      */
     private fun showActivityPicker(shared: String) {
         pickerSharedText = shared
+        pickerGpxRoute = null
+        showActivityPickerDialog { activityType ->
+            startProcessing(shared, activityType)
+        }
+    }
+
+    /** GPX variant (#106): same picker, GPX send afterwards. */
+    private fun showGpxActivityPicker(route: GpxRoute) {
+        pickerGpxRoute = route
+        pickerSharedText = null
+        status.text = GpxParser.summary(route) +
+            "\nChoose the activity to record on the watch."
+        showActivityPickerDialog { activityType ->
+            startGpxProcessing(route, activityType)
+        }
+    }
+
+    private fun showActivityPickerDialog(
+        onChosen: (ActivityType) -> Unit,
+    ) {
         val order = ActivityType.PICKER_ORDER
         var selected = lastActivityType()
-        status.text = "Choose the activity to record on the watch."
+        if (pickerGpxRoute == null) {
+            status.text = "Choose the activity to record on the watch."
+        }
         activityPicker = MaterialAlertDialogBuilder(this)
             .setTitle("Record activity")
             .setSingleChoiceItems(
@@ -783,18 +824,21 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Send route") { _, _ ->
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
                 rememberActivityType(selected)
-                startProcessing(shared, selected)
+                onChosen(selected)
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
             .setOnCancelListener {
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
@@ -817,7 +861,8 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
-    private fun startProcessing(shared: String, activityType: ActivityType) {
+    /** Picks the mock sender for a debug injection, else production. */
+    private fun prepareSender() {
         val mock = mockInjection
         if (mock != null) {
             sender.cancel()
@@ -830,6 +875,11 @@ class MainActivity : AppCompatActivity() {
             sender = ConnectIqGarminRouteSender(this)
             senderIsMock = false
         }
+    }
+
+    private fun startProcessing(shared: String, activityType: ActivityType) {
+        val mock = mockInjection
+        prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
         val shareStartedAtMs = SystemClock.elapsedRealtime()
@@ -968,6 +1018,191 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * GPX import (issue #106): system file picker. No location
+     * permission is needed to send a GPX route -- its start is
+     * in the file -- so this path skips the permission gate the
+     * Google-routed share needs.
+     */
+    private fun openGpxFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Many exporters/file managers label GPX with a
+            // generic type, so accept any file and let the
+            // parser fail closed with a reason instead.
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/gpx+xml",
+                    "application/xml",
+                    "text/xml",
+                    "application/octet-stream",
+                    "*/*",
+                ),
+            )
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQUEST_OPEN_GPX)
+    }
+
+    @Deprecated("Activity result API kept minimal for #106")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_OPEN_GPX) return
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            status.text = "Cancelled; nothing was sent to the watch."
+            return
+        }
+        stopPreviousShare()
+        activityPicker?.dismiss()
+        activityPicker = null
+        pendingSharedText = null
+        handleGpxUri(uri)
+    }
+
+    /** GPX Uri from a VIEW data or SEND stream extra, if any. */
+    private fun gpxUriFromIntent(intent: Intent?): Uri? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Reads and parses a GPX file off the UI thread. Only a
+     * successfully parsed route reaches the activity picker;
+     * every failure shows its reason and sends nothing, so an
+     * old route is never (re)started by a broken file (#106).
+     */
+    private fun handleGpxUri(uri: Uri) {
+        val generation = shareGate.next()
+        processingInFlight = true
+        status.text = "Reading GPX file..."
+        thread {
+            try {
+                val route = GpxParser.parse(readGpxText(uri))
+                runOnUiThread {
+                    processingInFlight = false
+                    if (shareGate.isCurrent(generation)) {
+                        showGpxActivityPicker(route)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    processingInFlight = false
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message} " +
+                            "Nothing was sent to the watch."
+                    }
+                }
+            }
+        }
+    }
+
+    /** Bounded GPX read: oversized files fail with a reason. */
+    private fun readGpxText(uri: Uri): String {
+        val input = contentResolver.openInputStream(uri)
+            ?: error("Could not open the GPX file.")
+        return input.use { stream ->
+            val buffer = ByteArray(64 * 1024)
+            val bytes = java.io.ByteArrayOutputStream()
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                bytes.write(buffer, 0, read)
+                require(bytes.size() <= GpxParser.MAX_FILE_BYTES) {
+                    "GPX file is too large " +
+                        "(over ${GpxParser.MAX_FILE_BYTES / (1024 * 1024)} MB); " +
+                        "split or simplify it first."
+                }
+            }
+            bytes.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    /**
+     * Sends a parsed GPX route through the existing transfer
+     * (#106): simplified to the watch point budget, road/trail
+     * underlay fetched best-effort (paths and tracks included,
+     * unlike road routes), then the same chunk send and
+     * recording start as a Google-routed share.
+     */
+    private fun startGpxProcessing(
+        route: GpxRoute,
+        activityType: ActivityType,
+    ) {
+        val mock = mockInjection
+        prepareSender()
+        processingInFlight = true
+        val generation = shareGate.next()
+        val startedAtMs = SystemClock.elapsedRealtime()
+        status.text = "Fetching surrounding roads..."
+        thread {
+            try {
+                val simplified = route.simplifiedForWatch()
+                val roadsStartedAtMs = SystemClock.elapsedRealtime()
+                val roadResult = if (mock?.overpassResponseJson != null) {
+                    OverpassRoads(
+                        endpoints = listOf(
+                            "https://overpass.example.invalid/api/interpreter",
+                        ),
+                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
+                    ).fetchRoadsResult(
+                        simplified,
+                        highwayClasses =
+                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
+                    )
+                } else {
+                    OverpassRoads().fetchRoadsResult(
+                        simplified,
+                        highwayClasses =
+                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
+                    )
+                }
+                val roadsMs =
+                    SystemClock.elapsedRealtime() - roadsStartedAtMs
+                if (!shareGate.isCurrent(generation)) return@thread
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        sender.send(
+                            route.toRoute(),
+                            simplified,
+                            roadResult.roads,
+                            roadResult.failureReason,
+                            activityType,
+                            listOf(PhaseTiming("roads", roadsMs)),
+                            startedAtMs,
+                        ) { message ->
+                            processingInFlight = false
+                            if (shareGate.isCurrent(generation)) {
+                                status.text = GpxParser.summary(route) +
+                                    "\n" + message
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Surrounding-map entry (issue #107). Permission first, like
      * a share; the actual fetch/send is [startSurroundingMap].
      */
@@ -1004,15 +1239,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun startSurroundingMap() {
         val mock = mockInjection
-        if (mock != null) {
-            sender.cancel()
-            sender = DebugMockSeam.createSender(this, mock)
-            senderIsMock = true
-        } else if (senderIsMock) {
-            sender.cancel()
-            sender = ConnectIqGarminRouteSender(this)
-            senderIsMock = false
-        }
+        prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -1242,8 +1469,10 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1
+        private const val REQUEST_OPEN_GPX = 2
         private const val STATE_PENDING_SHARED = "pending_shared"
         private const val STATE_PICKER_SHARED = "picker_shared"
+        private const val STATE_PICKER_GPX = "picker_gpx"
         private const val STATE_PROCESSING = "processing"
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
