@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
+import java.security.SecureRandom
 import java.util.Date
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -106,6 +107,10 @@ class MainActivity : AppCompatActivity() {
 
     /** True while the system permission dialog result is still pending. */
     private var locationPermissionRequestInFlight = false
+
+    /** Plan B course server / notifier, while a course is offered. */
+    private var courseServer: CourseServer? = null
+    private var courseNotifier: CourseWatchNotifier? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -669,6 +674,8 @@ class MainActivity : AppCompatActivity() {
     private fun stopPreviousShare() {
         shareGate.invalidate()
         if (::sender.isInitialized) sender.cancel()
+        courseServer?.stop()
+        courseNotifier?.cancel()
     }
 
     private fun openAppSettings() {
@@ -691,6 +698,8 @@ class MainActivity : AppCompatActivity() {
         gpxModeDialog?.dismiss()
         gpxModeDialog = null
         if (::sender.isInitialized) sender.cancel()
+        courseServer?.stop()
+        courseNotifier?.cancel()
         super.onDestroy()
     }
 
@@ -853,7 +862,7 @@ class MainActivity : AppCompatActivity() {
                 startProcessing(shared, activityType)
             },
             onGarminCourse = { activityType ->
-                startCourseProcessing(shared, activityType)
+                startDirectCourseProcessing(shared, activityType)
             },
         )
     }
@@ -966,8 +975,9 @@ class MainActivity : AppCompatActivity() {
                 onChosen(selected)
             }
             .apply {
-                // Plan A (issue #50) is only for Google shares;
-                // a GPX import already is a course file.
+                // Garmin course (plan B #53, plan A #50 fallback)
+                // is only for Google shares; a GPX import already
+                // is a course file.
                 if (onGarminCourse != null) {
                     setNeutralButton("Garmin course") { _, _ ->
                         activityPicker = null
@@ -1258,6 +1268,177 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+
+    /**
+     * Resolves a Google share and fetches its route for the
+     * course flows (plan A/B). Blocking; background thread only.
+     * Multi-stop shares (#110) and the picked travel mode carry
+     * over, like the watch flow.
+     */
+    private fun fetchCourseRoute(
+        shared: String,
+        activityType: ActivityType,
+    ): Route {
+        val mock = mockInjection
+        val originRef = AtomicReference<GeoPoint?>(null)
+        val originError = AtomicReference<Exception?>(null)
+        val originThread = thread {
+            try {
+                originRef.set(mock?.origin ?: currentLocation())
+            } catch (e: Exception) {
+                originError.set(e)
+            }
+        }
+        val sharedRoute = resolveSharedRoute(shared)
+        originThread.join()
+        originError.get()?.let { throw it }
+        val resolvedRoute = sharedRoute
+            ?: error(
+                "No usable coordinates found in shared text. " +
+                    "Name-only stops are not guessed; share " +
+                    "each stop as a coordinate pin.",
+            )
+        val origin = originRef.get()
+            ?: error("Current location unavailable")
+        return if (mock?.routesResponseJson != null) {
+            GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+        } else {
+            GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                .fetchRoute(
+                    origin,
+                    resolvedRoute.destination,
+                    activityType.routesTravelMode,
+                    resolvedRoute.intermediates,
+                )
+        }
+    }
+
+    /**
+     * Plan B (issue #53): serve the route as a course FIT file
+     * from a one-shot loopback HTTP server and tell the watch
+     * app to download it and offer Press Start, so a native
+     * activity starts without the Garmin Connect save/send/
+     * select steps of plan A. Plan A stays as the fallback
+     * offered when the direct path fails.
+     */
+    private fun startDirectCourseProcessing(shared: String, activityType: ActivityType) {
+        processingInFlight = true
+        val generation = shareGate.next()
+        courseServer?.stop()
+        courseNotifier?.cancel()
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val route = fetchCourseRoute(shared, activityType)
+                val simplified = PolylineSimplifier.simplify(route.points)
+                if (!shareGate.isCurrent(generation)) return@thread
+                val now = Date()
+                val prefix = SimpleDateFormat("MMdd-HHmmss", Locale.US).format(now)
+                val unique = "%03x".format(SecureRandom().nextInt(0x1000))
+                val distanceKm = String.format(
+                    Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
+                )
+                // Devices may distinguish courses by only the first
+                // 15 characters, so the timestamp and random suffix
+                // must both fit inside that prefix.
+                val courseName = "$prefix-$unique Route $distanceKm"
+                val fit = FitCourse.buildFitCourse(
+                    courseName,
+                    simplified,
+                    now.time / 1000L,
+                    serialNumber = SecureRandom().nextInt().toLong() and 0xFFFFFFFFL,
+                )
+                val gpx = GpxCourse.buildGpx(
+                    courseName,
+                    simplified,
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                        .format(now),
+                ).toByteArray(Charsets.UTF_8)
+                runOnUiThread {
+                    if (!shareGate.isCurrent(generation)) return@runOnUiThread
+                    val server = CourseServer(
+                        fit,
+                        gpx,
+                        onServed = { kind ->
+                            runOnUiThread {
+                                if (shareGate.isCurrent(generation)) {
+                                    status.text =
+                                        "Course \"$courseName\" downloaded " +
+                                            "to the watch ($kind, " +
+                                            "${simplified.size} points). " +
+                                            "Press Start on the watch to " +
+                                            "begin the native activity."
+                                }
+                            }
+                        },
+                        onStopped = {
+                            runOnUiThread {
+                                if (shareGate.isCurrent(generation) &&
+                                    courseServer?.servedCount == 0
+                                ) {
+                                    status.text =
+                                        "The watch did not download the " +
+                                            "course in time. Share again, " +
+                                            "or use the Garmin Connect " +
+                                            "course flow instead."
+                                }
+                            }
+                        },
+                    )
+                    courseServer = server
+                    processingInFlight = false
+                    val port = server.start()
+                    status.text =
+                        "Course \"$courseName\" ready. Opening Maps " +
+                            "Route on the watch..."
+                    val notifier = CourseWatchNotifier(this)
+                    courseNotifier = notifier
+                    notifier.notifyCourse(port, server.token, courseName) { error ->
+                        if (!shareGate.isCurrent(generation)) {
+                            return@notifyCourse
+                        }
+                        if (error == null) {
+                            status.text =
+                                "Course \"$courseName\" sent to the " +
+                                    "watch. Accept the app prompt if " +
+                                    "shown; the watch downloads the " +
+                                    "course and offers Press Start."
+                        } else {
+                            server.stop()
+                            offerPlanAFallback(shared, activityType, error)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /** Offers the plan A Garmin Connect flow after a B failure. */
+    private fun offerPlanAFallback(shared: String, activityType: ActivityType, error: String) {
+        status.text = "Direct course transfer failed: $error"
+        activityPicker = MaterialAlertDialogBuilder(this)
+            .setTitle("Garmin course")
+            .setMessage(
+                "Direct transfer to the watch failed:\n$error\n\n" +
+                    "Open the course in Garmin Connect instead " +
+                    "(save, send to watch, then pick the course)?",
+            )
+            .setPositiveButton("Garmin Connect") { _, _ ->
+                activityPicker = null
+                startCourseProcessing(shared, activityType)
+            }
+            .setNegativeButton("Cancel") { _, _ -> activityPicker = null }
+            .show()
     }
 
     /**

@@ -67,7 +67,7 @@ internal interface ConnectIqGateway {
     fun sendMessage(
         device: ConnectIqDeviceHandle,
         app: ConnectIqAppHandle,
-        message: List<Int>,
+        message: List<Any>,
         listener: SendMessageListener,
     )
 
@@ -319,7 +319,7 @@ internal class SdkConnectIqGateway(
     override fun sendMessage(
         device: ConnectIqDeviceHandle,
         app: ConnectIqAppHandle,
-        message: List<Int>,
+        message: List<Any>,
         listener: ConnectIqGateway.SendMessageListener,
     ) = translatingSdkExceptions {
         connectIQ.sendMessage(
