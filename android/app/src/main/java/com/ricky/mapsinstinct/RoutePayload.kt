@@ -6,7 +6,8 @@ import kotlin.math.roundToInt
 /**
  * Wire format for phone -> watch route transfer (protocol
  * version 4; version 3 streams are still produced when no
- * detailed-map layer is present, see below).
+ * detailed-map layer is present, see below). Version 5 is the
+ * road-underlay follow-up of issue #65, see [encodeUnderlayUpdate].
  *
  * Coordinates travel as integer meters east/north of the route start
  * (the origin), which keeps every value a plain Int and lets the watch
@@ -71,12 +72,28 @@ import kotlin.math.roundToInt
  * every chunk as success (see TransferSequencer). The watch
  * buffers out-of-order chunks and deduplicates by index, so
  * pipelining and re-sends are harmless (issue #47).
+ *
+ * Version 5 (issue #65): the route is sent first without an
+ * underlay so a slow or failing road fetch cannot delay it, then
+ * the same route plus the fetched underlay follows as a version 5
+ * transfer. Its stream always carries the version 4 layer kinds
+ * (kind 0 for plain roads) so the watch parses it with the same
+ * layout, and its activity code is always 0. The watch applies it
+ * only when the route points are exactly the route it is already
+ * showing (merging the underlay without touching navigation or
+ * recording state); a follow-up for an older route is dropped.
+ * An older watch rejects version 5 chunks, so the watch app must
+ * be updated first, as with versions 3 and 4; the route itself
+ * still arrives as a version 3 transfer either way.
  */
 object RoutePayload {
     const val VERSION = 4
 
     /** Chunk version for road-only transfers (pre-#112 form). */
     const val ROAD_ONLY_VERSION = 3
+
+    /** Chunk version for a road-underlay follow-up (issue #65). */
+    const val UNDERLAY_UPDATE_VERSION = 5
 
     /** Oldest chunk/acknowledgement version [parseAck] accepts. */
     const val MIN_SUPPORTED_VERSION = 1
@@ -114,6 +131,8 @@ object RoutePayload {
         val activityType: ActivityType,
         /** Protocol version of the chunks (3 road-only, 4 layers). */
         val version: Int = ROAD_ONLY_VERSION,
+        /** True when a non-road detailed-map layer is present. */
+        val hasLayers: Boolean = false,
     )
 
     data class WatchAck(
@@ -168,6 +187,35 @@ object RoutePayload {
         )
     }
 
+    /**
+     * Encodes the road-underlay follow-up for a route already
+     * sent on its own (issue #65): the identical simplified route
+     * plus [roads], as a version 5 transfer with no recording
+     * request. Repeating the route points is what lets the watch
+     * verify the underlay belongs to the route on screen before
+     * merging it; the route line itself is unchanged.
+     */
+    fun encodeUnderlayUpdate(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        transferId: Int,
+    ): EncodedTransfer {
+        require(simplified.size >= 2) { "route needs at least 2 points" }
+        require(roads.isNotEmpty()) { "underlay update needs roads" }
+        val routePoints = capRoutePoints(simplified)
+        return encodeStream(
+            origin = routePoints.first(),
+            routePoints = routePoints,
+            distanceMeters = route.distanceMeters.roundToInt()
+                .coerceAtLeast(0),
+            roads = roads,
+            transferId = transferId,
+            activityType = ActivityType.NONE,
+            underlayUpdate = true,
+        )
+    }
+
     private fun encodeStream(
         origin: GeoPoint,
         routePoints: List<GeoPoint>,
@@ -175,20 +223,36 @@ object RoutePayload {
         roads: List<RoadWay>,
         transferId: Int,
         activityType: ActivityType,
+        underlayUpdate: Boolean = false,
     ): EncodedTransfer {
         require(transferId > 0) { "transferId must be positive: $transferId" }
         val hasLayers = roads.any { it.kind != LayerKind.ROAD }
-        val version = if (hasLayers) VERSION else ROAD_ONLY_VERSION
+        // An underlay update (issue #65) always carries layer
+        // kinds, even for plain roads, so version 5 has exactly
+        // one stream layout (the version 4 layout).
+        val includeKinds = hasLayers || underlayUpdate
+        val version = when {
+            underlayUpdate -> UNDERLAY_UPDATE_VERSION
+            hasLayers -> VERSION
+            else -> ROAD_ONLY_VERSION
+        }
         // Layer transfers stay within 3 chunks by default
         // (issue #111): drop lowest-priority lines until the
-        // stream fits, when the route itself leaves room.
+        // stream fits, when the route itself leaves room. An
+        // A road-only underlay update keeps the old road-only
+        // completeness (no chunk cap, 600-point budget only);
+        // dropping roads the old single transfer would have
+        // carried would be a regression.
         val maxStreamInts = if (hasLayers) {
             MAX_LAYER_CHUNKS * CHUNK_INTS
         } else {
             Int.MAX_VALUE
         }
         val keptRoads = capRoads(
-            roads, routePoints.size, hasLayers, maxStreamInts,
+            roads, routePoints.size, includeKinds, maxStreamInts,
+            // Priority capping only when a chunk cap applies;
+            // otherwise keep the fetched order like road-only.
+            priorityCap = hasLayers,
         )
         val metersPerDegLon = METERS_PER_DEG_LAT *
             cos(Math.toRadians(origin.lat)).coerceAtLeast(0.01)
@@ -202,7 +266,7 @@ object RoutePayload {
         val roadPointCount = keptRoads.sumOf { it.points.size }
         val stream = ArrayList<Int>(
             STREAM_HEADER_INTS + keptRoads.size +
-                (if (hasLayers) keptRoads.size else 0) +
+                (if (includeKinds) keptRoads.size else 0) +
                 2 * (routePoints.size + roadPointCount),
         )
         stream.add(routePoints.size)
@@ -212,7 +276,7 @@ object RoutePayload {
         stream.add((origin.lat * 1_000_000).roundToInt())
         stream.add((origin.lon * 1_000_000).roundToInt())
         keptRoads.forEach { stream.add(it.points.size) }
-        if (hasLayers) {
+        if (includeKinds) {
             keptRoads.forEach { stream.add(it.kind.code) }
         }
         routePoints.forEach { stream.add(xMeters(it)); stream.add(yMeters(it)) }
@@ -243,6 +307,7 @@ object RoutePayload {
             totalInts = stream.size,
             activityType = activityType,
             version = version,
+            hasLayers = hasLayers,
         )
     }
 
@@ -253,7 +318,9 @@ object RoutePayload {
         // The watch echoes the chunk version it received, so a
         // version 1 watch (or a version 1 transfer still in flight
         // during an update) acknowledges with version 1.
-        if (values[0] !in MIN_SUPPORTED_VERSION..VERSION) return null
+        if (values[0] !in MIN_SUPPORTED_VERSION..UNDERLAY_UPDATE_VERSION) {
+            return null
+        }
         return WatchAck(
             transferId = values[1],
             chunkIndex = values[2],
@@ -280,13 +347,14 @@ object RoutePayload {
     private fun capRoads(
         roads: List<RoadWay>,
         routePointCount: Int,
-        hasLayers: Boolean,
+        includeKinds: Boolean,
         maxStreamInts: Int,
+        priorityCap: Boolean,
     ): List<RoadWay> {
         val usable = roads.filter {
             it.points.size >= if (it.kind.isPoint) 1 else 2
         }
-        if (!hasLayers) {
+        if (!priorityCap) {
             val kept = ArrayList<RoadWay>()
             var usedPoints = 0
             for (road in usable) {

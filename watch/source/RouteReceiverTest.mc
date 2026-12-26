@@ -615,3 +615,52 @@ function testLayerStreamValidation(logger as Test.Logger) as Boolean {
         && v3 != null && !(v3 as RouteData).hasLayers()
         && (v3 as RouteData).roadKind(0) == 0;
 }
+
+(:test)
+function testUnderlayUpdateV5KeepsKey(logger as Test.Logger) as Boolean {
+    // Issue #65: route first, then a version 5 underlay
+    // follow-up. It completes through the route callback with
+    // no recording code, is acknowledged as version 5, and
+    // neither applies nor clears the reroute key.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    var routeStream = [3, 0, 0, 1000, 35763800, 139869800,
+                       0, 0, 100, 0, 200, 50];
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(42, "DUMMY-REROUTE-KEY-0123456789"));
+    var routeChunk = [3, 42, 0, 1, routeStream.size(), 1];
+    for (var i = 0; i < routeStream.size(); i += 1) {
+        routeChunk.add(routeStream[i]);
+    }
+    receiver.handleMessage(routeChunk);
+    var keysAfterRoute = collector.keys.size();
+    // Same route, one road line, kinds present (kind 0).
+    var underlayStream = [3, 1, 2, 1000, 35763800, 139869800,
+                          2,
+                          0,
+                          0, 0, 100, 0, 200, 50,
+                          0, 10, 200, 60];
+    var underlayChunk = [5, 43, 0, 1, underlayStream.size(), 0];
+    for (var j = 0; j < underlayStream.size(); j += 1) {
+        underlayChunk.add(underlayStream[j]);
+    }
+    receiver.handleMessage(underlayChunk);
+    logger.debug("underlay routes=" + collector.routes.size()
+                 + " keys=" + collector.keys.size());
+    if (collector.routes.size() != 2) {
+        return false;
+    }
+    var update = collector.routes[1];
+    return keysAfterRoute == 1
+        // No key callback at all for the follow-up.
+        && collector.keys.size() == 1
+        && update.version == 5
+        && update.activityCode == 0
+        && update.roadCount == 1
+        && update.roadKind(0) == 0
+        && update.sameRouteAs(collector.routes[0])
+        && ackEqualsVersion(collector.lastAck(), 5, 43, 0, 1, 1);
+}
+

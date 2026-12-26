@@ -7,7 +7,10 @@ import Toybox.Math;
 // chunks are still accepted, with no recording). Version 4
 // (issue #112) adds one layer-kind int per line after the line
 // lengths for detailed-map layers; road-only transfers keep
-// the version 3 stream, so roadKind() is 0 for them.
+// the version 3 stream, so roadKind() is 0 for them. Version 5
+// (issue #65) is a road-underlay follow-up for a route already
+// shown: same stream layout as version 4 (kinds always present),
+// merged only when sameRouteAs() matches the displayed route.
 //
 // routePointCount == 0 means surrounding-map mode: there is no
 // route, no next turn and no remaining distance. The origin is
@@ -164,6 +167,29 @@ class RouteData {
             }
         }
         return false;
+    }
+
+    // True when both payloads carry exactly the same route:
+    // same origin, distance and every route point. This is the
+    // identity check for a road-underlay follow-up (issue #65):
+    // roads are merged only into the route they were fetched
+    // for, never into an older or newer route that happens to
+    // be on screen. Road lines themselves are not compared.
+    function sameRouteAs(other as RouteData) as Boolean {
+        if (!hasRoute() || !other.hasRoute()
+                || routePointCount != other.routePointCount
+                || distanceMeters != other.distanceMeters
+                || originLatMicrodegrees != other.originLatMicrodegrees
+                || originLonMicrodegrees != other.originLonMicrodegrees) {
+            return false;
+        }
+        for (var i = 0; i < routePointCount; i += 1) {
+            if (routeX(i) != other.routeX(i)
+                    || routeY(i) != other.routeY(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // The same route walked backwards (issue #115): route

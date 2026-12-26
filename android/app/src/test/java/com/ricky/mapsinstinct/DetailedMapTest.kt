@@ -215,7 +215,12 @@ class DetailedMapTest {
             8,
             RoutePayload.parseAck(listOf(4, 8, 0, 1, 0))?.transferId,
         )
-        assertNull(RoutePayload.parseAck(listOf(5, 8, 0, 1, 0)))
+        // Version 5 is the underlay follow-up (#65); 6 is unknown.
+        assertEquals(
+            8,
+            RoutePayload.parseAck(listOf(5, 8, 0, 1, 0))?.transferId,
+        )
+        assertNull(RoutePayload.parseAck(listOf(6, 8, 0, 1, 0)))
     }
 
     @Test fun attributionCoversAllSources() {

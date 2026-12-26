@@ -163,6 +163,13 @@ class RouteView extends WatchUi.View {
     // swaps the displayed route; the running session is untouched
     // (ActivityRecorder.startForRoute refuses to restart it).
     function setRouteData(data as RouteData) as Void {
+        if (data.version == 5) {
+            // Road-underlay follow-up (issue #65): merge into
+            // the displayed route only, or drop it. Never a
+            // route replacement, recording start or state reset.
+            applyUnderlayUpdate(data);
+            return;
+        }
         exitPanMode();
         _menuOpen = false;
         _courseStatus = null;
@@ -212,6 +219,41 @@ class RouteView extends WatchUi.View {
         WatchUi.requestUpdate();
     }
 
+
+    // Merges a road-underlay follow-up (protocol version 5,
+    // issue #65) into the displayed route. Applied only when
+    // the follow-up carries exactly the route on screen (in
+    // its current orientation: a reversed route receives the
+    // reversed underlay), so a late follow-up for an older
+    // route, a rerouted route, a surrounding map or no route
+    // is dropped instead of painting wrong roads. Everything
+    // else is preserved: turn/off-route state, pan and menu,
+    // reversed flag, reroute policy/key/destination, course
+    // status and the recording session. Returns whether the
+    // underlay was applied.
+    function applyUnderlayUpdate(data as RouteData) as Boolean {
+        if (!_hasData || !_data.hasRoute() || !data.hasRoute()) {
+            System.println("Underlay update dropped: no route shown");
+            return false;
+        }
+        var candidate = _reversed ? data.reversed() : data;
+        if (!_data.sameRouteAs(candidate)) {
+            System.println("Underlay update dropped: route mismatch");
+            return false;
+        }
+        candidate.activityCode = _data.activityCode;
+        _data = candidate;
+        System.println("Underlay applied: " + data.roadCount
+                       + " roads, " + data.roadPointCount + " points");
+        WatchUi.requestUpdate();
+        return true;
+    }
+
+    // Road lines in the displayed payload (0 before any data);
+    // lets tests observe an underlay merge.
+    function underlayRoadCount() as Number {
+        return _hasData ? _data.roadCount : 0;
+    }
 
     function setCourseStartMethod(method as Method() as Void) as Void {
         _courseStartMethod = method;

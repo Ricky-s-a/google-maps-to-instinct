@@ -1174,6 +1174,69 @@ class GarminRouteSenderTest {
             gateway.sentMessages.none { it.message[0] == 4 },
         )
     }
+
+    @Test
+    fun routeFirstThenUnderlayUpdateCompletesInOrder() {
+        // Issue #65: the route transfer completes on its own
+        // (underlay pending, not "no roads"), reports success
+        // through onComplete, and only then does the version 5
+        // underlay follow-up go out, with no recording request
+        // and no reroute key of its own.
+        val harness = SenderHarness(
+            rerouteApiKey = "DUMMY-REROUTE-KEY-0123456789",
+        )
+        harness.sendRouteFirst(pointCount = 3)
+        harness.driveToFirstChunk()
+        val routeGateway = harness.gateway
+        // Key message first, then the single route chunk (v3).
+        assertEquals(2, routeGateway.sentMessages.size)
+        assertEquals(
+            RoutePayload.ROAD_ONLY_VERSION,
+            routeGateway.sentMessages[1].message[0],
+        )
+        harness.respondSend(1, gateway = routeGateway)
+        harness.ack(
+            chunkIndex = 0, nextExpectedIndex = 1, complete = true,
+            gateway = routeGateway,
+        )
+        val routeFinal = harness.results.last()
+        assertTrue(routeFinal, routeFinal.startsWith("Route sent to watch:"))
+        assertTrue(routeFinal, routeFinal.contains("road underlay pending"))
+        assertTrue(routeFinal, !routeFinal.contains("no roads found"))
+        assertEquals(1, harness.completions.size)
+        assertEquals(true, harness.completions[0].success)
+        assertEquals(routeFinal, harness.completions[0].message)
+
+        harness.sendUnderlay(pointCount = 3)
+        harness.driveToFirstChunk()
+        val underlayGateway = harness.gateway
+        // Exactly one message: the v5 chunk, activity code 0,
+        // no reroute-key message (type 4) ahead of it.
+        assertEquals(1, underlayGateway.sentMessages.size)
+        val header = underlayGateway.sentMessages[0].message
+        assertEquals(RoutePayload.UNDERLAY_UPDATE_VERSION, header[0])
+        assertEquals(FIRST_TRANSFER_ID + 1, header[1])
+        assertEquals(0, header[5])
+        assertEquals(
+            "Sending road underlay to watch... 1/1",
+            harness.results.last(),
+        )
+        harness.respondSend(0, gateway = underlayGateway)
+        harness.ack(
+            chunkIndex = 0, nextExpectedIndex = 1, complete = true,
+            transferId = FIRST_TRANSFER_ID + 1,
+            gateway = underlayGateway,
+            version = RoutePayload.UNDERLAY_UPDATE_VERSION,
+        )
+        val underlayFinal = harness.results.last()
+        assertTrue(
+            underlayFinal,
+            underlayFinal.startsWith("Road underlay sent to watch:"),
+        )
+        assertTrue(underlayFinal, underlayFinal.contains("1 roads (2 points)"))
+        assertEquals(2, harness.completions.size)
+        assertEquals(true, harness.completions[1].success)
+    }
 }
 
 private const val FIRST_TRANSFER_ID = 42
@@ -1465,6 +1528,7 @@ private class SenderHarness(
     )
 
     val results = mutableListOf<String>()
+    val completions = mutableListOf<SendCompletion>()
     val gateway: FakeConnectIqGateway
         get() = gateways.last()
 
@@ -1487,6 +1551,45 @@ private class SenderHarness(
             priorTimings,
             time.nowMs,
         ) { message -> target += message }
+        scheduler.pump()
+    }
+
+    /** Route-first send (issue #65): no roads, underlay pending. */
+    fun sendRouteFirst(pointCount: Int) {
+        val points = routePoints(pointCount)
+        sender.send(
+            Route(points, 12_345.0, 3_600.0),
+            points,
+            emptyList(),
+            underlayFailure = null,
+            activityType = ActivityType.WALK,
+            priorTimings = emptyList(),
+            shareStartedAtMs = time.nowMs,
+            underlayPending = true,
+            onComplete = { completions += it },
+        ) { message -> results += message }
+        scheduler.pump()
+    }
+
+    /** Road-underlay follow-up for the same route (issue #65). */
+    fun sendUnderlay(pointCount: Int) {
+        val points = routePoints(pointCount)
+        sender.sendUnderlayUpdate(
+            Route(points, 12_345.0, 3_600.0),
+            points,
+            listOf(
+                RoadWay(
+                    "residential",
+                    listOf(
+                        GeoPoint(35.0001, 139.0001),
+                        GeoPoint(35.0002, 139.0002),
+                    ),
+                ),
+            ),
+            priorTimings = listOf(PhaseTiming("roads", 2_000)),
+            shareStartedAtMs = time.nowMs,
+            onComplete = { completions += it },
+        ) { message -> results += message }
         scheduler.pump()
     }
 
@@ -1568,11 +1671,12 @@ private class SenderHarness(
         transferId: Int = FIRST_TRANSFER_ID,
         status: ConnectIqMessageStatus = ConnectIqMessageStatus.SUCCESS,
         gateway: FakeConnectIqGateway? = null,
+        version: Int = RoutePayload.VERSION,
     ) {
         val target = gateway ?: this.gateway
         target.appEventListener!!.onMessageReceived(
             listOf(
-                RoutePayload.VERSION,
+                version,
                 transferId,
                 chunkIndex,
                 nextExpectedIndex,

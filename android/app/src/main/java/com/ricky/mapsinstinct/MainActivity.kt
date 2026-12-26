@@ -1220,6 +1220,142 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Route-first send (issue #65): the route goes to the watch
+     * immediately, without waiting for the road-underlay fetch,
+     * which runs in parallel. Only after the route transfer
+     * succeeds is the fetched underlay sent as a follow-up the
+     * watch merges into that exact route; a fetch failure, an
+     * empty fetch, or a failed follow-up leaves the route on the
+     * watch and says so in the final status. A failed route
+     * transfer sends no underlay. A newer share (generation
+     * change) at any stage drops the follow-up, so stale roads
+     * are never sent after a newer route. The trip card preview
+     * gains the roads once the fetch lands.
+     */
+    private fun sendRouteFirst(
+        generation: Int,
+        route: Route,
+        simplified: List<GeoPoint>,
+        activityType: ActivityType,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
+        fetchUnderlay: () -> RoadFetchResult,
+        decorateFinal: (String) -> String = { it },
+    ) {
+        val fetchLatch = CountDownLatch(1)
+        val fetchRef = AtomicReference<RoadFetchResult?>(null)
+        thread {
+            val result = try {
+                fetchUnderlay()
+            } catch (e: Exception) {
+                RoadFetchResult(
+                    emptyList(),
+                    "road fetch failed (${e.message})",
+                )
+            }
+            fetchRef.set(result)
+            fetchLatch.countDown()
+            runOnUiThread {
+                if (shareGate.isCurrent(generation)) {
+                    lastTrip?.let { trip ->
+                        if (trip.roads != result.roads) {
+                            saveTrip(trip.copy(roads = result.roads))
+                        }
+                    }
+                }
+            }
+        }
+        sender.send(
+            route, simplified, emptyList(),
+            underlayFailure = null,
+            activityType = activityType,
+            priorTimings = priorTimings,
+            shareStartedAtMs = shareStartedAtMs,
+            underlayPending = true,
+            onComplete = { completion ->
+                if (!shareGate.isCurrent(generation)) {
+                    return@send
+                }
+                if (!completion.success) {
+                    processingInFlight = false
+                    status.text = decorateFinal(completion.message)
+                    updateTripState(completion.message)
+                    return@send
+                }
+                // The route is on its way to / shown on the watch
+                // before any road data is involved (#65).
+                status.text = decorateFinal(
+                    completion.message.replace(
+                        "road underlay pending",
+                        "road underlay fetching",
+                    ),
+                )
+                updateTripState(completion.message)
+                thread {
+                    fetchLatch.await()
+                    val result = fetchRef.get() ?: RoadFetchResult(
+                        emptyList(), "road fetch failed",
+                    )
+                    runOnUiThread {
+                        if (!shareGate.isCurrent(generation)) {
+                            return@runOnUiThread
+                        }
+                        if (result.roads.isEmpty()) {
+                            processingInFlight = false
+                            val finalMessage = combineRouteFirstMessages(
+                                completion.message, null, result,
+                            )
+                            status.text = decorateFinal(finalMessage)
+                            updateTripState(finalMessage)
+                            return@runOnUiThread
+                        }
+                        status.text = decorateFinal(
+                            "Route sent to watch. " +
+                                "Sending road underlay...",
+                        )
+                        val roadsLabel = if (result.attempts.size > 1) {
+                            "roads [" + result.attempts.joinToString(", ") {
+                                "${it.endpointHost} " +
+                                    "${formatSeconds(it.elapsedMs)} " +
+                                    it.outcome
+                            } + "]"
+                        } else {
+                            "roads"
+                        }
+                        sender.sendUnderlayUpdate(
+                            route, simplified, result.roads,
+                            listOf(
+                                PhaseTiming(roadsLabel, result.elapsedMs),
+                            ),
+                            shareStartedAtMs,
+                            onComplete = { underlay ->
+                                if (!shareGate.isCurrent(generation)) {
+                                    return@sendUnderlayUpdate
+                                }
+                                processingInFlight = false
+                                val finalMessage =
+                                    combineRouteFirstMessages(
+                                        completion.message, underlay, result,
+                                    )
+                                status.text = decorateFinal(finalMessage)
+                                updateTripState(finalMessage)
+                            },
+                        ) { progress ->
+                            if (shareGate.isCurrent(generation)) {
+                                status.text = decorateFinal(progress)
+                            }
+                        }
+                    }
+                }
+            },
+        ) { progress ->
+            if (shareGate.isCurrent(generation)) {
+                status.text = progress
+            }
+        }
+    }
+
     private fun startProcessing(shared: String, activityType: ActivityType) {
         val mock = mockInjection
         prepareSender()
@@ -1304,45 +1440,31 @@ class MainActivity : AppCompatActivity() {
                     SystemClock.elapsedRealtime() - routeStartedAtMs
                 val simplified = PolylineSimplifier.simplify(route.points)
                 if (!shareGate.isCurrent(generation)) return@thread
+                // Route first (issue #65): the underlay fetch runs
+                // in parallel with the route transfer and follows
+                // as a separate update, so a slow or failing
+                // Overpass request cannot delay or lose the route.
+                // Its failure reason still reaches the final
+                // status (issue #21).
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
-                        status.text = "Fetching surrounding roads..."
-                    }
-                }
-                // The underlay is best-effort: a slow or failing Overpass
-                // request must not lose the route itself. The failure
-                // reason travels with the send so the final status can
-                // say why there is no underlay (issue #21).
-                val roadResult = fetchMapLines(simplified)
-                val roadsLabel = if (roadResult.attempts.size > 1) {
-                    "roads [" + roadResult.attempts.joinToString(", ") {
-                        "${it.endpointHost} ${formatSeconds(it.elapsedMs)} ${it.outcome}"
-                    } + "]"
-                } else {
-                    "roads"
-                }
-                val priorTimings = listOf(
-                    PhaseTiming("resolve", resolveMs),
-                    PhaseTiming("route", routeMs),
-                    PhaseTiming(roadsLabel, roadResult.elapsedMs),
-                )
-                runOnUiThread {
-                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Sending route to watch..."
                         recordTrip(
-                            TripKind.ROUTE, simplified, roadResult.roads,
+                            TripKind.ROUTE, simplified, emptyList(),
                             distanceMeters = route.distanceMeters,
                         )
-                        sender.send(
-                            route, simplified, roadResult.roads,
-                            roadResult.failureReason, activityType,
-                            priorTimings, shareStartedAtMs,
-                        ) { message ->
-                            processingInFlight = false
-                            if (shareGate.isCurrent(generation)) {
-                                status.text = message
-                                updateTripState(message)
-                            }
-                        }
+                        sendRouteFirst(
+                            generation = generation,
+                            route = route,
+                            simplified = simplified,
+                            activityType = activityType,
+                            priorTimings = listOf(
+                                PhaseTiming("resolve", resolveMs),
+                                PhaseTiming("route", routeMs),
+                            ),
+                            shareStartedAtMs = shareStartedAtMs,
+                            fetchUnderlay = { fetchMapLines(simplified) },
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -1790,10 +1912,11 @@ class MainActivity : AppCompatActivity() {
     /**
      * Sends a parsed GPX route through the existing transfer
      * (#106, go-to-start #114): simplified to the watch point
-     * budget, road/trail
-     * underlay fetched best-effort (paths and tracks included,
-     * unlike road routes), then the same chunk send and
-     * recording start as a Google-routed share.
+     * budget and sent route-first (issue #65), with the
+     * road/trail underlay (paths and tracks included, unlike
+     * road routes) fetched in parallel and following as an
+     * update. Recording starts with the route, as for a
+     * Google-routed share.
      */
     private fun startGpxProcessing(
         route: GpxRoute,
@@ -1808,7 +1931,7 @@ class MainActivity : AppCompatActivity() {
         status.text = if (goToStart) {
             "Routing to the GPX start..."
         } else {
-            "Fetching surrounding roads..."
+            "Sending route to watch..."
         }
         thread {
             try {
@@ -1858,42 +1981,33 @@ class MainActivity : AppCompatActivity() {
                         plan.approachDistanceMeters / 1_000.0,
                     )
                 }
-                runOnUiThread {
-                    if (shareGate.isCurrent(generation)) {
-                        status.text = "Fetching surrounding roads..."
-                    }
-                }
-                val roadsStartedAtMs = SystemClock.elapsedRealtime()
-                val roadResult = fetchMapLines(
-                    simplified,
-                    highwayClasses =
-                        OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
-                )
-                val roadsMs =
-                    SystemClock.elapsedRealtime() - roadsStartedAtMs
                 if (!shareGate.isCurrent(generation)) return@thread
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
+                        status.text = "Sending route to watch..."
                         recordTrip(
-                            TripKind.GPX, simplified, roadResult.roads,
+                            TripKind.GPX, simplified, emptyList(),
                             distanceMeters = sendRoute.distanceMeters,
                         )
-                        sender.send(
-                            sendRoute,
-                            simplified,
-                            roadResult.roads,
-                            roadResult.failureReason,
-                            activityType,
-                            listOf(PhaseTiming("roads", roadsMs)),
-                            startedAtMs,
-                        ) { message ->
-                            processingInFlight = false
-                            if (shareGate.isCurrent(generation)) {
-                                status.text = GpxParser.summary(route) +
+                        sendRouteFirst(
+                            generation = generation,
+                            route = sendRoute,
+                            simplified = simplified,
+                            activityType = activityType,
+                            priorTimings = emptyList(),
+                            shareStartedAtMs = startedAtMs,
+                            fetchUnderlay = {
+                                fetchMapLines(
+                                    simplified,
+                                    highwayClasses = OverpassRoads
+                                        .SURROUNDING_HIGHWAY_CLASSES,
+                                )
+                            },
+                            decorateFinal = { message ->
+                                GpxParser.summary(route) +
                                     "\n" + note + message
-                                updateTripState(message)
-                            }
-                        }
+                            },
+                        )
                     }
                 }
             } catch (e: Exception) {

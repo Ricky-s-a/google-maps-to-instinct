@@ -8,9 +8,19 @@ import com.garmin.android.connectiq.ConnectIQ
 import java.lang.ref.WeakReference
 
 /**
+ * Final outcome of one transfer, for callers that chain a second
+ * transfer after the first (issue #65). [message] is the same
+ * final text [GarminRouteSender.send]'s onResult receives.
+ */
+data class SendCompletion(val success: Boolean, val message: String)
+
+/**
  * Sends a simplified route (plus the road underlay) to the watch app.
  * [onResult] receives progress updates and exactly one final message
- * (success or failure), always on the main thread.
+ * (success or failure), always on the main thread. The optional
+ * onComplete receives that final outcome once, after the final
+ * onResult, so a caller can chain the road-underlay follow-up
+ * (issue #65) without parsing progress text.
  */
 interface GarminRouteSender {
     fun send(
@@ -25,8 +35,38 @@ interface GarminRouteSender {
         priorTimings: List<PhaseTiming> = emptyList(),
         /** Monotonic start of the whole share, for the total. */
         shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
+        /**
+         * True when this route goes first and its road underlay
+         * follows separately (issue #65); the final message then
+         * says the underlay is pending instead of claiming no
+         * roads were found.
+         */
+        underlayPending: Boolean = false,
+        onComplete: ((SendCompletion) -> Unit)? = null,
         onResult: (String) -> Unit,
     )
+
+    /**
+     * Sends the road underlay for a route already sent on its own
+     * (issue #65), as a protocol version 5 follow-up the watch
+     * merges only into that exact route. Default implementations
+     * report an error; the real sender and the debug file sender
+     * override this.
+     */
+    fun sendUnderlayUpdate(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        priorTimings: List<PhaseTiming> = emptyList(),
+        shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
+        onComplete: ((SendCompletion) -> Unit)? = null,
+        onResult: (String) -> Unit,
+    ) {
+        val message =
+            "Error: road underlay follow-up is not supported by this sender."
+        onResult(message)
+        onComplete?.invoke(SendCompletion(false, message))
+    }
 
     /**
      * Sends a route-less surrounding map (issue #107). Default
@@ -40,9 +80,13 @@ interface GarminRouteSender {
         underlayFailure: String?,
         priorTimings: List<PhaseTiming> = emptyList(),
         shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
+        onComplete: ((SendCompletion) -> Unit)? = null,
         onResult: (String) -> Unit,
     ) {
-        onResult("Error: surrounding map is not supported by this sender.")
+        val message =
+            "Error: surrounding map is not supported by this sender."
+        onResult(message)
+        onComplete?.invoke(SendCompletion(false, message))
     }
 
     /** Cancels any running transfer without a final callback. */
@@ -81,6 +125,48 @@ internal fun underlayStatus(
         (underlayFailure?.let { "; $it" } ?: "")
     underlayFailure != null -> "no road underlay: $underlayFailure"
     else -> "no roads found nearby"
+}
+
+/**
+ * Final status text for a route-first send (issue #65): the
+ * route message (whose underlay part still says "road underlay
+ * pending") combined with how the underlay actually ended.
+ * [underlay] is the follow-up transfer outcome, or null when no
+ * follow-up was sent because the fetch failed or found no roads
+ * ([fetchResult] then carries the reason). A missing underlay
+ * always states that the route send itself succeeded, so a road
+ * failure never reads as a route failure.
+ */
+internal fun combineRouteFirstMessages(
+    routeMessage: String,
+    underlay: SendCompletion?,
+    fetchResult: RoadFetchResult?,
+): String = when {
+    underlay != null && underlay.success ->
+        routeMessage.replace(
+            "road underlay pending", "road underlay sent separately",
+        ) + "\n" + underlay.message
+    underlay != null ->
+        routeMessage.replace(
+            "road underlay pending", "road underlay failed to send",
+        ) + "\nRoad underlay send failed: " +
+            underlay.message.lineSequence().firstOrNull().orEmpty() +
+            "\nThe route send itself succeeded; only the road " +
+            "underlay is missing."
+    else -> {
+        val replaced = routeMessage.replace(
+            "road underlay pending",
+            underlayStatus(0, 0, fetchResult?.failureReason),
+        )
+        val failure = fetchResult?.failureReason
+        if (failure == null) {
+            replaced
+        } else {
+            replaced + "\nRoad fetch failed: $failure. " +
+                "The route send itself succeeded; only the road " +
+                "underlay is missing."
+        }
+    }
 }
 
 /**
@@ -195,6 +281,11 @@ class ConnectIqGarminRouteSender internal constructor(
         // when the transfer is created (after encoding).
         val sendCalledAtMs: Long,
         val onResult: (String) -> Unit,
+        /** True for a route-first send awaiting its underlay (#65). */
+        val underlayPending: Boolean = false,
+        /** True for the version 5 underlay follow-up itself (#65). */
+        val underlayUpdate: Boolean = false,
+        val onComplete: ((SendCompletion) -> Unit)? = null,
     ) {
         var firstChunkAtMs: Long = 0L
         var graceStartedAtMs: Long = 0L
@@ -229,6 +320,8 @@ class ConnectIqGarminRouteSender internal constructor(
         activityType: ActivityType,
         priorTimings: List<PhaseTiming>,
         shareStartedAtMs: Long,
+        underlayPending: Boolean,
+        onComplete: ((SendCompletion) -> Unit)?,
         onResult: (String) -> Unit,
     ) {
         val encoded = try {
@@ -236,7 +329,9 @@ class ConnectIqGarminRouteSender internal constructor(
                 route, simplified, roads, transferIdProvider(), activityType,
             )
         } catch (e: Exception) {
-            postResult(onResult, "Error: could not encode route (${e.message})")
+            val message = "Error: could not encode route (${e.message})"
+            postResult(onResult, message)
+            postCompletion(onComplete, SendCompletion(false, message))
             return
         }
         startTransfer(
@@ -249,6 +344,44 @@ class ConnectIqGarminRouteSender internal constructor(
                 shareStartedAtMs,
                 clock(),
                 onResult,
+                underlayPending = underlayPending,
+                onComplete = onComplete,
+            ),
+        )
+    }
+
+    override fun sendUnderlayUpdate(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
+        onComplete: ((SendCompletion) -> Unit)?,
+        onResult: (String) -> Unit,
+    ) {
+        val encoded = try {
+            RoutePayload.encodeUnderlayUpdate(
+                route, simplified, roads, transferIdProvider(),
+            )
+        } catch (e: Exception) {
+            val message =
+                "Error: could not encode road underlay (${e.message})"
+            postResult(onResult, message)
+            postCompletion(onComplete, SendCompletion(false, message))
+            return
+        }
+        startTransfer(
+            Transfer(
+                route.distanceMeters,
+                false,
+                encoded,
+                underlayFailure = null,
+                priorTimings = priorTimings,
+                shareStartedAtMs = shareStartedAtMs,
+                sendCalledAtMs = clock(),
+                onResult = onResult,
+                underlayUpdate = true,
+                onComplete = onComplete,
             ),
         )
     }
@@ -260,6 +393,7 @@ class ConnectIqGarminRouteSender internal constructor(
         underlayFailure: String?,
         priorTimings: List<PhaseTiming>,
         shareStartedAtMs: Long,
+        onComplete: ((SendCompletion) -> Unit)?,
         onResult: (String) -> Unit,
     ) {
         val encoded = try {
@@ -267,7 +401,9 @@ class ConnectIqGarminRouteSender internal constructor(
                 center, roads, radiusMeters, transferIdProvider(),
             )
         } catch (e: Exception) {
-            postResult(onResult, "Error: could not encode map (${e.message})")
+            val message = "Error: could not encode map (${e.message})"
+            postResult(onResult, message)
+            postCompletion(onComplete, SendCompletion(false, message))
             return
         }
         startTransfer(
@@ -280,6 +416,7 @@ class ConnectIqGarminRouteSender internal constructor(
                 shareStartedAtMs,
                 clock(),
                 onResult,
+                onComplete = onComplete,
             ),
         )
     }
@@ -294,7 +431,12 @@ class ConnectIqGarminRouteSender internal constructor(
                 // Supersede the running transfer; it is shut down and the
                 // new one starts from finishLocked via the pending slot.
                 pending?.let {
-                    postResult(it.onResult, "Route send superseded by a newer share.")
+                    val message =
+                        "Route send superseded by a newer share."
+                    postResult(it.onResult, message)
+                    postCompletion(
+                        it.onComplete, SendCompletion(false, message),
+                    )
                 }
                 pending = transfer
                 val old = active
@@ -629,8 +771,11 @@ class ConnectIqGarminRouteSender internal constructor(
                     executeActionLocked(transfer, transfer.sequencer.onGraceTimeout())
                 }
             }
-            is TransferSequencer.Action.FinishSuccess ->
-                finishLocked(transfer, successMessage(transfer, action.watchConfirmed))
+            is TransferSequencer.Action.FinishSuccess -> finishLocked(
+                transfer,
+                successMessage(transfer, action.watchConfirmed),
+                success = true,
+            )
             is TransferSequencer.Action.Fail -> finishLocked(transfer, action.message)
             TransferSequencer.Action.None -> Unit
         }
@@ -648,7 +793,10 @@ class ConnectIqGarminRouteSender internal constructor(
      * one. The key itself is never logged.
      */
     private fun sendRerouteKeyLocked(transfer: Transfer) {
-        if (transfer.surroundingMap) return
+        // An underlay follow-up (#65) carries no key: the key
+        // provisioned with the route itself stays bound to that
+        // route on the watch, untouched by the follow-up.
+        if (transfer.surroundingMap || transfer.underlayUpdate) return
         val message = RerouteKeyMessage.encode(
             transfer.encoded.transferId, rerouteApiKey,
         ) ?: return
@@ -682,11 +830,17 @@ class ConnectIqGarminRouteSender internal constructor(
 
     private fun successMessage(transfer: Transfer, watchConfirmed: Boolean): String {
         val encoded = transfer.encoded
-        val underlay = underlayStatus(
-            encoded.roadCount, encoded.roadPointCount,
-            transfer.underlayFailure,
-            hasLayers = encoded.version >= RoutePayload.VERSION,
-        )
+        val underlay = if (transfer.underlayPending) {
+            // Route-first send (#65): the underlay result is not
+            // known yet and must not read as "no roads found".
+            "road underlay pending"
+        } else {
+            underlayStatus(
+                encoded.roadCount, encoded.roadPointCount,
+                transfer.underlayFailure,
+                hasLayers = encoded.hasLayers,
+            )
+        }
         val confirmation = if (watchConfirmed) {
             "confirmed by watch"
         } else {
@@ -699,6 +853,14 @@ class ConnectIqGarminRouteSender internal constructor(
         if (transfer.surroundingMap) {
             return "Surrounding map sent to watch: $underlay, " +
                 "no route, no recording ($confirmation). " +
+                "Map data (c) OpenStreetMap contributors."
+        }
+        if (transfer.underlayUpdate) {
+            // The watch merges this only into the identical route
+            // already shown and drops it otherwise (#65), which
+            // the phone cannot observe beyond the acknowledgement.
+            return "Road underlay sent to watch: $underlay " +
+                "($confirmation). " +
                 "Map data (c) OpenStreetMap contributors."
         }
         val reroute = if (transfer.rerouteKeySent) {
@@ -728,10 +890,14 @@ class ConnectIqGarminRouteSender internal constructor(
         }
         postResult(
             transfer.onResult,
-            if (transfer.surroundingMap) {
-                "Sending map to watch... ${index + 1}/${chunks.size}"
-            } else {
-                "Sending route to watch... ${index + 1}/${chunks.size}"
+            when {
+                transfer.surroundingMap ->
+                    "Sending map to watch... ${index + 1}/${chunks.size}"
+                transfer.underlayUpdate ->
+                    "Sending road underlay to watch... " +
+                        "${index + 1}/${chunks.size}"
+                else ->
+                    "Sending route to watch... ${index + 1}/${chunks.size}"
             },
         )
         // If the send-status callback itself never arrives, treat it
@@ -833,7 +999,11 @@ class ConnectIqGarminRouteSender internal constructor(
         finishLocked(transfer, message)
     }
 
-    private fun finishLocked(transfer: Transfer, message: String) {
+    private fun finishLocked(
+        transfer: Transfer,
+        message: String,
+        success: Boolean = false,
+    ) {
         if (transfer.finished) return
         transfer.finished = true
         cancelTimeoutLocked(transfer)
@@ -843,7 +1013,12 @@ class ConnectIqGarminRouteSender internal constructor(
         transfer.chunkTimeouts.clear()
         if (active === transfer) active = null
         shutdownLocked(transfer)
-        postResult(transfer.onResult, message + "\n" + timingSummary(transfer))
+        val finalMessage = message + "\n" + timingSummary(transfer)
+        postResult(transfer.onResult, finalMessage)
+        postCompletion(
+            transfer.onComplete,
+            SendCompletion(success, finalMessage),
+        )
         // If shutdown does not call back (e.g. init never completed),
         // still start a pending transfer shortly after.
         scheduler.postDelayed(1_000) {
@@ -942,6 +1117,15 @@ class ConnectIqGarminRouteSender internal constructor(
 
     private fun postResult(onResult: (String) -> Unit, message: String) {
         scheduler.post { onResult(message) }
+    }
+
+    private fun postCompletion(
+        onComplete: ((SendCompletion) -> Unit)?,
+        completion: SendCompletion,
+    ) {
+        if (onComplete != null) {
+            scheduler.post { onComplete(completion) }
+        }
     }
 
     private fun Double.format(digits: Int) = "%.${digits}f".format(this)

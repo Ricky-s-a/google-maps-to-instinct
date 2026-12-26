@@ -35,7 +35,8 @@ Personal prototype. Watch route display, turn vibration, road
 underlay, activity recording, and the Android share -> Google
 Routes API -> Overpass pipeline are implemented. The Android ->
 watch send uses Connect IQ Mobile SDK protocol version 3 chunks (version 4 when a
-detailed-map layer is selected)
+detailed-map layer is selected; the route goes first and the road
+underlay follows as a version 5 update, issue #65)
 with pacing; watch acknowledgements are a bonus signal only
 (issue #24), so the phone distinguishes watch-confirmed delivery
 from unconfirmed delivery. See issues for the roadmap and the
