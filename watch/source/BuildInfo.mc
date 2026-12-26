@@ -2,7 +2,7 @@
 // during real-device checks (issue #67). Update COMMIT to the short
 // git commit before building a .prg for a device check; the Android
 // app embeds its commit automatically via BuildConfig.
-class BuildInfo {
+module BuildInfo {
     const VERSION = "0.1.0";
     const COMMIT = "dev";
 }
