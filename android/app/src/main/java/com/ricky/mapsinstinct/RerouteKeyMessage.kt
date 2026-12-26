@@ -12,7 +12,11 @@ package com.ricky.mapsinstinct
  * `GOOGLE_REROUTE_API_KEY` in the gitignored
  * android/secrets.properties and handed to the watch in this
  * dedicated phone-app message, bound to the route transfer id
- * it belongs to. The watch keeps it in memory only; it is
+ * it belongs to. Until distribution the owner runs a single
+ * key (issue #146): when no dedicated key is configured the
+ * companion main key is used instead, and separating the
+ * keys is revisited before distributing the app. The watch
+ * keeps it in memory only; it is
  * never part of the route payload, golden fixtures or debug
  * chunk files, and must never be logged.
  *
@@ -38,11 +42,18 @@ internal object RerouteKeyMessage {
     fun isUsable(key: String): Boolean = KEY_PATTERN.matches(key)
 
     /**
+     * The key to provision: the dedicated reroute key when
+     * configured, otherwise the companion main key (single-key
+     * operation until distribution, issue #146). Blank or
+     * whitespace-only values count as unset.
+     */
+    fun resolveKey(rerouteKey: String, mainKey: String): String =
+        rerouteKey.trim().ifEmpty { mainKey.trim() }
+
+    /**
      * The provisioning message for [transferId], or null when
      * no usable key is configured (rerouting then stays
-     * disabled on the watch; there is deliberately no
-     * fallback to the companion's main API key, whose leak
-     * would expose more than rerouting).
+     * disabled on the watch).
      */
     fun encode(transferId: Int, key: String): List<Int>? {
         if (transferId <= 0 || !isUsable(key)) return null

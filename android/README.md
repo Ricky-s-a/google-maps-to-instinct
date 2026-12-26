@@ -45,7 +45,17 @@ the activity while navigating.
   `intermediates` field and the watch shows one route line through
   them (no waypoint markers / arrival detection, no protocol
   change). A name-only stop fails closed instead of being dropped
-  or guessed; confirmed name resolution is issue #58.
+  or guessed. A single name-only destination (station, shop or
+  address, including a short link resolving to one, issue #58) is
+  resolved with the Places API (New) text search already used by
+  in-app place search (#105): candidates are shown with name,
+  address, distance from here and coordinates, and the user must
+  pick and confirm one before the activity picker -- a same-named
+  place is never sent unconfirmed, and no candidate or a cancel
+  sends nothing and guides a re-share. This needs Places API
+  (New) enabled for the same API key (see #105); a rejected
+  search shows that setup hint. Coordinate shares are unchanged
+  and still go straight to the picker.
 - GPX import (issue #106): the "GPXファイルを開く" button on the
   entry card, plus VIEW /
   SEND intent filters for `application/gpx+xml` (and XML types),
@@ -148,9 +158,10 @@ Routes API only, with its own daily quota cap (personal use: e.g.
 `GOOGLE_REROUTE_API_KEY` in the same `secrets.properties`. It is
 sent to the watch with each shared route and kept in watch memory
 only (ADR-0008); the final status text says `auto-reroute ready`
-or `auto-reroute off (no reroute key)`. Leave it unset to disable
-rerouting -- the main key above is never used as a fallback, so
-revoking the reroute key does not break routing or place search.
+or `auto-reroute off (no reroute key)`. Until distribution the
+owner runs a single key (issue #146): leaving
+`GOOGLE_REROUTE_API_KEY` unset falls back to the main key above,
+and separating the keys is revisited before distributing the app.
 
 ## Build
 
