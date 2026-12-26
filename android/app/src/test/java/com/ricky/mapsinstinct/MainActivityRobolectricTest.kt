@@ -371,101 +371,248 @@ class MainActivityRobolectricTest {
         }
     }
 
-    @Test
-    fun placeSearchConfirmsCandidateBeforePicker() {
-        // Recorded Places fixture via the debug mock seam (#100,
-        // #105): synthetic names, no real key or account.
-        val placesJson = """
-            {"places": [
-              {"displayName": {"text": "Example Station"},
-               "formattedAddress": "1 Example Town, Tokyo",
-               "location": {"latitude": 35.714167,
-                            "longitude": 139.777222}},
-              {"displayName": {"text": "Example Station"},
-               "formattedAddress": "9 Other Town, Osaka",
-               "location": {"latitude": 34.702485,
-                            "longitude": 135.495951}}
-            ]}
-        """.trimIndent()
-        val intent = Intent(
+    /**
+     * Recorded-fixture intent for place search (issues #105,
+     * #150): synthetic places, one recorded route per travel
+     * mode (different distance/duration, so a segment switch is
+     * observable), and synthetic OSM grid roads. Extra keys are
+     * literals: they exist only in the debug source set.
+     */
+    private fun placeSearchIntent(): Intent =
+        Intent(
             ApplicationProvider.getApplicationContext(),
             MainActivity::class.java,
         ).apply {
             putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
             putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 35.681236)
             putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", 139.767125)
-            putExtra("com.ricky.mapsinstinct.mock.PLACES_JSON", placesJson)
+            putExtra(
+                "com.ricky.mapsinstinct.mock.PLACES_JSON",
+                """
+                {"places": [
+                  {"displayName": {"text": "Example Station"},
+                   "formattedAddress": "1 Example Town, Tokyo",
+                   "location": {"latitude": 35.714167,
+                                "longitude": 139.777222}},
+                  {"displayName": {"text": "Example Station"},
+                   "formattedAddress": "9 Other Town, Osaka",
+                   "location": {"latitude": 34.702485,
+                                "longitude": 135.495951}}
+                ]}
+                """.trimIndent(),
+            )
+            // Walk: 4.2 km / 55 min.
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON",
+                "{\"routes\": [{\"distanceMeters\": 4200," +
+                    "\"duration\": \"3300s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"w~wxEqgatYgi@qGod@kHod@fEod@wQar@s_@\"}}]}",
+            )
+            // Bicycle: 3.9 km / 15 min.
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON_BICYCLE",
+                "{\"routes\": [{\"distanceMeters\": 3900," +
+                    "\"duration\": \"900s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"w~wxEqgatYwu@m]_q@oK_q@kHar@wI\"}}]}",
+            )
+            // Drive (motorbike): 5.1 km / 12 min.
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON_DRIVE",
+                "{\"routes\": [{\"distanceMeters\": 5100," +
+                    "\"duration\": \"720s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"w~wxEqgatYw\\\\pk@o}@oK_jA_q@qe@cl@\"}}]}",
+            )
+            putExtra(
+                "com.ricky.mapsinstinct.mock.OVERPASS_JSON",
+                """
+                {"version":0.6,"elements":[
+                  {"type":"way","id":1,"tags":{"highway":"primary"},
+                   "geometry":[{"lat":35.6800,"lon":139.7600},
+                               {"lat":35.6950,"lon":139.7700},
+                               {"lat":35.7160,"lon":139.7790}]},
+                  {"type":"way","id":2,"tags":{"highway":"secondary"},
+                   "geometry":[{"lat":35.6820,"lon":139.7820},
+                               {"lat":35.6980,"lon":139.7720},
+                               {"lat":35.7140,"lon":139.7640}]},
+                  {"type":"way","id":3,"tags":{"highway":"residential"},
+                   "geometry":[{"lat":35.6880,"lon":139.7580},
+                               {"lat":35.6880,"lon":139.7850}]},
+                  {"type":"way","id":4,"tags":{"highway":"residential"},
+                   "geometry":[{"lat":35.7000,"lon":139.7580},
+                               {"lat":35.7000,"lon":139.7850}]},
+                  {"type":"way","id":5,"tags":{"highway":"residential"},
+                   "geometry":[{"lat":35.6800,"lon":139.7660},
+                               {"lat":35.7160,"lon":139.7660}]},
+                  {"type":"way","id":6,"tags":{"highway":"residential"},
+                   "geometry":[{"lat":35.6800,"lon":139.7760},
+                               {"lat":35.7160,"lon":139.7760}]}
+                ]}
+                """.trimIndent(),
+            )
         }
-        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+
+    private fun <T : View> findView(
+        root: View,
+        type: Class<T>,
+        match: (T) -> Boolean,
+    ): T? {
+        if (type.isInstance(root) && match(type.cast(root))) {
+            return type.cast(root)
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findView(root.getChildAt(i), type, match)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findByTag(activity: MainActivity, tag: String): View? =
+        findView(activity.window.decorView, View::class.java) {
+            it.tag == tag
+        }
+
+    /** Searches, picks the first candidate, waits for the preview. */
+    private fun openPlaceConfirmation(activity: MainActivity) {
+        val decor = activity.window.decorView
+        val input = findView(decor, EditText::class.java) { true }
+        assertNotNull("search input not found", input)
+        input!!.setText("Example Station")
+        val search = findView(decor, Button::class.java) {
+            it.text?.toString() == "探す"
+        }
+        assertNotNull("search button not found", search)
+        search!!.performClick()
+        // Search runs on a background thread; wait for the
+        // candidate dialog to appear on the main looper.
+        var dialog = latestDialog()
+        var waitedMs = 0
+        while ((dialog == null || !dialog.isShowing) && waitedMs < 5_000) {
+            Thread.sleep(50)
+            idle()
+            waitedMs += 50
+            dialog = latestDialog()
+        }
+        assertNotNull("candidate dialog not shown", dialog)
+        val candidateTexts = dialogTexts(dialog!!).joinToString("\n")
+        assertTrue(candidateTexts, candidateTexts.contains("Example Town"))
+        assertTrue(candidateTexts, candidateTexts.contains("Other Town"))
+        // Picking a candidate only opens the confirmation screen;
+        // nothing is routed to the watch or sent yet.
+        val list = findView(
+            dialog.window!!.decorView, ListView::class.java,
+        ) { true }
+        assertNotNull("candidate list not found", list)
+        list!!.performItemClick(
+            list.getChildAt(0) ?: list, 0, list.getItemIdAtPosition(0),
+        )
+        idle()
+        assertNotNull(
+            "confirmation screen not shown",
+            findByTag(activity, "place-confirm-screen"),
+        )
+        // The walk preview (recorded route + OSM roads) loads on a
+        // background thread.
+        val summary = waitForStatus(activity, "4.2 km")
+        assertTrue(summary, summary.contains("約55分"))
+    }
+
+    private fun renderToPng(activity: MainActivity, name: String) {
+        val decor = activity.window.decorView
+        val width = 1080
+        val height = 2400
+        decor.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+        )
+        decor.layout(0, 0, width, height)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        decor.draw(Canvas(bitmap))
+        val colours = HashSet<Int>()
+        var y = 0
+        while (y < height) {
+            var x = 0
+            while (x < width) {
+                colours.add(bitmap.getPixel(x, y))
+                x += 16
+            }
+            y += 16
+        }
+        assertTrue("$name screenshot looks blank: $colours", colours.size > 4)
+        val outDir = File("build/robolectric-screenshots").apply { mkdirs() }
+        val outFile = File(outDir, name)
+        FileOutputStream(outFile).use { stream ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+        }
+        assertTrue(outFile.absolutePath, outFile.length() > 1_000)
+    }
+
+    @Test
+    fun placeSearchConfirmationShowsMapSheetAndModeSwitch() {
+        ActivityScenario.launch<MainActivity>(placeSearchIntent()).use { scenario ->
             scenario.onActivity { activity ->
-                fun <T : View> findView(
-                    root: View,
-                    type: Class<T>,
-                    match: (T) -> Boolean,
-                ): T? {
-                    if (type.isInstance(root) && match(type.cast(root))) {
-                        return type.cast(root)
-                    }
-                    if (root is ViewGroup) {
-                        for (i in 0 until root.childCount) {
-                            findView(root.getChildAt(i), type, match)
-                                ?.let { return it }
-                        }
-                    }
-                    return null
+                openPlaceConfirmation(activity)
+                val texts = statusText(activity)
+                // Bottom sheet: destination, address, segment,
+                // one large send button, attribution.
+                for (expected in listOf(
+                    "Example Station",
+                    "1 Example Town, Tokyo",
+                    "徒歩", "自転車", "バイク",
+                    "時計へ送る",
+                    "OpenStreetMap",
+                )) {
+                    assertTrue(
+                        "$expected missing from $texts",
+                        texts.contains(expected),
+                    )
                 }
-                val decor = activity.window.decorView
-                val input = findView(decor, EditText::class.java) { true }
-                assertNotNull("search input not found", input)
-                input!!.setText("Example Station")
-                val search = findView(decor, Button::class.java) {
-                    it.text?.toString() == "探す"
-                }
-                assertNotNull("search button not found", search)
-                search!!.performClick()
-                // Search runs on a background thread; wait for the
-                // candidate dialog to appear on the main looper.
-                var dialog = latestDialog()
-                var waitedMs = 0
-                while ((dialog == null || !dialog.isShowing) &&
-                    waitedMs < 5_000
-                ) {
-                    Thread.sleep(50)
-                    idle()
-                    waitedMs += 50
-                    dialog = latestDialog()
-                }
-                assertNotNull("candidate dialog not shown", dialog)
-                val candidateTexts = dialogTexts(dialog!!).joinToString("\n")
-                assertTrue(candidateTexts, candidateTexts.contains("Example Town"))
-                assertTrue(candidateTexts, candidateTexts.contains("Other Town"))
-                // Picking a candidate only opens the confirmation;
-                // nothing is routed or sent yet.
-                val list = findView(
-                    dialog.window!!.decorView, ListView::class.java,
-                ) { true }
-                assertNotNull("candidate list not found", list)
-                list!!.performItemClick(
-                    list.getChildAt(0) ?: list, 0, list.getItemIdAtPosition(0),
-                )
+                assertNotNull(findByTag(activity, "place-confirm-map"))
+                assertNotNull(findByTag(activity, "place-confirm-sheet"))
+                assertNotNull(findByTag(activity, "place-confirm-topbar"))
+                val send = findByTag(activity, "place-confirm-send")
+                assertNotNull(send)
+                assertTrue(send!!.isEnabled)
+                renderToPng(activity, "place-confirm-walk.png")
+
+                // Segment switch re-computes route, distance and
+                // duration from the per-mode recorded response.
+                findByTag(activity, "place-mode-BIKE")!!.performClick()
                 idle()
-                val confirm = latestDialog()
-                assertNotNull("confirmation dialog not shown", confirm)
-                val confirmTexts = dialogTexts(confirm!!).joinToString("\n")
-                assertTrue(confirmTexts, confirmTexts.contains("Example Station"))
-                assertTrue(confirmTexts, confirmTexts.contains("Example Town"))
-                clickDialogButton(confirm, "Use this place")
+                var summary = waitForStatus(activity, "3.9 km")
+                assertTrue(summary, summary.contains("約15分"))
+                renderToPng(activity, "place-confirm-bike.png")
+
+                findByTag(activity, "place-mode-MOTO")!!.performClick()
+                idle()
+                summary = waitForStatus(activity, "5.1 km")
+                assertTrue(summary, summary.contains("約12分"))
+
+                // Back to bicycle (cached preview), then the big
+                // send button opens the existing activity picker
+                // pre-selected to Cycling.
+                findByTag(activity, "place-mode-BIKE")!!.performClick()
+                idle()
+                summary = waitForStatus(activity, "3.9 km")
+                assertTrue(summary, summary.contains("約15分"))
+                findByTag(activity, "place-confirm-send")!!.performClick()
+                idle()
                 val picker = latestDialog()
                 assertNotNull("activity picker not shown", picker)
-                // The Material dialog list scrolls, so only the first
-                // rows are rendered; assert on the adapter contents
-                // (same as the share picker test above).
                 val pickerList = picker!!.listView
                 val pickerLabels = (0 until pickerList.adapter.count).map {
                     pickerList.adapter.getItem(it).toString()
                 }
                 assertTrue(pickerLabels.toString(), pickerLabels.contains("Motorbike"))
                 assertTrue(pickerLabels.toString(), pickerLabels.contains("Cycling"))
+                assertEquals(
+                    pickerLabels.toString(),
+                    pickerLabels.indexOf("Cycling"),
+                    pickerList.checkedItemPosition,
+                )
                 clickDialogButton(picker, "Cancel")
                 assertTrue(
                     statusText(activity),
@@ -475,6 +622,52 @@ class MainActivityRobolectricTest {
         }
     }
 
+    @Test
+    fun placeConfirmationBackAndClearSendNothing() {
+        ActivityScenario.launch<MainActivity>(placeSearchIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                openPlaceConfirmation(activity)
+                // Back returns to the candidate list.
+                findByTag(activity, "place-confirm-back")!!.performClick()
+                idle()
+                val dialog = latestDialog()
+                assertNotNull("candidate dialog not reshown", dialog)
+                assertTrue(dialog!!.isShowing)
+                val list = findView(
+                    dialog.window!!.decorView, ListView::class.java,
+                ) { true }
+                list!!.performItemClick(
+                    list.getChildAt(0) ?: list, 0,
+                    list.getItemIdAtPosition(0),
+                )
+                idle()
+                waitForStatus(activity, "4.2 km")
+                // Clear returns to the entry screen with the query
+                // emptied; nothing was sent either way.
+                findByTag(activity, "place-confirm-clear")!!.performClick()
+                idle()
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+                val input = findView(
+                    activity.window.decorView, EditText::class.java,
+                ) { true }
+                assertEquals("", input!!.text.toString())
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "night")
+    fun placeConfirmationDarkScreenshot() {
+        ActivityScenario.launch<MainActivity>(placeSearchIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                openPlaceConfirmation(activity)
+                renderToPng(activity, "place-confirm-dark.png")
+            }
+        }
+    }
 
     private fun gpxIntent(gpx: String): Intent {
         val uri = Uri.parse("content://synthetic/route.gpx")

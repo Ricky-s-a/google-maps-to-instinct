@@ -25,6 +25,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.LinearLayout
@@ -39,9 +40,11 @@ import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.security.SecureRandom
 import java.util.Date
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -112,8 +115,23 @@ class MainActivity : AppCompatActivity() {
     /** Permission explanation dialog currently shown, if any (issue #57). */
     private var permissionDialog: AlertDialog? = null
 
-    /** Place candidate / confirmation dialog, if any (issue #105). */
+    /** Place candidate dialog, if any (issue #105). */
     private var searchDialog: AlertDialog? = null
+
+    /** Entry screen, kept so the place confirmation can return to it. */
+    private var entryScreen: View? = null
+
+    /** Place confirmation screen while shown (issue #150). */
+    private var placeConfirmScreen: View? = null
+
+    /** Back action while the place confirmation is shown (#150). */
+    private var placeConfirmBack: (() -> Unit)? = null
+
+    /** Latest preview fetch; stale results never repaint (#150). */
+    private var placePreviewGeneration = 0
+
+    /** Activity pre-selection kept across the permission gate. */
+    private var pendingInitialActivity: ActivityType? = null
 
     /** True while the system permission dialog result is still pending. */
     private var locationPermissionRequestInFlight = false
@@ -125,7 +143,25 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = ConnectIqGarminRouteSender(this)
-        setContentView(buildEntryScreen())
+        entryScreen = buildEntryScreen()
+        setContentView(entryScreen)
+        // System back on the place confirmation returns to the
+        // candidate list instead of leaving the app (issue #150);
+        // everywhere else the default back behaviour applies.
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val back = placeConfirmBack
+                    if (back != null) {
+                        back()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            },
+        )
         // targetSdk 35 enforces edge-to-edge on Android 15+: the content
         // view is laid out from the top of the screen, behind the status
         // bar. Without insets padding the headline is drawn underneath
@@ -599,6 +635,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        showEntryScreen()
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
         val gpxUri = gpxUriFromIntent(intent)
         // A new share supersedes any picker, processing, or sending
@@ -649,19 +686,24 @@ class MainActivity : AppCompatActivity() {
      * permission gate, then the activity picker. Nothing is routed
      * or sent before the picker choice.
      */
-    private fun handleSharedText(shared: String) {
+    private fun handleSharedText(
+        shared: String,
+        initialActivity: ActivityType? = null,
+    ) {
         if (mockInjection?.origin != null) {
             // An injected origin needs no location permission.
-            showActivityPicker(shared)
+            showActivityPicker(shared, initialActivity)
             return
         }
         when (locationPermissionState()) {
-            LocationPermissionState.PRECISE -> showActivityPicker(shared)
+            LocationPermissionState.PRECISE ->
+                showActivityPicker(shared, initialActivity)
             LocationPermissionState.APPROXIMATE -> {
                 // Keep the shared text so granting precise location can
                 // resume without re-sharing. Approximate location is too
                 // imprecise to use as a walking-route origin.
                 pendingSharedText = shared
+                pendingInitialActivity = initialActivity
                 showApproximateLocationDialog()
             }
             LocationPermissionState.DENIED -> {
@@ -669,6 +711,7 @@ class MainActivity : AppCompatActivity() {
                 // onRequestPermissionsResult, so the first share does not
                 // fail and need re-sharing.
                 pendingSharedText = shared
+                pendingInitialActivity = initialActivity
                 requestLocationPermissions()
             }
         }
@@ -761,7 +804,9 @@ class MainActivity : AppCompatActivity() {
         ) {
             LocationPermissionState.PRECISE -> {
                 pendingSharedText = null
-                showActivityPicker(shared)
+                val initial = pendingInitialActivity
+                pendingInitialActivity = null
+                showActivityPicker(shared, initial)
             }
             LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
             LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -798,7 +843,9 @@ class MainActivity : AppCompatActivity() {
             when (locationPermissionState()) {
                 LocationPermissionState.PRECISE -> {
                     pendingSharedText = null
-                    showActivityPicker(shared)
+                    val initial = pendingInitialActivity
+                    pendingInitialActivity = null
+                    showActivityPicker(shared, initial)
                 }
                 LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
                 LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -846,6 +893,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelPendingShare() {
         stopPreviousShare()
         pendingSharedText = null
+        pendingInitialActivity = null
         pendingSurroundingMap = false
         pendingGpxGoToStart = null
         status.text = "Cancelled; nothing was sent to the watch."
@@ -869,6 +917,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         shareGate.invalidate()
+        placePreviewGeneration++
+        placeConfirmBack = null
+        placeConfirmScreen = null
         activityPicker?.dismiss()
         activityPicker = null
         permissionDialog?.dismiss()
@@ -944,7 +995,7 @@ class MainActivity : AppCompatActivity() {
                 }.toTypedArray(),
             ) { _, which ->
                 searchDialog = null
-                showPlaceConfirmation(candidates[which], from)
+                showPlaceConfirmation(candidates[which], from, candidates)
             }
             .setNegativeButton("Cancel") { _, _ ->
                 searchDialog = null
@@ -957,35 +1008,376 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Returns from the place confirmation to the entry screen. */
+    private fun showEntryScreen() {
+        if (placeConfirmScreen == null) return
+        placeConfirmScreen = null
+        placeConfirmBack = null
+        // Any preview still computing belongs to the screen just
+        // left; its result must not repaint anything.
+        placePreviewGeneration++
+        setContentView(
+            entryScreen ?: buildEntryScreen().also { entryScreen = it },
+        )
+    }
+
+    /**
+     * Place confirmation (issues #105, #150): a full-screen OSM
+     * map preview with the route line and start/goal markers, a
+     * top search bar (back to the candidates, destination name,
+     * clear), and a bottom sheet with the destination, distance
+     * and duration, a walk / bicycle / motorbike segment that
+     * re-computes the route, and one large send button. Sending
+     * reuses the existing pipeline (permission gate, activity
+     * picker pre-selected from the segment, then routing), so
+     * cancelling here or in the picker still sends nothing.
+     *
+     * The preview itself is display only: Google route geometry
+     * is not persisted, and the send re-routes from the freshest
+     * origin instead of trusting a possibly stale preview.
+     * Previews are cached per segment for this confirmation, so
+     * switching back and forth does not re-query Routes/Overpass.
+     */
     private fun showPlaceConfirmation(
         candidate: PlaceCandidate,
         from: GeoPoint?,
+        candidates: List<PlaceCandidate>,
     ) {
         status.text = "Confirm the destination place."
-        searchDialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Send route to this place?")
-            .setMessage(candidate.confirmationText(from))
-            .setPositiveButton("Use this place") { _, _ ->
-                searchDialog = null
-                // Reuse the share pipeline with the confirmed
-                // coordinate: permission gate, activity picker
-                // (walk / cycling / motorbike / ...), then routing.
-                handleSharedText(
-                    String.format(
-                        Locale.US, "%.6f,%.6f",
-                        candidate.point.lat, candidate.point.lon,
-                    ),
-                )
+        var mode = PlaceTravelMode.fromActivity(lastActivityType())
+        val previewCache = mutableMapOf<PlaceTravelMode, PlacePreview>()
+
+        val mapPreview = TripMapPreviewView(this).apply {
+            tag = "place-confirm-map"
+            fullBleed = true
+            visibleTopFraction = 0.08f
+            visibleBottomFraction = 0.20f
+            previewData = MapPreviewData(
+                startPoint = from,
+                destinationPoint = candidate.point,
+                description = "${candidate.name}への地図プレビュー",
+            )
+        }
+        val summary = TextView(this).apply {
+            tag = "place-confirm-summary"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(12))
+        }
+        val activityHint = TextView(this).apply {
+            tag = "place-confirm-activity-hint"
+            textSize = 13f
+            setPadding(0, dp(10), 0, dp(12))
+        }
+        fun refreshActivityHint() {
+            activityHint.text =
+                "記録アクティビティは送信時に選べます" +
+                    "（初期選択: ${mode.defaultActivity.label}）"
+        }
+        val sendButton = pillButton("時計へ送る") {
+            val shared = String.format(
+                Locale.US, "%.6f,%.6f",
+                candidate.point.lat, candidate.point.lon,
+            )
+            showEntryScreen()
+            // Reuse the share pipeline with the confirmed
+            // coordinate: permission gate, activity picker
+            // (pre-selected from the segment), then routing.
+            handleSharedText(shared, mode.defaultActivity)
+        }.apply {
+            tag = "place-confirm-send"
+            textSize = 18f
+            minHeight = dp(64)
+            cornerRadius = dp(32)
+        }
+
+        lateinit var screen: FrameLayout
+        fun applyPreview(preview: PlacePreview) {
+            mapPreview.previewData = MapPreviewData(
+                routePoints = preview.route?.points ?: emptyList(),
+                roads = preview.roads,
+                startPoint = preview.origin,
+                destinationPoint = candidate.point,
+                description = "${candidate.name}への地図プレビュー。" +
+                    preview.summaryText(candidate.point),
+            )
+            summary.text = preview.summaryText(candidate.point)
+            sendButton.isEnabled = true
+        }
+        fun loadPreview(selected: PlaceTravelMode) {
+            previewCache[selected]?.let {
+                applyPreview(it)
+                return
             }
-            .setNegativeButton("Cancel") { _, _ ->
-                searchDialog = null
-                status.text = "Cancelled; nothing was sent to the watch."
+            val generation = ++placePreviewGeneration
+            summary.text = "ルートを計算中…"
+            // Sending mid-computation would race the preview
+            // repaint against the picker; the wait is one fetch.
+            sendButton.isEnabled = false
+            thread {
+                val preview = computePlacePreview(candidate, from, selected)
+                runOnUiThread {
+                    if (placeConfirmScreen !== screen) {
+                        return@runOnUiThread
+                    }
+                    previewCache[selected] = preview
+                    if (generation == placePreviewGeneration) {
+                        applyPreview(preview)
+                    }
+                }
             }
-            .setOnCancelListener {
-                searchDialog = null
-                status.text = "Cancelled; nothing was sent to the watch."
+        }
+
+        val segment = MaterialButtonToggleGroup(this).apply {
+            tag = "place-confirm-segment"
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        for (entry in PlaceTravelMode.entries) {
+            val button = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr
+                    .materialButtonOutlinedStyle,
+            ).apply {
+                id = View.generateViewId()
+                tag = "place-mode-${entry.name}"
+                text = entry.label
+                textSize = 16f
+                minHeight = dp(52)
+                insetTop = 0
+                insetBottom = 0
             }
-            .show()
+            segment.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                ),
+            )
+            if (entry == mode) segment.check(button.id)
+        }
+        segment.addOnButtonCheckedListener { group, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val checked = group.findViewById<View>(checkedId) ?: return@addOnButtonCheckedListener
+            val selected = PlaceTravelMode.entries.firstOrNull {
+                checked.tag == "place-mode-${it.name}"
+            } ?: return@addOnButtonCheckedListener
+            if (selected == mode && previewCache.containsKey(selected)) {
+                return@addOnButtonCheckedListener
+            }
+            mode = selected
+            refreshActivityHint()
+            loadPreview(selected)
+        }
+        refreshActivityHint()
+
+        val backAction: () -> Unit = {
+            showEntryScreen()
+            showPlaceCandidates(candidates, from)
+        }
+        placeConfirmBack = backAction
+        val topBar = MaterialCardView(this).apply {
+            tag = "place-confirm-topbar"
+            radius = dp(28).toFloat()
+            cardElevation = dp(4).toFloat()
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                addView(MaterialButton(
+                    this@MainActivity,
+                    null,
+                    com.google.android.material.R.attr
+                        .materialButtonOutlinedStyle,
+                ).apply {
+                    tag = "place-confirm-back"
+                    text = "←"
+                    contentDescription = "候補に戻る"
+                    minWidth = 0
+                    minimumWidth = dp(52)
+                    minHeight = dp(52)
+                    insetTop = 0
+                    insetBottom = 0
+                    setOnClickListener { backAction() }
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = candidate.name
+                    textSize = 17f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setSingleLine(true)
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(dp(12), 0, dp(12), 0)
+                }, LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                ))
+                addView(MaterialButton(
+                    this@MainActivity,
+                    null,
+                    com.google.android.material.R.attr
+                        .materialButtonOutlinedStyle,
+                ).apply {
+                    tag = "place-confirm-clear"
+                    text = "×"
+                    contentDescription = "検索をクリア"
+                    minWidth = 0
+                    minimumWidth = dp(52)
+                    minHeight = dp(52)
+                    insetTop = 0
+                    insetBottom = 0
+                    setOnClickListener {
+                        showEntryScreen()
+                        searchInput.setText("")
+                        status.text =
+                            "Cancelled; nothing was sent to the watch."
+                    }
+                })
+            })
+        }
+
+        val sheet = MaterialCardView(this).apply {
+            tag = "place-confirm-sheet"
+            radius = dp(28).toFloat()
+            cardElevation = dp(8).toFloat()
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(12), dp(20), dp(20))
+                // Bottom-sheet handle.
+                addView(View(this@MainActivity).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(2).toFloat()
+                        setColor(0xFFBDBDBD.toInt())
+                    }
+                }, LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(12)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = candidate.name
+                    textSize = 22f
+                    setTypeface(typeface, Typeface.BOLD)
+                })
+                if (candidate.address.isNotBlank()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = candidate.address
+                        textSize = 14f
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
+                addView(summary)
+                addView(segment)
+                addView(activityHint)
+                addView(sendButton)
+                addView(TextView(this@MainActivity).apply {
+                    text = "地図データ © OpenStreetMap contributors" +
+                        " ・ ルート Google"
+                    textSize = 11f
+                    setPadding(0, dp(10), 0, 0)
+                })
+            })
+        }
+
+        screen = FrameLayout(this).apply {
+            tag = "place-confirm-screen"
+            addView(
+                mapPreview,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                topBar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP,
+                ).apply {
+                    leftMargin = dp(16)
+                    rightMargin = dp(16)
+                    topMargin = dp(16)
+                },
+            )
+            addView(
+                sheet,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM,
+                ).apply {
+                    leftMargin = dp(12)
+                    rightMargin = dp(12)
+                    bottomMargin = dp(12)
+                },
+            )
+        }
+        placeConfirmScreen = screen
+        setContentView(screen)
+        loadPreview(mode)
+    }
+
+    /**
+     * Computes one confirmation preview (issue #150) on a
+     * background thread: the Google route for [mode] plus the OSM
+     * road lines around it. A missing origin (no precise
+     * permission yet) or a failed route still returns a preview
+     * with the destination and surrounding roads, so the sheet
+     * can explain itself and the send button keeps working
+     * through the existing permission/routing pipeline. Debug
+     * mock shares only ever use recorded responses.
+     */
+    private fun computePlacePreview(
+        candidate: PlaceCandidate,
+        from: GeoPoint?,
+        mode: PlaceTravelMode,
+    ): PlacePreview {
+        val mock = mockInjection
+        fun surroundingRoads(): List<RoadWay> {
+            if (mock != null && mock.overpassResponseJson == null) {
+                return emptyList()
+            }
+            return runCatching {
+                fetchMapLines(
+                    listOf(candidate.point),
+                    surroundingCenter = candidate.point,
+                ).roads
+            }.getOrElse { emptyList() }
+        }
+        val origin = mock?.origin ?: from ?: if (
+            locationPermissionState() == LocationPermissionState.PRECISE
+        ) {
+            runCatching { currentLocation() }.getOrNull()
+        } else {
+            null
+        }
+        if (origin == null) {
+            return PlacePreview(mode, null, null, surroundingRoads())
+        }
+        return try {
+            val route = if (mock != null) {
+                val recorded = mock.routesJsonFor(mode.routesTravelMode)
+                    ?: error("No recorded route for ${mode.routesTravelMode}")
+                GoogleRoutesRouter.parseResponse(recorded)
+            } else {
+                GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                    .fetchRoute(origin, candidate.point, mode.routesTravelMode)
+            }
+            val roads = if (route.points.size >= 2) {
+                if (mock != null && mock.overpassResponseJson == null) {
+                    emptyList()
+                } else {
+                    fetchMapLines(PolylineSimplifier.simplify(route.points))
+                        .roads
+                }
+            } else {
+                surroundingRoads()
+            }
+            PlacePreview(mode, origin, route, roads)
+        } catch (e: Exception) {
+            PlacePreview(
+                mode, origin, null, surroundingRoads(),
+                failureReason = e.message,
+            )
+        }
     }
 
     /**
@@ -1033,11 +1425,15 @@ class MainActivity : AppCompatActivity() {
      * route is only computed and sent after the choice, so
      * cancelling sends nothing and starts no recording.
      */
-    private fun showActivityPicker(shared: String) {
+    private fun showActivityPicker(
+        shared: String,
+        initialActivity: ActivityType? = null,
+    ) {
         pickerSharedText = shared
         pickerGpxRoute = null
         pickerGpxGoToStart = false
         showActivityPickerDialog(
+            initialActivity = initialActivity,
             onChosen = { activityType ->
                 startProcessing(shared, activityType)
             },
@@ -1133,10 +1529,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun showActivityPickerDialog(
         onGarminCourse: ((ActivityType) -> Unit)? = null,
+        // Segment pre-selection from the place confirmation
+        // (issue #150); null keeps the remembered choice.
+        initialActivity: ActivityType? = null,
         onChosen: (ActivityType) -> Unit,
     ) {
         val order = ActivityType.PICKER_ORDER
-        var selected = lastActivityType()
+        var selected = initialActivity ?: lastActivityType()
         if (pickerGpxRoute == null) {
             status.text = "Choose the activity to record on the watch."
         }
@@ -1276,8 +1675,13 @@ class MainActivity : AppCompatActivity() {
                     SystemClock.elapsedRealtime() - resolveStartedAtMs
 
                 val routeStartedAtMs = SystemClock.elapsedRealtime()
-                val route = if (mock?.routesResponseJson != null) {
-                    GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+                val route = if (mock?.routesJsonFor(
+                        activityType.routesTravelMode,
+                    ) != null
+                ) {
+                    GoogleRoutesRouter.parseResponse(
+                        mock.routesJsonFor(activityType.routesTravelMode)!!,
+                    )
                 } else {
                     GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
                         .fetchRoute(
@@ -1394,8 +1798,13 @@ class MainActivity : AppCompatActivity() {
                     )
                 val origin = originRef.get()
                     ?: error("Current location unavailable")
-                val route = if (mock?.routesResponseJson != null) {
-                    GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+                val route = if (mock?.routesJsonFor(
+                        activityType.routesTravelMode,
+                    ) != null
+                ) {
+                    GoogleRoutesRouter.parseResponse(
+                        mock.routesJsonFor(activityType.routesTravelMode)!!,
+                    )
                 } else {
                     GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
                         .fetchRoute(
@@ -1478,8 +1887,9 @@ class MainActivity : AppCompatActivity() {
             )
         val origin = originRef.get()
             ?: error("Current location unavailable")
-        return if (mock?.routesResponseJson != null) {
-            GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+        val recorded = mock?.routesJsonFor(activityType.routesTravelMode)
+        return if (recorded != null) {
+            GoogleRoutesRouter.parseResponse(recorded)
         } else {
             GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
                 .fetchRoute(

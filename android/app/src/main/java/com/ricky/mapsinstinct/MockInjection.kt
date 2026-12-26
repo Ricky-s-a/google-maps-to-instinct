@@ -29,9 +29,20 @@ internal data class MockInjection(
     val origin: GeoPoint? = null,
     /** Recorded Routes API response body, parsed by the real parser. */
     val routesResponseJson: String? = null,
+    /**
+     * Recorded Routes responses per travel mode ("BICYCLE" /
+     * "DRIVE"), so the place confirmation segment switch (#150)
+     * can be driven with a different route per mode. Modes not
+     * present fall back to [routesResponseJson].
+     */
+    val routesResponseJsonByMode: Map<String, String> = emptyMap(),
     /** Recorded Overpass response body, parsed by the real parser. */
     val overpassResponseJson: String? = null,
     /** Recorded Places search response body, parsed by the real parser. */
     val placesResponseJson: String? = null,
     val transport: MockTransport = MockTransport.FILE,
-)
+) {
+    /** Recorded Routes body for [travelMode], if any was injected. */
+    fun routesJsonFor(travelMode: String): String? =
+        routesResponseJsonByMode[travelMode] ?: routesResponseJson
+}
