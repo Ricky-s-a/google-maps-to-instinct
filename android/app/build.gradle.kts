@@ -1,5 +1,6 @@
 import java.security.MessageDigest
 import java.util.Properties
+import org.gradle.api.tasks.testing.Test
 
 // API keys live in android/secrets.properties (gitignored, never commit).
 // Copy secrets.properties.example and fill in your own key.
@@ -86,3 +87,28 @@ tasks.matching { it.name.startsWith("generate") && it.name.endsWith("BuildConfig
             },
         )
     }
+
+// Robolectric downloads its android-all runtime from Maven at test
+// execution time by default; that made CI flaky (IOException in
+// MavenArtifactFetcher). Resolve the exact jar Robolectric 4.14.1
+// wants for API 35 through Gradle instead (cached, checksummed by
+// Gradle) and run Robolectric offline against it.
+val robolectricAndroidAll by configurations.creating
+dependencies {
+    robolectricAndroidAll(
+        "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7",
+    )
+}
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+val copyRobolectricDeps by tasks.registering(Copy::class) {
+    from(robolectricAndroidAll)
+    into(robolectricDepsDir)
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(copyRobolectricDeps)
+    systemProperty("robolectric.offline", "true")
+    systemProperty(
+        "robolectric.dependency.dir",
+        robolectricDepsDir.get().asFile.absolutePath,
+    )
+}
