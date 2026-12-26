@@ -120,6 +120,63 @@ class RouteData {
         return stream[RouteData.STREAM_HEADER_INTS + roadIndex];
     }
 
+    // The same route walked backwards (issue #115): route
+    // points in reverse order, with the coordinate origin moved
+    // to the old goal (the new start) so the first point is
+    // again (0, 0) and GPS conversion stays consistent. Road
+    // points keep their order and shift by the same amount;
+    // counts, distance and activity code carry over. Works for
+    // any route the watch holds, shared or GPX. A route-less
+    // surrounding map has nothing to reverse and returns
+    // itself. Reversing twice restores the exact integer
+    // points; the origin returns within a couple of
+    // microdegrees (the meters->degrees rounding), about 0.2m.
+    function reversed() as RouteData {
+        if (!hasRoute()) {
+            return self;
+        }
+        var goalX = routeX(routePointCount - 1);
+        var goalY = routeY(routePointCount - 1);
+        var out = new Array<Number>[stream.size()];
+        out[0] = routePointCount;
+        out[1] = roadCount;
+        out[2] = roadPointCount;
+        out[3] = distanceMeters;
+        var originLat = originLatMicrodegrees / 1000000.0;
+        out[4] = originLatMicrodegrees
+            + roundToNumber(goalY / 111320.0 * 1000000.0);
+        out[5] = originLonMicrodegrees
+            + roundToNumber(goalX
+                / (111320.0
+                   * Math.cos(originLat * Math.PI / 180.0))
+                * 1000000.0);
+        for (var r = 0; r < roadCount; r += 1) {
+            out[RouteData.STREAM_HEADER_INTS + r] = roadLength(r);
+        }
+        for (var i = 0; i < routePointCount; i += 1) {
+            var source = routePointCount - 1 - i;
+            out[routeOffset + i * 2] = routeX(source) - goalX;
+            out[routeOffset + i * 2 + 1] = routeY(source) - goalY;
+        }
+        for (var k = 0; k < roadPointCount; k += 1) {
+            out[roadsOffset + k * 2]
+                = stream[roadsOffset + k * 2] - goalX;
+            out[roadsOffset + k * 2 + 1]
+                = stream[roadsOffset + k * 2 + 1] - goalY;
+        }
+        var result = new RouteData(out);
+        result.activityCode = activityCode;
+        return result;
+    }
+
+    // Round to the nearest integer, halves away from zero
+    // (toNumber truncates toward zero).
+    static function roundToNumber(value as Float) as Number {
+        return value >= 0.0
+            ? (value + 0.5).toNumber()
+            : (value - 0.5).toNumber();
+    }
+
     // Validates an assembled stream and wraps it, or returns null.
     // The caps mirror the Android encoder and protect watch memory
     // against a malformed or hostile payload. Literals are used

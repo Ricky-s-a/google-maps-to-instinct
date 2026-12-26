@@ -16,8 +16,9 @@ import Toybox.WatchUi;
 //           confirmation                    confirmation
 //           (default Cancel)
 //   Menu (hold Up)
-//           enter pan mode  leave pan mode  (ignored)
-//           (recording active: open the recording menu instead;
+//           open route menu leave pan mode  (ignored)
+//           (Pan preselected, Reverse second, issue #115;
+//            recording active: open the recording menu instead,
 //            "Data" is its first item and opens the activity
 //            data screen (issue #102), pan is second and still
 //            auto-returns after 20s idle)
