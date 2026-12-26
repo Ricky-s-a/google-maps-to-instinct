@@ -53,6 +53,11 @@ dependencies {
     // documented form; the AAR declares no transitive runtime
     // dependencies (verified via the debugRuntimeClasspath report).
     implementation("com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar")
+    // Material 3 components (cards, pill buttons, dialogs, DayNight
+    // theme) for the entry screen (issue #123). 1.12.0 is the stable
+    // line matching compileSdk 35 / AGP 8.7; it brings AppCompat and
+    // AndroidX Core transitively.
+    implementation("com.google.android.material:material:1.12.0")
     testImplementation("junit:junit:4.13.2")
     // Real org.json for unit tests; the android.jar stub throws "Stub!".
     testImplementation("org.json:json:20240303")
