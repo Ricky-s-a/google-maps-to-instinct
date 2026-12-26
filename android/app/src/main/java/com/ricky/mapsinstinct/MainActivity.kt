@@ -21,6 +21,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -56,6 +57,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var searchInput: EditText
     private lateinit var layersButton: MaterialButton
+
+    /** Trip status card views (issue #140), built with the entry screen. */
+    private lateinit var tripHeader: TextView
+    private lateinit var tripTitle: TextView
+    private lateinit var tripMeta: TextView
+    private lateinit var tripPreview: TripMapPreviewView
+    private lateinit var tripBanner: TextView
+    private var lastTrip: TripSnapshot? = null
     // Created in onCreate: the activity is not attached yet during
     // field initialization, so applicationContext is unavailable.
     private lateinit var sender: GarminRouteSender
@@ -197,6 +206,46 @@ class MainActivity : AppCompatActivity() {
             layersButtonText(selectedLayers()), filled = false,
         ) { showLayerPicker() }
 
+        // Trip status card (issue #140): most recent send, its
+        // map preview and transfer state, with layer / update /
+        // wide-map actions. Shown above the status card.
+        tripHeader = TextView(this).apply { textSize = 14f }
+        tripTitle = TextView(this).apply {
+            textSize = 24f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        tripMeta = TextView(this).apply {
+            textSize = 15f
+            setPadding(0, dp(2), 0, dp(12))
+        }
+        tripPreview = TripMapPreviewView(this)
+        tripBanner = TextView(this).apply {
+            textSize = 15f
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val tripLayersButton = pillButton("地図レイヤー", filled = false) {
+            showLayerPicker()
+        }
+        val tripUpdateButton = pillButton("現在地で更新", filled = false) {
+            requestSurroundingMap()
+        }
+        val tripButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                tripLayersButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(8) },
+            )
+            addView(
+                tripUpdateButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = dp(8) },
+            )
+        }
+        val tripWideButton = pillButton(
+            "広い地図を送る（約1.6km四方）", filled = false,
+        ) { requestSurroundingMap() }
+
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(24), dp(20), dp(24))
@@ -210,6 +259,19 @@ class MainActivity : AppCompatActivity() {
                 textSize = 16f
                 setPadding(0, dp(4), 0, dp(16))
             })
+            addView(
+                entryCard(
+                    "entry-trip-status",
+                    null, null, null,
+                    tripHeader,
+                    tripTitle,
+                    tripMeta,
+                    tripPreview,
+                    tripBanner,
+                    tripButtonRow,
+                    tripWideButton,
+                ),
+            )
             addView(entryCard("entry-status", null, null, null, status))
             addView(
                 entryCard(
@@ -265,6 +327,8 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(4), dp(8), dp(4), 0)
             })
         }
+        lastTrip = loadTrip()
+        refreshTripCard()
         return ScrollView(this).apply {
             isFillViewport = true
             addView(
@@ -280,6 +344,105 @@ class MainActivity : AppCompatActivity() {
     /** Idle prompt shown in the status card on the entry screen. */
     private fun entryPrompt(): String =
         "Googleマップから目的地を共有するか、下のカードから始めてください。"
+
+    // -- Trip status card (issue #140) ---------------------------
+
+    private fun loadTrip(): TripSnapshot? =
+        TripSnapshot.decode(
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_TRIP, null),
+        )
+
+    private fun saveTrip(trip: TripSnapshot) {
+        lastTrip = trip
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_TRIP, trip.encode())
+            .apply()
+        refreshTripCard()
+    }
+
+    /** Records a send that is about to start, as pending. */
+    private fun recordTrip(
+        kind: TripKind,
+        routePoints: List<GeoPoint>,
+        roads: List<RoadWay>,
+        distanceMeters: Double = 0.0,
+        radiusMeters: Int = 0,
+    ) {
+        saveTrip(
+            TripSnapshot(
+                kind = kind,
+                sentAtMs = System.currentTimeMillis(),
+                state = TripTransferState.PENDING,
+                routePoints = routePoints,
+                roads = roads,
+                distanceMeters = distanceMeters,
+                radiusMeters = radiusMeters,
+            ),
+        )
+    }
+
+    /** Updates the card from a sender progress/final message. */
+    private fun updateTripState(message: String) {
+        val trip = lastTrip ?: return
+        val newState = classifyTransferMessage(message)
+        if (newState != trip.state) {
+            saveTrip(trip.withState(newState))
+        }
+    }
+
+    private fun refreshTripCard() {
+        if (!::tripHeader.isInitialized) return
+        val trip = lastTrip
+        if (trip == null) {
+            tripHeader.text = "直近の送信"
+            tripTitle.text = "まだ送信していません"
+            tripMeta.text = "ルートや周辺地図を送ると、ここに範囲と状態が出ます。"
+            tripPreview.snapshot = null
+            setTripBanner(
+                "時計へ送ると、ここで確認できます",
+                "Googleマップから共有するか、下のカードから始めてください。",
+                0xFFE8EAF6.toInt(), 0xFF1A237E.toInt(),
+            )
+            return
+        }
+        tripHeader.text =
+            "直近の送信　${tripAgeText(trip.sentAtMs, System.currentTimeMillis())}"
+        tripTitle.text = when (trip.kind) {
+            TripKind.ROUTE -> "目的地へのルート"
+            TripKind.GPX -> "GPXルート"
+            TripKind.SURROUNDING_MAP -> "いまいる場所のまわり"
+        }
+        tripMeta.text = trip.summaryText() +
+            "・明るい範囲が時計で使えます"
+        tripPreview.snapshot = trip
+        val (headline, guidance) = tripStateText(trip.state)
+        val (background, foreground) = when (trip.state) {
+            TripTransferState.COMPLETE ->
+                0xFFDFF2E3.toInt() to 0xFF14532D.toInt()
+            TripTransferState.PENDING ->
+                0xFFE8EAF6.toInt() to 0xFF1A237E.toInt()
+            TripTransferState.SENT_UNCONFIRMED,
+            TripTransferState.FAILED,
+            -> 0xFFF3E2C7.toInt() to 0xFF5D3A00.toInt()
+        }
+        setTripBanner(headline, guidance, background, foreground)
+    }
+
+    private fun setTripBanner(
+        headline: String,
+        guidance: String,
+        background: Int,
+        foreground: Int,
+    ) {
+        tripBanner.text = "$headline\n$guidance"
+        tripBanner.setTextColor(foreground)
+        tripBanner.background = GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(background)
+        }
+    }
 
     /** Large pill-shaped Material 3 button, full card width. */
     private fun pillButton(
@@ -489,11 +652,11 @@ class MainActivity : AppCompatActivity() {
     private fun handleSharedText(shared: String) {
         if (mockInjection?.origin != null) {
             // An injected origin needs no location permission.
-            showActivityPicker(shared)
+            proceedWithShare(shared)
             return
         }
         when (locationPermissionState()) {
-            LocationPermissionState.PRECISE -> showActivityPicker(shared)
+            LocationPermissionState.PRECISE -> proceedWithShare(shared)
             LocationPermissionState.APPROXIMATE -> {
                 // Keep the shared text so granting precise location can
                 // resume without re-sharing. Approximate location is too
@@ -507,6 +670,120 @@ class MainActivity : AppCompatActivity() {
                 // fail and need re-sharing.
                 pendingSharedText = shared
                 requestLocationPermissions()
+            }
+        }
+    }
+
+    /**
+     * Share entry after the permission gate. A coordinate share
+     * goes straight to the activity picker, exactly as before. A
+     * name-only share (issue #58: station, shop or address with
+     * no coordinate, including a short link that resolves to
+     * one) is resolved through a Places candidate search and the
+     * user must pick and confirm the candidate -- name, address,
+     * distance and coordinates -- before the picker; a same-named
+     * place is never routed to unconfirmed. Anything else fails
+     * here with re-share guidance instead of after the picker.
+     */
+    private fun proceedWithShare(shared: String) {
+        if (DestinationExtractor.extractRoute(shared) != null) {
+            showActivityPicker(shared)
+            return
+        }
+        if (DestinationExtractor.findShortLink(shared) != null ||
+            DestinationExtractor.extractNameQuery(shared) != null
+        ) {
+            resolveNameShare(shared)
+            return
+        }
+        status.text =
+            "No usable destination found in the shared text. " +
+                "Nothing was sent to the watch. Share a place pin, " +
+                "or a single station, shop or address name; " +
+                "multi-stop shares need each stop as a coordinate pin."
+    }
+
+    /**
+     * Resolves a name-only share to confirmed candidates
+     * (issue #58), reusing the place-search candidate and
+     * confirmation dialogs (#105). Confirming re-enters
+     * [handleSharedText] with the candidate coordinate, so the
+     * activity picker and every send flow (watch route, Garmin
+     * course) are unchanged. Cancelling, finding no candidate,
+     * or a search failure sends nothing.
+     */
+    private fun resolveNameShare(shared: String) {
+        val generation = shareGate.next()
+        val mock = mockInjection
+        status.text = "Resolving shared place name..."
+        thread {
+            try {
+                var query = DestinationExtractor.extractNameQuery(shared)
+                if (query == null) {
+                    // Short link: follow it to the final URL, then
+                    // take a coordinate destination as-is or the
+                    // destination name from that URL. The text
+                    // around the link is not guessed from; it may
+                    // name the origin instead.
+                    val shortLink = DestinationExtractor.findShortLink(shared)
+                    val finalUrl = shortLink?.let { link ->
+                        ShortLinkResolver.resolveFinalUrl(link) { url ->
+                            fetchRedirectLocation(url)
+                        }
+                    }
+                    if (finalUrl != null &&
+                        DestinationExtractor.extractRoute(finalUrl) != null
+                    ) {
+                        runOnUiThread {
+                            if (shareGate.isCurrent(generation)) {
+                                showActivityPicker(finalUrl)
+                            }
+                        }
+                        return@thread
+                    }
+                    query = finalUrl?.let {
+                        DestinationExtractor.extractNameQuery(it)
+                    }
+                }
+                if (query == null) {
+                    runOnUiThread {
+                        if (shareGate.isCurrent(generation)) {
+                            status.text =
+                                "Could not tell which place was shared. " +
+                                    "Nothing was sent to the watch. " +
+                                    "Share the place again as a pin, or " +
+                                    "with its station, shop or address name."
+                        }
+                    }
+                    return@thread
+                }
+                val bias = mock?.origin ?: lastKnownLocation()
+                val candidates = if (mock?.placesResponseJson != null) {
+                    GooglePlaceSearch.parseResponse(mock.placesResponseJson)
+                } else {
+                    GooglePlaceSearch(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                        .search(query, bias)
+                }
+                runOnUiThread {
+                    if (!shareGate.isCurrent(generation)) return@runOnUiThread
+                    if (candidates.isEmpty()) {
+                        status.text =
+                            "No places found for \"$query\". " +
+                                "Nothing was sent to the watch. " +
+                                "Share the place again as a pin or " +
+                                "with its address."
+                    } else {
+                        showPlaceCandidates(candidates, bias)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text =
+                            "Error: ${e.message} " +
+                                "Nothing was sent to the watch."
+                    }
+                }
             }
         }
     }
@@ -598,7 +875,7 @@ class MainActivity : AppCompatActivity() {
         ) {
             LocationPermissionState.PRECISE -> {
                 pendingSharedText = null
-                showActivityPicker(shared)
+                proceedWithShare(shared)
             }
             LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
             LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -635,7 +912,7 @@ class MainActivity : AppCompatActivity() {
             when (locationPermissionState()) {
                 LocationPermissionState.PRECISE -> {
                     pendingSharedText = null
-                    showActivityPicker(shared)
+                    proceedWithShare(shared)
                 }
                 LocationPermissionState.APPROXIMATE -> showApproximateLocationDialog()
                 LocationPermissionState.DENIED -> showLocationDeniedDialog()
@@ -1086,8 +1363,9 @@ class MainActivity : AppCompatActivity() {
                 val resolvedRoute = sharedRoute
                     ?: error(
                         "No usable coordinates found in shared text. " +
-                            "Name-only stops are not guessed; share " +
-                            "each stop as a coordinate pin.",
+                            "Name-only stops in a multi-stop share " +
+                            "are not guessed; share each stop as a " +
+                            "coordinate pin.",
                     )
                 val resolvedDestination = resolvedRoute.destination
                 val origin = originRef.get()
@@ -1165,6 +1443,10 @@ class MainActivity : AppCompatActivity() {
                 )
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
+                        recordTrip(
+                            TripKind.ROUTE, simplified, roadResult.roads,
+                            distanceMeters = route.distanceMeters,
+                        )
                         sender.send(
                             route, simplified, roadResult.roads,
                             roadResult.failureReason, activityType,
@@ -1173,6 +1455,7 @@ class MainActivity : AppCompatActivity() {
                             processingInFlight = false
                             if (shareGate.isCurrent(generation)) {
                                 status.text = message
+                                updateTripState(message)
                             }
                         }
                     }
@@ -1221,8 +1504,9 @@ class MainActivity : AppCompatActivity() {
                 val resolvedRoute = sharedRoute
                     ?: error(
                         "No usable coordinates found in shared text. " +
-                            "Name-only stops are not guessed; share " +
-                            "each stop as a coordinate pin.",
+                            "Name-only stops in a multi-stop share " +
+                            "are not guessed; share each stop as a " +
+                            "coordinate pin.",
                     )
                 val origin = originRef.get()
                     ?: error("Current location unavailable")
@@ -1305,8 +1589,9 @@ class MainActivity : AppCompatActivity() {
         val resolvedRoute = sharedRoute
             ?: error(
                 "No usable coordinates found in shared text. " +
-                    "Name-only stops are not guessed; share " +
-                    "each stop as a coordinate pin.",
+                    "Name-only stops in a multi-stop share " +
+                    "are not guessed; share each stop as a " +
+                    "coordinate pin.",
             )
         val origin = originRef.get()
             ?: error("Current location unavailable")
@@ -1706,6 +1991,10 @@ class MainActivity : AppCompatActivity() {
                 if (!shareGate.isCurrent(generation)) return@thread
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
+                        recordTrip(
+                            TripKind.GPX, simplified, roadResult.roads,
+                            distanceMeters = sendRoute.distanceMeters,
+                        )
                         sender.send(
                             sendRoute,
                             simplified,
@@ -1719,6 +2008,7 @@ class MainActivity : AppCompatActivity() {
                             if (shareGate.isCurrent(generation)) {
                                 status.text = GpxParser.summary(route) +
                                     "\n" + note + message
+                                updateTripState(message)
                             }
                         }
                     }
@@ -1786,6 +2076,12 @@ class MainActivity : AppCompatActivity() {
                 if (!shareGate.isCurrent(generation)) return@thread
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
+                        recordTrip(
+                            TripKind.SURROUNDING_MAP, emptyList(),
+                            roadResult.roads,
+                            radiusMeters =
+                                OverpassRoads.SURROUNDING_RADIUS_METERS.toInt(),
+                        )
                         sender.sendSurroundingMap(
                             center,
                             roadResult.roads,
@@ -1806,6 +2102,7 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     message
                                 }
+                                updateTripState(message)
                             }
                         }
                     }
@@ -2131,6 +2428,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
         const val PREF_LAYERS = "map_layers"
+        const val PREF_TRIP = "last_trip"
         private const val GARMIN_CONNECT_PACKAGE =
             "com.garmin.android.apps.connectmobile"
         private const val GPX_MIME_TYPE = "application/gpx+xml"

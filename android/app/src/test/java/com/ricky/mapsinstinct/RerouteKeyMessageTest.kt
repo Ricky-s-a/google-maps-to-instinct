@@ -28,8 +28,7 @@ class RerouteKeyMessageTest {
     fun unusableKeysEncodeToNull() {
         // Unset, placeholder-ish, too short, bad charset and
         // bad transfer id all disable rerouting instead of
-        // sending a wrong key. There is no fallback to the
-        // companion's main API key.
+        // sending a wrong key.
         assertNull(RerouteKeyMessage.encode(42, ""))
         assertNull(RerouteKeyMessage.encode(42, "SHORT"))
         assertNull(
@@ -42,5 +41,30 @@ class RerouteKeyMessageTest {
         assertTrue(
             RerouteKeyMessage.isUsable("DUMMY-REROUTE-KEY-0123"),
         )
+    }
+
+    @Test
+    fun dedicatedKeyWinsOverMainKey() {
+        assertEquals(
+            "DUMMY-REROUTE-KEY-0123",
+            RerouteKeyMessage.resolveKey(
+                "DUMMY-REROUTE-KEY-0123",
+                "DUMMY-MAIN-KEY-456789",
+            ),
+        )
+    }
+
+    @Test
+    fun unsetDedicatedKeyFallsBackToMainKey() {
+        // Single-key operation until distribution (issue #146).
+        assertEquals(
+            "DUMMY-MAIN-KEY-456789",
+            RerouteKeyMessage.resolveKey("", "DUMMY-MAIN-KEY-456789"),
+        )
+        assertEquals(
+            "DUMMY-MAIN-KEY-456789",
+            RerouteKeyMessage.resolveKey("  ", "DUMMY-MAIN-KEY-456789"),
+        )
+        assertEquals("", RerouteKeyMessage.resolveKey("", ""))
     }
 }

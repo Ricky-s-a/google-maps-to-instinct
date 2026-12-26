@@ -10,8 +10,9 @@ val secrets = Properties().apply {
 }
 val googleRoutesApiKey = secrets.getProperty("GOOGLE_ROUTES_API_KEY", "")
 // Dedicated Routes-only key for watch auto-reroute (issues #12,
-// #119; ADR-0008). Optional: unset disables rerouting. Never
-// falls back to the main key above.
+// #119; ADR-0008). Optional: when unset the app falls back to
+// the main key above (single-key operation until distribution,
+// issue #146).
 val googleRerouteApiKey = secrets.getProperty("GOOGLE_REROUTE_API_KEY", "")
 
 // Short commit shown in the app so phone/watch builds can be matched
