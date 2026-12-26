@@ -72,8 +72,13 @@ internal fun underlayStatus(
     roadCount: Int,
     roadPointCount: Int,
     underlayFailure: String?,
+    hasLayers: Boolean = false,
 ): String = when {
-    roadCount > 0 -> "$roadCount roads ($roadPointCount points)"
+    roadCount > 0 && hasLayers ->
+        "$roadCount map lines ($roadPointCount points)" +
+            (underlayFailure?.let { "; $it" } ?: "")
+    roadCount > 0 -> "$roadCount roads ($roadPointCount points)" +
+        (underlayFailure?.let { "; $it" } ?: "")
     underlayFailure != null -> "no road underlay: $underlayFailure"
     else -> "no roads found nearby"
 }
@@ -678,7 +683,9 @@ class ConnectIqGarminRouteSender internal constructor(
     private fun successMessage(transfer: Transfer, watchConfirmed: Boolean): String {
         val encoded = transfer.encoded
         val underlay = underlayStatus(
-            encoded.roadCount, encoded.roadPointCount, transfer.underlayFailure,
+            encoded.roadCount, encoded.roadPointCount,
+            transfer.underlayFailure,
+            hasLayers = encoded.version >= RoutePayload.VERSION,
         )
         val confirmation = if (watchConfirmed) {
             "confirmed by watch"

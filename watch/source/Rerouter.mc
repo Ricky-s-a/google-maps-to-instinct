@@ -509,8 +509,13 @@ class Rerouter {
         if (routePointCount < 2 || routePointCount > 500) {
             return null;
         }
+        // Version 4 streams carry one layer-kind int per
+        // underlay line (issue #112); keep them so contours
+        // and markers survive the reroute.
+        var kindInts = oldData.version >= 4
+            ? oldData.roadCount : 0;
         var stream = new Array<Number>[
-            6 + oldData.roadCount
+            6 + oldData.roadCount + kindInts
             + (routePointCount + oldData.roadPointCount) * 2];
         stream[0] = routePointCount;
         stream[1] = oldData.roadCount;
@@ -520,8 +525,12 @@ class Rerouter {
         stream[5] = newOriginLonMicro;
         for (var r = 0; r < oldData.roadCount; r += 1) {
             stream[6 + r] = oldData.roadLength(r);
+            if (kindInts > 0) {
+                stream[6 + oldData.roadCount + r] =
+                    oldData.roadKind(r);
+            }
         }
-        var routeOffset = 6 + oldData.roadCount;
+        var routeOffset = 6 + oldData.roadCount + kindInts;
         for (var i = 0; i < routePointsMeters.size(); i += 1) {
             stream[routeOffset + i] = routePointsMeters[i];
         }
@@ -534,7 +543,8 @@ class Rerouter {
                 oldData.stream[oldData.roadsOffset + k * 2 + 1]
                 - shiftYMeters;
         }
-        var result = RouteData.fromStream(stream);
+        var result = RouteData.fromStreamVersioned(
+            stream, oldData.version);
         if (result != null) {
             result.activityCode = oldData.activityCode;
         }

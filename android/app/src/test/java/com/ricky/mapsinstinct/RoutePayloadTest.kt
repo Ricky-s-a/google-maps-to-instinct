@@ -130,7 +130,12 @@ class RoutePayloadTest {
         val old2 = RoutePayload.parseAck(listOf(2, 42, 3, 4, 0))
         assertEquals(RoutePayload.WatchAck(42, 3, 4, false), old2)
         assertNull(RoutePayload.parseAck(null))
-        assertNull(RoutePayload.parseAck(listOf(4, 42, 3, 4, 0)))
+        // Version 4 is the detailed-map layer protocol (#112).
+        assertEquals(
+            RoutePayload.WatchAck(42, 3, 4, false),
+            RoutePayload.parseAck(listOf(4, 42, 3, 4, 0)),
+        )
+        assertNull(RoutePayload.parseAck(listOf(5, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf(0, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf("hello")))
     }

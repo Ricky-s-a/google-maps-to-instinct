@@ -15,8 +15,17 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sqrt
 
-/** One OpenStreetMap way (a road/path) drawn as a thin line under the route. */
-data class RoadWay(val highway: String, val points: List<GeoPoint>)
+/**
+ * One map line (or point marker) drawn under the route.
+ * [highway] is the OSM highway class for [LayerKind.ROAD] and
+ * empty for other layers; [kind] is the detailed-map layer
+ * (issue #112), defaulting to the pre-#112 road underlay.
+ */
+data class RoadWay(
+    val highway: String,
+    val points: List<GeoPoint>,
+    val kind: LayerKind = LayerKind.ROAD,
+)
 
 /** Lat/lon bounding box in Overpass order: south, west, north, east. */
 data class BoundingBox(
@@ -111,11 +120,15 @@ class OverpassRoads(
      * battery cost stay bounded by the user's taps. Blocking;
      * call from a background thread. Never throws.
      */
-    fun fetchSurroundingRoadsResult(center: GeoPoint): RoadFetchResult =
+    fun fetchSurroundingRoadsResult(
+        center: GeoPoint,
+        layers: Set<MapLayer> = MapLayer.DEFAULT,
+    ): RoadFetchResult =
         fetchRoadsResult(
             listOf(center),
             paddingMeters = SURROUNDING_RADIUS_METERS,
             highwayClasses = SURROUNDING_HIGHWAY_CLASSES,
+            layers = layers,
             detailRadiusMeters = SURROUNDING_DETAIL_RADIUS_METERS,
         )
 
@@ -124,6 +137,7 @@ class OverpassRoads(
         routePoints: List<GeoPoint>,
         paddingMeters: Double = DEFAULT_PADDING_METERS,
         highwayClasses: List<String>? = null,
+        layers: Set<MapLayer> = MapLayer.DEFAULT,
         detailRadiusMeters: Double = DETAIL_CORRIDOR_METERS,
     ): RoadFetchResult {
         val startedMs = nowMs()
@@ -149,7 +163,7 @@ class OverpassRoads(
                 maxOf(1L, (attemptBudgetMs + 999) / 1_000).toInt()
             val query = buildQuery(
                 routePoints, paddingMeters, serverTimeoutSeconds,
-                highwayClasses,
+                highwayClasses, layers,
             )
             val attemptStartedMs = nowMs()
             lastStartMs = attemptStartedMs
@@ -158,7 +172,12 @@ class OverpassRoads(
                     val body = queryPoster(endpoint, query, attemptBudgetMs)
                     AttemptOutcome(
                         index, endpoint, nowMs() - attemptStartedMs,
-                        simplifyRoadsLod(parseResponse(body), routePoints, detailRadiusMeters), null,
+                        simplifyRoadsLod(
+                            parseResponse(body).filter {
+                                it.kind in MapLayer.kindsOf(layers)
+                            },
+                            routePoints, detailRadiusMeters,
+                        ), null,
                     )
                 } catch (e: Exception) {
                     AttemptOutcome(
@@ -530,15 +549,57 @@ class OverpassRoads(
             paddingMeters: Double = DEFAULT_PADDING_METERS,
             serverTimeoutSeconds: Int = 15,
             highwayClasses: List<String>? = null,
+            layers: Set<MapLayer> = MapLayer.DEFAULT,
         ): String {
             val classes = (highwayClasses
                 ?: highwayClassesForRouteLength(routeLengthMeters(routePoints)))
                 .joinToString("|")
             fun coord(value: Double) = String.format(Locale.US, "%.6f", value)
             val terms = segmentBoxes(routePoints, paddingMeters).joinToString("") { box ->
-                "way[\"highway\"~\"^($classes)$\"]" +
-                    "(${coord(box.south)},${coord(box.west)}," +
-                    "${coord(box.north)},${coord(box.east)});"
+                val bbox = "(${coord(box.south)},${coord(box.west)}," +
+                    "${coord(box.north)},${coord(box.east)})"
+                buildString {
+                    // Roads only is the pre-#112 query, unchanged.
+                    if (MapLayer.ROADS in layers) {
+                        append("way[\"highway\"~\"^($classes)$\"]$bbox;")
+                    }
+                    if (MapLayer.RAILWAY in layers) {
+                        append(
+                            "way[\"railway\"~\"^(rail|light_rail|subway|" +
+                                "tram|narrow_gauge|monorail)$\"]$bbox;",
+                        )
+                    }
+                    if (MapLayer.WATERWAYS in layers) {
+                        append(
+                            "way[\"waterway\"~\"^(river|stream|canal|" +
+                                "ditch|drain)$\"]$bbox;",
+                        )
+                    }
+                    if (MapLayer.FOREST_WATER in layers) {
+                        // Outline only on the watch (no fill);
+                        // way polygons only, relations are skipped
+                        // to bound the response (issue #112).
+                        append(
+                            "way[\"natural\"~\"^(wood|water)$\"]$bbox;",
+                        )
+                        append("way[\"landuse\"=\"forest\"]$bbox;")
+                    }
+                    if (MapLayer.CLIFFS in layers) {
+                        append("way[\"natural\"=\"cliff\"]$bbox;")
+                    }
+                    if (MapLayer.LIFTS in layers) {
+                        append("way[\"aerialway\"]$bbox;")
+                    }
+                    if (MapLayer.POINTS in layers) {
+                        append("node[\"natural\"=\"peak\"]$bbox;")
+                        append(
+                            "node[\"tourism\"~\"^(alpine_hut|hut)$\"]$bbox;",
+                        )
+                        append(
+                            "node[\"amenity\"=\"drinking_water\"]$bbox;",
+                        )
+                    }
+                }
             }
             return "[out:json][timeout:$serverTimeoutSeconds];($terms);out geom qt;"
         }
@@ -628,6 +689,28 @@ class OverpassRoads(
             val roads = mutableListOf<RoadWay>()
             for (i in 0 until elements.length()) {
                 val element = elements.optJSONObject(i) ?: continue
+                val tags = element.optJSONObject("tags")
+                fun tag(name: String): String =
+                    tags?.optString(name) ?: ""
+                val kind = classifyTags(
+                    highway = tag("highway"),
+                    railway = tag("railway"),
+                    waterway = tag("waterway"),
+                    natural = tag("natural"),
+                    landuse = tag("landuse"),
+                    aerialway = tag("aerialway"),
+                    tourism = tag("tourism"),
+                    amenity = tag("amenity"),
+                ) ?: continue
+                if (element.optString("type") == "node") {
+                    if (!kind.isPoint) continue
+                    val lat = element.optDouble("lat", Double.NaN)
+                    val lon = element.optDouble("lon", Double.NaN)
+                    val point = runCatching { GeoPoint(lat, lon) }
+                        .getOrNull() ?: continue
+                    roads.add(RoadWay("", listOf(point), kind))
+                    continue
+                }
                 if (element.optString("type") != "way") continue
                 val geometry = element.optJSONArray("geometry") ?: continue
                 val points = mutableListOf<GeoPoint>()
@@ -639,10 +722,40 @@ class OverpassRoads(
                     runCatching { GeoPoint(lat, lon) }.getOrNull()?.let { points.add(it) }
                 }
                 if (points.size < 2) continue
-                val highway = element.optJSONObject("tags")?.optString("highway") ?: ""
-                roads.add(RoadWay(highway, points))
+                roads.add(RoadWay(tag("highway"), points, kind))
             }
             return roads
+        }
+
+        /**
+         * Layer for one OSM element's tags (issue #112), or null
+         * for elements no layer draws. A way that is both a road
+         * and something else stays a road (the route underlay is
+         * the primary reading); seasonal streams
+         * (`intermittent=yes`) are plain waterways on the watch,
+         * told apart by the dashed style from roads already.
+         */
+        fun classifyTags(
+            highway: String,
+            railway: String,
+            waterway: String,
+            natural: String,
+            landuse: String,
+            aerialway: String,
+            tourism: String,
+            amenity: String,
+        ): LayerKind? = when {
+            natural == "peak" -> LayerKind.PEAK
+            tourism == "alpine_hut" || tourism == "hut" -> LayerKind.HUT
+            amenity == "drinking_water" -> LayerKind.DRINKING_WATER
+            highway.isNotEmpty() -> LayerKind.ROAD
+            railway.isNotEmpty() -> LayerKind.RAILWAY
+            waterway.isNotEmpty() -> LayerKind.WATERWAY
+            natural == "cliff" -> LayerKind.CLIFF
+            aerialway.isNotEmpty() -> LayerKind.LIFT
+            natural == "wood" || natural == "water" ||
+                landuse == "forest" -> LayerKind.FOREST_WATER_OUTLINE
+            else -> null
         }
 
         /**
@@ -657,30 +770,60 @@ class OverpassRoads(
         ): List<RoadWay> {
             val simplified = roads
                 .map {
-                    it.copy(
-                        points = PolylineSimplifier.simplify(
-                            it.points, toleranceMeters, MAX_POINTS_PER_WAY,
-                        ),
-                    )
+                    if (it.kind.isPoint) {
+                        it
+                    } else {
+                        it.copy(
+                            points = PolylineSimplifier.simplify(
+                                it.points, toleranceMeters,
+                                MAX_POINTS_PER_WAY,
+                            ),
+                        )
+                    }
                 }
-                .filter { it.points.size >= 2 }
-            if (simplified.sumOf { it.points.size } <= maxTotalPoints) return simplified
-
-            fun priority(road: RoadWay): Int {
-                val index = HIGHWAY_PRIORITY.indexOf(road.highway)
-                return if (index >= 0) index else HIGHWAY_PRIORITY.size
-            }
-            val keptIndexes = mutableSetOf<Int>()
-            var usedPoints = 0
-            val byPriority = simplified.indices.sortedBy { priority(simplified[it]) }
-            for (index in byPriority) {
-                val size = simplified[index].points.size
-                if (usedPoints + size <= maxTotalPoints) {
-                    keptIndexes.add(index)
-                    usedPoints += size
+                .filter {
+                    it.points.size >= if (it.kind.isPoint) 1 else 2
+                }
+            if (simplified.all { it.kind == LayerKind.ROAD }) {
+                // Pre-#112 behaviour, unchanged: major roads
+                // survive the budget first, original order kept.
+                if (simplified.sumOf { it.points.size } <= maxTotalPoints) {
+                    return simplified
+                }
+                fun priority(road: RoadWay): Int {
+                    val index = HIGHWAY_PRIORITY.indexOf(road.highway)
+                    return if (index >= 0) index else HIGHWAY_PRIORITY.size
+                }
+                val keptIndexes = mutableSetOf<Int>()
+                var usedPoints = 0
+                val byPriority = simplified.indices
+                    .sortedBy { priority(simplified[it]) }
+                for (index in byPriority) {
+                    val size = simplified[index].points.size
+                    if (usedPoints + size <= maxTotalPoints) {
+                        keptIndexes.add(index)
+                        usedPoints += size
+                    }
+                }
+                return simplified.filterIndexed { index, _ ->
+                    index in keptIndexes
                 }
             }
-            return simplified.filterIndexed { index, _ -> index in keptIndexes }
+            // Detailed map (#112): one 600-point budget shared by
+            // every layer; roads keep their class priority inside
+            // their layer share via the sort below.
+            val ordered = simplified.sortedWith(
+                compareBy(
+                    { it.kind.budgetPriority },
+                    {
+                        val index = HIGHWAY_PRIORITY.indexOf(it.highway)
+                        if (index >= 0) index else HIGHWAY_PRIORITY.size
+                    },
+                ),
+            )
+            // LayerBudget re-sorts by priority/length; feed it in
+            // class order and cap line length by splitting there.
+            return LayerBudget.apply(ordered, maxTotalPoints)
         }
 
         /**
@@ -716,7 +859,12 @@ class OverpassRoads(
             val banded = roads.mapIndexedNotNull { index, road ->
                 val detail = minDistanceToFocusMeters(road, focusPoints) <=
                     detailRadiusMeters
-                if (!detail && road.highway !in WIDE_HIGHWAY_CLASSES) {
+                // Wide band drops minor road classes only;
+                // detailed-map layers (#112) are already sparse
+                // and share the same budget below.
+                if (!detail && road.kind == LayerKind.ROAD &&
+                    road.highway !in WIDE_HIGHWAY_CLASSES
+                ) {
                     return@mapIndexedNotNull null
                 }
                 val tolerance = if (detail) {
@@ -724,17 +872,31 @@ class OverpassRoads(
                 } else {
                     WIDE_SIMPLIFY_TOLERANCE_METERS
                 }
-                val simplified = road.copy(
-                    points = PolylineSimplifier.simplify(
-                        road.points, tolerance, MAX_POINTS_PER_WAY,
-                    ),
-                )
-                if (simplified.points.size < 2) null
-                else Banded(index, simplified, detail)
+                val simplified = if (road.kind.isPoint) {
+                    road
+                } else {
+                    road.copy(
+                        points = PolylineSimplifier.simplify(
+                            road.points, tolerance, MAX_POINTS_PER_WAY,
+                        ),
+                    )
+                }
+                if (simplified.points.size <
+                    if (road.kind.isPoint) 1 else 2
+                ) {
+                    null
+                } else {
+                    Banded(index, simplified, detail)
+                }
             }
             fun priority(road: RoadWay): Int {
                 val idx = HIGHWAY_PRIORITY.indexOf(road.highway)
-                return if (idx >= 0) idx else HIGHWAY_PRIORITY.size
+                val classPriority =
+                    if (idx >= 0) idx else HIGHWAY_PRIORITY.size
+                // Layer priority first (#112), road class inside
+                // the road layer; road-only input is unchanged
+                // because every kind priority is then equal.
+                return road.kind.budgetPriority * 100 + classPriority
             }
             val kept = mutableSetOf<Int>()
             var usedPoints = 0

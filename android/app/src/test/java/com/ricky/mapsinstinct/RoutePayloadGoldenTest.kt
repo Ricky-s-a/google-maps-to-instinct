@@ -131,7 +131,11 @@ class RoutePayloadGoldenTest {
     fun goldenFixtureIsInternallyConsistent() {
         val fixture = loadFixture()
         val metadata = fixture.metadata
-        assertEquals(RoutePayload.VERSION, metadata.getValue("version"))
+        // Road-only fixture stays protocol v3 (#112: v4 is layers only).
+        assertEquals(
+            RoutePayload.ROAD_ONLY_VERSION,
+            metadata.getValue("version"),
+        )
         assertEquals(
             metadata.getValue("chunkCount"), fixture.chunks.size,
         )

@@ -1,7 +1,9 @@
 import Toybox.Lang;
 
 // Reassembles a route payload sent in chunks from the phone
-// (protocol version 3, see RoutePayload.kt on the Android side).
+// (protocol version 4, see RoutePayload.kt on the Android side;
+// version 4 adds detailed-map layer kinds, issue #112, and
+// road-only transfers still arrive as version 3).
 //
 // Chunk message:  [version, transferId, chunkIndex, totalChunks,
 //                  totalInts, activityCode, ints...]
@@ -47,7 +49,7 @@ import Toybox.Lang;
 // kept in memory only; it is never acknowledged, logged or
 // stored here beyond the pending slot.
 class RouteReceiver {
-    const VERSION = 3;
+    const VERSION = 4;
     const MIN_VERSION = 1;
 
     // Payload ints per chunk in protocol version 3 (issue #47).
@@ -78,6 +80,7 @@ class RouteReceiver {
     private var _receivedCount as Number = 0;
     private var _chunkInts as Number = CHUNK_INTS;
     private var _activityCode as Number = 0;
+    private var _version as Number = VERSION;
     private var _completedTransferId as Number = 0;
     private var _completedTotalChunks as Number = 0;
     private var _completedVersion as Number = VERSION;
@@ -204,16 +207,17 @@ class RouteReceiver {
                 rememberAbandoned(_transferId);
             }
             startTransfer(transferId, totalChunks, totalInts, activityCode,
-                          chunkInts);
+                          chunkInts, version);
         } else if (totalChunks != _totalChunks || totalInts != _totalInts
-                || activityCode != _activityCode) {
+                || activityCode != _activityCode
+                || version != _version) {
             if (chunkIndex != 0) {
                 acknowledge(version, transferId, chunkIndex, -1, 0);
                 return;
             }
             // Same id but a different shape: treat as a fresh start.
             startTransfer(transferId, totalChunks, totalInts, activityCode,
-                          chunkInts);
+                          chunkInts, version);
         }
 
         var received = _received as Array<Boolean>;
@@ -241,7 +245,7 @@ class RouteReceiver {
             return;
         }
 
-        var routeData = RouteData.fromStream(stream);
+        var routeData = RouteData.fromStreamVersioned(stream, _version);
         var receivedActivityCode = _activityCode;
         _stream = null;
         _received = null;
@@ -325,12 +329,14 @@ class RouteReceiver {
     private function startTransfer(transferId as Number, totalChunks as Number,
                                    totalInts as Number,
                                    activityCode as Number,
-                                   chunkInts as Number) as Void {
+                                   chunkInts as Number,
+                                   version as Number) as Void {
         _transferId = transferId;
         _totalChunks = totalChunks;
         _totalInts = totalInts;
         _activityCode = activityCode;
         _chunkInts = chunkInts;
+        _version = version;
         _expectedIndex = 0;
         _stream = new Array<Number>[totalInts];
         _received = new Array<Boolean>[totalChunks];

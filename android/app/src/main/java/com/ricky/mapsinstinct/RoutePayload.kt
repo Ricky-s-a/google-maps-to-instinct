@@ -4,7 +4,9 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
- * Wire format for phone -> watch route transfer (protocol version 3).
+ * Wire format for phone -> watch route transfer (protocol
+ * version 4; version 3 streams are still produced when no
+ * detailed-map layer is present, see below).
  *
  * Coordinates travel as integer meters east/north of the route start
  * (the origin), which keeps every value a plain Int and lets the watch
@@ -14,6 +16,18 @@ import kotlin.math.roundToInt
  *   [routePointCount, roadCount, roadPointCount, distanceMeters,
  *    originLatMicrodegrees, originLonMicrodegrees,
  *    roadLengths..., routeXY..., roadXY...]
+ *
+ * Version 4 (issue #112) inserts one layer-kind int per line
+ * after the lengths, for detailed-map layers:
+ *
+ *   [..., roadLengths..., roadKinds..., routeXY..., roadXY...]
+ *
+ * A transfer whose lines are all plain roads keeps the exact
+ * version 3 stream and chunk version, so the pre-#112 display
+ * and an older watch keep working unchanged; only a transfer
+ * with a non-road layer uses version 4, which an older watch
+ * rejects by version (update the watch first, as with v3).
+ * Point markers (peak/hut/water) are 1-point lines.
  *
  * The stream is split into chunks of at most [CHUNK_INTS] ints. Each
  * chunk message is:
@@ -59,7 +73,10 @@ import kotlin.math.roundToInt
  * pipelining and re-sends are harmless (issue #47).
  */
 object RoutePayload {
-    const val VERSION = 3
+    const val VERSION = 4
+
+    /** Chunk version for road-only transfers (pre-#112 form). */
+    const val ROAD_ONLY_VERSION = 3
 
     /** Oldest chunk/acknowledgement version [parseAck] accepts. */
     const val MIN_SUPPORTED_VERSION = 1
@@ -82,6 +99,9 @@ object RoutePayload {
     const val MAX_ROAD_POINTS = 600
     const val MAX_ROADS = 750
 
+    /** Default chunk cap for detailed-map transfers (#111). */
+    const val MAX_LAYER_CHUNKS = 3
+
     private const val METERS_PER_DEG_LAT = 111_320.0
 
     data class EncodedTransfer(
@@ -92,6 +112,8 @@ object RoutePayload {
         val roadPointCount: Int,
         val totalInts: Int,
         val activityType: ActivityType,
+        /** Protocol version of the chunks (3 road-only, 4 layers). */
+        val version: Int = ROAD_ONLY_VERSION,
     )
 
     data class WatchAck(
@@ -155,7 +177,19 @@ object RoutePayload {
         activityType: ActivityType,
     ): EncodedTransfer {
         require(transferId > 0) { "transferId must be positive: $transferId" }
-        val keptRoads = capRoads(roads)
+        val hasLayers = roads.any { it.kind != LayerKind.ROAD }
+        val version = if (hasLayers) VERSION else ROAD_ONLY_VERSION
+        // Layer transfers stay within 3 chunks by default
+        // (issue #111): drop lowest-priority lines until the
+        // stream fits, when the route itself leaves room.
+        val maxStreamInts = if (hasLayers) {
+            MAX_LAYER_CHUNKS * CHUNK_INTS
+        } else {
+            Int.MAX_VALUE
+        }
+        val keptRoads = capRoads(
+            roads, routePoints.size, hasLayers, maxStreamInts,
+        )
         val metersPerDegLon = METERS_PER_DEG_LAT *
             cos(Math.toRadians(origin.lat)).coerceAtLeast(0.01)
 
@@ -168,6 +202,7 @@ object RoutePayload {
         val roadPointCount = keptRoads.sumOf { it.points.size }
         val stream = ArrayList<Int>(
             STREAM_HEADER_INTS + keptRoads.size +
+                (if (hasLayers) keptRoads.size else 0) +
                 2 * (routePoints.size + roadPointCount),
         )
         stream.add(routePoints.size)
@@ -177,6 +212,9 @@ object RoutePayload {
         stream.add((origin.lat * 1_000_000).roundToInt())
         stream.add((origin.lon * 1_000_000).roundToInt())
         keptRoads.forEach { stream.add(it.points.size) }
+        if (hasLayers) {
+            keptRoads.forEach { stream.add(it.kind.code) }
+        }
         routePoints.forEach { stream.add(xMeters(it)); stream.add(yMeters(it)) }
         keptRoads.forEach { road ->
             road.points.forEach { stream.add(xMeters(it)); stream.add(yMeters(it)) }
@@ -187,7 +225,7 @@ object RoutePayload {
             val from = index * CHUNK_INTS
             val to = minOf(from + CHUNK_INTS, stream.size)
             ArrayList<Int>(6 + (to - from)).apply {
-                add(VERSION)
+                add(version)
                 add(transferId)
                 add(index)
                 add(totalChunks)
@@ -204,6 +242,7 @@ object RoutePayload {
             roadPointCount = roadPointCount,
             totalInts = stream.size,
             activityType = activityType,
+            version = version,
         )
     }
 
@@ -231,17 +270,59 @@ object RoutePayload {
         }
     }
 
-    /** Drops whole roads from the end until the point budget fits. */
-    private fun capRoads(roads: List<RoadWay>): List<RoadWay> {
-        val kept = ArrayList<RoadWay>()
-        var usedPoints = 0
-        for (road in roads) {
-            if (road.points.size < 2) continue
-            if (kept.size >= MAX_ROADS) break
-            if (usedPoints + road.points.size > MAX_ROAD_POINTS) continue
-            kept.add(road)
-            usedPoints += road.points.size
+    /**
+     * Drops whole lines until the 600-point budget (and, for
+     * layer transfers, the 3-chunk stream cap) fits. Road-only
+     * transfers keep the pre-#112 order; layer transfers drop
+     * lowest budget-priority lines first and return the rest in
+     * draw order.
+     */
+    private fun capRoads(
+        roads: List<RoadWay>,
+        routePointCount: Int,
+        hasLayers: Boolean,
+        maxStreamInts: Int,
+    ): List<RoadWay> {
+        val usable = roads.filter {
+            it.points.size >= if (it.kind.isPoint) 1 else 2
         }
-        return kept
+        if (!hasLayers) {
+            val kept = ArrayList<RoadWay>()
+            var usedPoints = 0
+            for (road in usable) {
+                if (kept.size >= MAX_ROADS) break
+                if (usedPoints + road.points.size > MAX_ROAD_POINTS) {
+                    continue
+                }
+                kept.add(road)
+                usedPoints += road.points.size
+            }
+            return kept
+        }
+        val byPriority = usable.indices.sortedWith(
+            compareBy(
+                { usable[it].kind.budgetPriority },
+                { it },
+            ),
+        )
+        val keptIndexes = mutableSetOf<Int>()
+        var usedPoints = 0
+        for (index in byPriority) {
+            if (keptIndexes.size >= MAX_ROADS) break
+            val size = usable[index].points.size
+            if (usedPoints + size > MAX_ROAD_POINTS) continue
+            // Stream ints if this line is kept: header + lengths
+            // + kinds + route/line XY pairs.
+            val streamInts = STREAM_HEADER_INTS +
+                2 * (keptIndexes.size + 1) +
+                2 * (routePointCount + usedPoints + size)
+            if (streamInts > maxStreamInts) continue
+            keptIndexes.add(index)
+            usedPoints += size
+        }
+        return usable.filterIndexed { index, _ -> index in keptIndexes }
+            .sortedWith(
+                compareBy({ it.kind.drawOrder }, { it.kind.code }),
+            )
     }
 }

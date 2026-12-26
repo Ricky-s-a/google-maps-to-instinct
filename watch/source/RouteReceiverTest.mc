@@ -181,7 +181,8 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
                                      collector.method(:onRerouteKey));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
-    receiver.handleMessage([4, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
+    // Version 5 does not exist yet (v4 = layers, issue #112).
+    receiver.handleMessage([5, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
     receiver.handleMessage([1, 1, 0]);
     return collector.acks.size() == 0 && collector.routes.size() == 0;
 }
@@ -561,3 +562,56 @@ function testReceiverRerouteKeyMismatchClears(
         && collector.routes.size() == 1;
 }
 
+
+(:test)
+function testLayerTransferV4(logger as Test.Logger) as Boolean {
+    // Detailed-map layers (issue #112): version 4 stream with a
+    // contour line, a road and a 1-point peak marker.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    // 2 route points, 3 lines, 2+2+1 line points.
+    var stream = [2, 3, 5, 500, 35763800, 139869800,
+                  2, 2, 1,
+                  1, 0, 7,
+                  0, 0, 300, 400,
+                  -100, 50, 100, 50,
+                  -100, -50, 100, -50,
+                  150, 200];
+    var chunk = [4, 112, 0, 1, stream.size(), 0];
+    for (var i = 0; i < stream.size(); i += 1) {
+        chunk.add(stream[i]);
+    }
+    receiver.handleMessage(chunk);
+    logger.debug("layer routes=" + collector.routes.size());
+    if (collector.routes.size() != 1) {
+        return false;
+    }
+    var data = collector.routes[0];
+    var reversed = data.reversed();
+    return data.hasLayers()
+        && data.roadKind(0) == 1
+        && data.roadKind(1) == 0
+        && data.roadKind(2) == 7
+        && data.routeX(1) == 300
+        && reversed.roadKind(0) == 1
+        && reversed.roadKind(2) == 7
+        && ackEqualsVersion(collector.lastAck(), 4, 112, 0, 1, 1);
+}
+
+(:test)
+function testLayerStreamValidation(logger as Test.Logger) as Boolean {
+    // Unknown kind and a 1-point non-marker line are rejected;
+    // the same stream without kinds (v3) keeps roadKind 0.
+    var badKind = RouteData.fromStreamVersioned(
+        [0, 1, 2, 400, 35763800, 139869800, 2, 42, -100, 0, 100, 0], 4);
+    var badLength = RouteData.fromStreamVersioned(
+        [0, 1, 1, 400, 35763800, 139869800, 1, 1, 0, 0], 4);
+    var v3 = RouteData.fromStream(
+        [0, 1, 2, 400, 35763800, 139869800, 2, -100, 0, 100, 0]);
+    logger.debug("layer validation");
+    return badKind == null && badLength == null
+        && v3 != null && !(v3 as RouteData).hasLayers()
+        && (v3 as RouteData).roadKind(0) == 0;
+}

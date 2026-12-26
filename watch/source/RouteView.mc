@@ -1212,6 +1212,79 @@ class RouteView extends WatchUi.View {
                 (-screenDx * sinH - screenDy * cosH).toFloat()];
     }
 
+
+    // Stacking order of a layer kind (issue #112), bottom
+    // first; mirrors LayerKind.drawOrder on the phone.
+    static function layerDrawOrder(kind as Number) as Number {
+        if (kind == 1) { return 0; }        // contours
+        if (kind == 2) { return 1; }        // forest/water outline
+        if (kind == 3) { return 2; }        // waterways
+        if (kind == 0) { return 3; }        // roads/trails
+        if (kind >= 7) { return 5; }        // point markers
+        return 4;                           // railway/lift/cliff
+    }
+
+    // [penWidth, dashOnPx, dashOffPx] per layer kind; dash 0
+    // means solid. Styles differ so layers read on the 176px
+    // monochrome screen without colour.
+    static function layerStyle(kind as Number) as Array<Number> {
+        if (kind == 1) { return [1, 2, 3]; }  // contour: dotted
+        if (kind == 2) { return [1, 4, 3]; }  // outline: short dash
+        if (kind == 3) { return [1, 6, 3]; }  // waterway: dash
+        if (kind == 4) { return [2, 0, 0]; }  // railway: thick solid
+        if (kind == 5) { return [1, 8, 4]; }  // lift: long dash
+        return [1, 0, 0];                     // road/cliff: solid
+    }
+
+    // One segment in the layer's dash pattern (screen pixels).
+    static function drawStyledSegment(dc as Graphics.Dc,
+                                      x1 as Number, y1 as Number,
+                                      x2 as Number, y2 as Number,
+                                      dashOn as Number,
+                                      dashOff as Number) as Void {
+        if (dashOn <= 0) {
+            dc.drawLine(x1, y1, x2, y2);
+            return;
+        }
+        var dx = (x2 - x1).toFloat();
+        var dy = (y2 - y1).toFloat();
+        var length = Math.sqrt(dx * dx + dy * dy);
+        if (length < 1.0) {
+            dc.drawPoint(x1, y1);
+            return;
+        }
+        var step = (dashOn + dashOff).toFloat();
+        var at = 0.0;
+        while (at < length) {
+            var end = at + dashOn;
+            if (end > length) { end = length; }
+            dc.drawLine(
+                (x1 + dx * at / length).toNumber(),
+                (y1 + dy * at / length).toNumber(),
+                (x1 + dx * end / length).toNumber(),
+                (y1 + dy * end / length).toNumber());
+            at += step;
+        }
+    }
+
+    // Point markers by shape: peak triangle, hut square,
+    // drinking water filled dot in a ring.
+    static function drawLayerMarker(dc as Graphics.Dc,
+                                    kind as Number,
+                                    x as Number, y as Number) as Void {
+        dc.setPenWidth(1);
+        if (kind == 7) {
+            dc.drawLine(x, y - 5, x - 5, y + 4);
+            dc.drawLine(x - 5, y + 4, x + 5, y + 4);
+            dc.drawLine(x + 5, y + 4, x, y - 5);
+        } else if (kind == 8) {
+            dc.drawRectangle(x - 4, y - 4, 8, 8);
+        } else {
+            dc.drawCircle(x, y, 4);
+            dc.fillCircle(x, y, 2);
+        }
+    }
+
     function onUpdate(dc as Graphics.Dc) as Void {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
         dc.clear();
@@ -1269,50 +1342,89 @@ class RouteView extends WatchUi.View {
         var cosH = Math.cos(mapHeading);
         var sinH = Math.sin(mapHeading);
 
-        // Road underlay: thin 1px lines under the route. Segments
-        // entirely off screen are skipped to save drawing time when
-        // zoomed in on a large underlay.
-        dc.setPenWidth(1);
+        // Map layers under the route (issue #112), drawn bottom
+        // first: contours, forest/water outlines, waterways,
+        // roads/trails, railway/lifts/cliffs, point markers;
+        // the route line and current position go on top below.
+        // Kinds are told apart by line style, not colour:
+        // contours dotted, outlines/waterways/lifts dashed with
+        // different dash lengths, roads solid 1px, railway
+        // solid 2px, markers by shape. Segments entirely off
+        // screen are skipped to save drawing time.
         var stream = _data.stream;
-        var roadOffset = _data.roadsOffset;
+        var lineOffsets = new Array<Number>[_data.roadCount];
+        var offsetCursor = _data.roadsOffset;
         for (var r = 0; r < _data.roadCount; r += 1) {
-            var length = _data.roadLength(r);
-            var prevDx = stream[roadOffset] - centerX;
-            var prevDy = stream[roadOffset + 1] - centerY;
-            var prevX = halfWidth
-                + ((prevDx * cosH - prevDy * sinH) / metersPerPixel).toNumber();
-            var prevY = halfHeight
-                - ((prevDx * sinH + prevDy * cosH) / metersPerPixel).toNumber();
-            for (var k = 1; k < length; k += 1) {
-                var pointOffset = roadOffset + k * 2;
-                var dx = stream[pointOffset] - centerX;
-                var dy = stream[pointOffset + 1] - centerY;
-                var x = halfWidth
-                    + ((dx * cosH - dy * sinH) / metersPerPixel).toNumber();
-                var y = halfHeight
-                    - ((dx * sinH + dy * cosH) / metersPerPixel).toNumber();
-                var offScreen = (prevX < 0 && x < 0)
-                    || (prevX >= width && x >= width)
-                    || (prevY < 0 && y < 0)
-                    || (prevY >= height && y >= height);
-                // At wide zooms (6400m across 176px) many segments
-                // collapse onto a single pixel; drawing them is
-                // wasted work, and skipping keeps the last drawn
-                // point as the segment start.
-                if (!offScreen && (x != prevX || y != prevY)) {
-                    dc.drawLine(prevX, prevY, x, y);
-                    prevX = x;
-                    prevY = y;
-                } else if (offScreen) {
-                    prevX = x;
-                    prevY = y;
+            lineOffsets[r] = offsetCursor;
+            offsetCursor += _data.roadLength(r) * 2;
+        }
+        for (var order = 0; order <= 5; order += 1) {
+            for (var r = 0; r < _data.roadCount; r += 1) {
+                var kind = _data.roadKind(r);
+                if (layerDrawOrder(kind) != order) {
+                    continue;
+                }
+                var length = _data.roadLength(r);
+                var roadOffset = lineOffsets[r];
+                if (kind >= 7) {
+                    var mdx = stream[roadOffset] - centerX;
+                    var mdy = stream[roadOffset + 1] - centerY;
+                    var mx = halfWidth
+                        + ((mdx * cosH - mdy * sinH)
+                           / metersPerPixel).toNumber();
+                    var my = halfHeight
+                        - ((mdx * sinH + mdy * cosH)
+                           / metersPerPixel).toNumber();
+                    if (mx >= 0 && mx < width && my >= 0
+                            && my < height) {
+                        drawLayerMarker(dc, kind, mx, my);
+                    }
+                    continue;
+                }
+                var style = layerStyle(kind);
+                dc.setPenWidth(style[0]);
+                var prevDx = stream[roadOffset] - centerX;
+                var prevDy = stream[roadOffset + 1] - centerY;
+                var prevX = halfWidth
+                    + ((prevDx * cosH - prevDy * sinH)
+                       / metersPerPixel).toNumber();
+                var prevY = halfHeight
+                    - ((prevDx * sinH + prevDy * cosH)
+                       / metersPerPixel).toNumber();
+                for (var k = 1; k < length; k += 1) {
+                    var pointOffset = roadOffset + k * 2;
+                    var dx = stream[pointOffset] - centerX;
+                    var dy = stream[pointOffset + 1] - centerY;
+                    var x = halfWidth
+                        + ((dx * cosH - dy * sinH)
+                           / metersPerPixel).toNumber();
+                    var y = halfHeight
+                        - ((dx * sinH + dy * cosH)
+                           / metersPerPixel).toNumber();
+                    var offScreen = (prevX < 0 && x < 0)
+                        || (prevX >= width && x >= width)
+                        || (prevY < 0 && y < 0)
+                        || (prevY >= height && y >= height);
+                    // At wide zooms many segments collapse onto
+                    // a single pixel; drawing them is wasted
+                    // work, and skipping keeps the last drawn
+                    // point as the segment start.
+                    if (!offScreen && (x != prevX || y != prevY)) {
+                        drawStyledSegment(dc, prevX, prevY, x, y,
+                                          style[1], style[2]);
+                        prevX = x;
+                        prevY = y;
+                    } else if (offScreen) {
+                        prevX = x;
+                        prevY = y;
+                    }
                 }
             }
-            roadOffset += length * 2;
         }
+        dc.setPenWidth(1);
 
         // Route line and flags, only when a route is loaded;
-        // a surrounding map is roads only (issue #107).
+        // a surrounding map has no route line (issue #107).
         if (_data.hasRoute()) {
         dc.setPenWidth(3);
         var routePrevDx = _data.routeX(0) - centerX;
@@ -1414,8 +1526,10 @@ class RouteView extends WatchUi.View {
                             status == 1 ? "OUT OF MAP" : "OLD MAP",
                             Graphics.TEXT_JUSTIFY_CENTER);
             }
-            // OSM attribution for the road linework (issue #71
-            // tracks the full attribution design).
+        }
+        if (_hasData && _data.roadCount > 0) {
+            // OSM attribution for the map linework (issues #71,
+            // #112; full attribution text lives on the phone).
             dc.drawText(8, height - 52, Graphics.FONT_XTINY, "(c)OSM",
                         Graphics.TEXT_JUSTIFY_LEFT);
         }

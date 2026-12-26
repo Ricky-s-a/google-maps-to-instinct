@@ -93,7 +93,8 @@ def load_chunks_file(path):
         raise Failure("no chunks in %s" % path)
     version, transfer_id, _index, total, total_ints, _activity = \
         chunks[0][:6]
-    if version not in (1, 2, 3) or transfer_id <= 0:
+    # v4 = detailed-map layers (issue #112); v3 = road-only.
+    if version not in (1, 2, 3, 4) or transfer_id <= 0:
         raise Failure("bad chunk header in %s: %r" % (path, chunks[0][:6]))
     if total != len(chunks):
         raise Failure(
