@@ -25,6 +25,10 @@ Production build (`watch/monkey.jungle`, unchanged):
 | Pan mode | `m` (Menu), Down, `m` | redraws / returns; recorded as skipped if the simulator does not deliver Menu |
 | Exit confirmation | Back, Down, Back | overlay opens, selection move redraws, Back returns |
 
+The route-menu, pan and exit-confirmation screenshots also
+carry the Enter button hint (issue #96); the exit page
+carries the question title icon.
+
 The Exit step deliberately never presses Enter on the overlay:
 what Enter selects is the Exit screen's own contract (issue #96),
 so this harness only pins open / move / return, not the final form
@@ -44,6 +48,8 @@ issue #61), with activity code 1 so recording starts. Then:
 | Finish confirmation | Back, Down, Back | overlay opens, selection move redraws, Back cancels |
 | Recording menu | `m` (Menu), Down, Back | opens / redraws / closes; skipped-with-note if Menu is not delivered |
 | Activity data screen | `m`, Enter (Data preselected), Down/Up pages, Enter pause/resume, `m`, Back | console markers `ActivityScreen: open`, `Recording paused/resumed`; page switch (incl. page 4 TIME OF DAY clock, issue #133) and paused banner redraw; Menu reaches the recording menu; map returns |
+| Completion toasts | route injection; recording menu Down x3, Enter (Lap) | console markers `Toast: Received`, `Toast: Lap`; toast screenshots (issue #96) |
+| Course prompt | inject app pushes a ready course status at 178 s (synthetic mode), Back | console marker `SIMUI course prompt`; prompt page replaces the map, Back returns (issues #53, #96) |
 
 Assertions are pixel statistics, not golden images: each capture
 must be non-blank (size, non-background fraction, sampled unique

@@ -47,7 +47,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onPreviousPage() as Boolean {
-        if (_view.isOverlayOpen()) {
+        if (_view.isCoursePromptShown()) {
+            _view.coursePromptMove(-1);
+        } else if (_view.isOverlayOpen()) {
             _view.overlayMove(-1);
         } else if (_view.isPanMode()) {
             _view.panScreen(0, -1);
@@ -58,7 +60,9 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onNextPage() as Boolean {
-        if (_view.isOverlayOpen()) {
+        if (_view.isCoursePromptShown()) {
+            _view.coursePromptMove(1);
+        } else if (_view.isOverlayOpen()) {
             _view.overlayMove(1);
         } else if (_view.isPanMode()) {
             _view.panScreen(0, 1);
@@ -69,6 +73,12 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onSelect() as Boolean {
+        if (_view.isCoursePromptShown()
+                && !_view.isCourseReady()) {
+            // Downloading / failed prompt: Enter is not
+            // heading toggle or pan behind the prompt.
+            return true;
+        }
         if (_view.isOverlayOpen()) {
             _view.overlaySelect();
         } else if (_view.isCourseReady()) {
@@ -84,6 +94,10 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onBack() as Boolean {
+        if (_view.isCoursePromptShown()) {
+            _view.dismissCoursePrompt();
+            return true;
+        }
         if (_view.isPanMode()) {
             _view.panScreen(-1, 0);
             return true;
@@ -106,7 +120,8 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onMenu() as Boolean {
-        if (!_view.isOverlayOpen()) {
+        if (!_view.isOverlayOpen()
+                && !_view.isCoursePromptShown()) {
             _view.onMenuButton();
         }
         return true;

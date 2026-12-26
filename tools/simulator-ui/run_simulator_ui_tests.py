@@ -402,11 +402,16 @@ class Runner:
              "inject.prg"),
         ]
         for label, jungle, prg in builds:
+            # -O 2 (fast optimizations) matches the sideload
+            # build: watch heap is tight enough that the
+            # default optimization level OOMs chunk injection
+            # (issue #96).
             result = self.run(
                 [os.path.join(sdk, "monkeyc"), "-f", jungle,
                  "-d", self.args.device,
                  "-o", os.path.join(self.out_dir, "bin", prg),
-                 "-y", self.args.developer_key, "-w", "-l", "2"],
+                 "-y", self.args.developer_key, "-w", "-l", "2",
+                 "-O", "2"],
                 capture_output=True, text=True, timeout=300)
             tail = (result.stdout + result.stderr).strip()[-2000:]
             self.record("build:" + label,
@@ -603,6 +608,15 @@ class Runner:
                                      "SIMUI injected", timeout=90)
         self.record("chunk injection reassembled (1,1,0 order)",
                     injected, {"log": "monkeydo-injection.log"})
+        # Route-received toast (issue #96): capture at once,
+        # before it dismisses itself; the console marker is
+        # the assertion, the screenshot is the evidence.
+        toast = self.wait_for_log("monkeydo-injection.log",
+                                  "Toast: Received",
+                                  timeout=10)
+        self.capture("11b-route-received-toast")
+        self.record("route received toast fired", toast,
+                    {"log": "monkeydo-injection.log"})
         time.sleep(2)
         self.focus_simulator()
         self.warm_up_keys()
@@ -824,6 +838,45 @@ class Runner:
         self.assert_returned("restored route returns near map",
                              "25-map-after-data",
                              "28-restored-map")
+        # Lap toast (issue #96): recording menu Down x3 to
+        # Lap (Data, Pan, Pause, Lap), Enter; the menu closes
+        # and the completion toast shows over the map.
+        self.key("m")
+        for _ in range(3):
+            self.key("Down", settle=0.5)
+        self.capture("29-lap-menu")
+        self.key("Return", settle=0.5)  # Lap
+        lap_toast = self.wait_for_log(
+            "monkeydo-injection.log", "Toast: Lap", timeout=10)
+        self.capture("30-lap-toast")
+        self.record("lap toast fired", lap_toast,
+                    {"log": "monkeydo-injection.log"})
+        self.assert_changed("lap toast replaces menu",
+                            "29-lap-menu", "30-lap-toast")
+        if self.args.chunks_file:
+            self.record("course prompt shows and dismisses",
+                        True,
+                        {"skipped": "synthetic-mode step only"})
+            return
+        # Course prompt (issues #53, #96): the inject app
+        # pushes a ready course status at 178 s; wait for it,
+        # screenshot the prompt page, dismiss with Back and
+        # check the map returns (with the Press Start Enter
+        # hint, since the course stays ready).
+        prompt = self.wait_for_log("monkeydo-injection.log",
+                                   "SIMUI course prompt",
+                                   timeout=240)
+        self.record("course prompt pushed", prompt,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(1)
+        self.capture("31-course-prompt")
+        self.assert_changed("course prompt replaces map",
+                            "28-restored-map", "31-course-prompt")
+        self.key("Escape")       # dismiss prompt, back to map
+        self.capture("32-course-prompt-dismissed")
+        self.assert_returned(
+            "Back dismisses course prompt to map",
+            "28-restored-map", "32-course-prompt-dismissed")
 
     def main(self):
         os.makedirs(self.out_dir, exist_ok=True)

@@ -89,7 +89,7 @@ fi
 mkdir -p bin
 echo "== monkeyc test build ($DEVICE) =="
 if ! "$CIQ_SDK_BIN/monkeyc" -f monkey.jungle -d "$DEVICE" \
-      -o bin/route-test.prg -y "$DEVELOPER_KEY" -w -l 2 -t; then
+      -o bin/route-test.prg -y "$DEVELOPER_KEY" -w -l 2 -O 2 -t; then
   echo "error: monkeyc test build failed" >&2
   exit 1
 fi

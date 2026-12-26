@@ -142,6 +142,33 @@ still shows the line; the position marker only appears when it falls
 inside the visible area. The same applies to a received route when
 GPS is far from it.
 
+Personality UI partial adoption (issue #96, ADR-0005): the
+Exit confirmation is a prompt page built from the
+instinct2x personality selectors, and the plan B course
+status (Downloading / Press Start / failure, issue #53)
+is a prompt page in the same selectors' geometry (title
+left of the subwindow, system title icon inside it:
+question / check / warning, body below it; the failure
+diagnostics page with Up/Down, Back dismisses the course
+prompt and a ready course stays startable from the map).
+The course prompt is drawn by RouteView instead of a
+layout-XML page of its own: a separate view, delegate and
+layout cost about 4 kB of the 91.8 kB heap and pushed
+route-chunk injection into OOM in the simulator. Completion toasts (`WatchUi.showToast` with a system
+icon) announce the few completions that had no watch-side
+signal -- route received, lap, saved, discarded -- and
+nothing else, so they do not become running noise. The
+Enter button hint (the only `hint_button_*` position this
+device defines) shows only where Enter is the next step:
+overlay select, pan, Press Start, and the prompt pages;
+never on the plain map. The recording menu / finish
+confirmation stay the self-drawn overlay (three choices do
+not fit the system confirmation; Menu2/ActionMenu were
+judged against the existing button allocation), and the
+map, route line and subdisplay stay self-drawn. Toast
+timing and hint visibility while running are real-device
+checks; the simulator proves layout and transitions.
+
 Off-route detection and automatic rerouting (issues #109, #12):
 staying more than 40 m from the route for 10 s shows an inverted
 OFF ROUTE banner and vibrates three long pulses; returning within
@@ -192,7 +219,10 @@ Build and sideload:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route.prg \
-  -y developer_key.der -w -l 2
+  -y developer_key.der -w -l 2 -O 2
+# -O 2 (fast optimizations) is required, not cosmetic: watch
+# heap is tight enough that the default level OOMs route
+# chunk injection in the simulator (issue #96).
 # Copy bin/route.prg to GARMIN/APPS/ on the watch over USB,
 # then launch "Maps Route" from the watch app list.
 ```
@@ -245,7 +275,7 @@ from normal builds:
 
 ```sh
 monkeyc -f monkey.jungle -d instinct2x -o bin/route-test.prg \
-  -y developer_key.der -w -l 2 -t
+  -y developer_key.der -w -l 2 -O 2 -t
 # With the simulator running:
 monkeydo bin/route-test.prg instinct2x -t
 ```

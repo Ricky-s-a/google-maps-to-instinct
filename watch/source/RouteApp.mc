@@ -58,8 +58,10 @@ class RouteApp extends Application.AppBase {
         _receiver.handleMessage(msg.data);
     }
 
-    function onCourseStatus(text as String, ready as Boolean) as Void {
-        _view.setCourseStatus(text, ready);
+    function onCourseStatus(title as String, body as String,
+                            ready as Boolean,
+                            warning as Boolean) as Void {
+        _view.setCourseStatus(title, body, ready, warning);
     }
 
     function onCourseStart() as Void {

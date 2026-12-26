@@ -68,6 +68,12 @@ class ExitConfirmView extends WatchUi.View {
         applySelection();
     }
 
+    function onUpdate(dc as Graphics.Dc) as Void {
+        View.onUpdate(dc);
+        // Enter hint (issue #96) from the shared drawable.
+        RouteView.drawEnterHintIcon(dc);
+    }
+
     // Selected row is inverted (black on white), the other
     // stays white on the dark background, matching the old
     // overlay's selection style.
