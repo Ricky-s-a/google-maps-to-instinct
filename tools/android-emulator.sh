@@ -199,17 +199,29 @@ cmd_test() {
         transition_animation_scale 0
     "$(adb_bin)" -s "emulator-$PORT" shell settings put global \
         animator_duration_scale 0
+    # Install and instrument manually: connectedDebugAndroidTest
+    # uninstalls the app afterwards, deleting the screenshot and
+    # payload files the tests wrote before they can be pulled.
     (cd "$REPO_ROOT/android" &&
-        ANDROID_SERIAL="emulator-$PORT" \
-            ./gradlew --no-daemon --max-workers=2 connectedDebugAndroidTest)
+        ./gradlew --no-daemon --max-workers=2 \
+            assembleDebug assembleDebugAndroidTest)
+    "$(adb_bin)" -s "emulator-$PORT" install -r \
+        "$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+    "$(adb_bin)" -s "emulator-$PORT" install -r \
+        "$REPO_ROOT/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
     local out_dir="${GMI_EMULATOR_ARTIFACTS:-/tmp/gmi-emulator-artifacts}"
     mkdir -p "$out_dir"
+    # am instrument exits 0 even on test failure; parse its summary.
+    "$(adb_bin)" -s "emulator-$PORT" shell am instrument -w -r \
+        com.ricky.mapsinstinct.test/androidx.test.runner.AndroidJUnitRunner \
+        | tee "$out_dir/instrument.log"
+    grep -q "^OK (" "$out_dir/instrument.log"
     "$(adb_bin)" -s "emulator-$PORT" pull \
         /sdcard/Android/data/com.ricky.mapsinstinct/files/screenshots \
-        "$out_dir/" || true
+        "$out_dir/"
     "$(adb_bin)" -s "emulator-$PORT" pull \
         /sdcard/Android/data/com.ricky.mapsinstinct/files/payload \
-        "$out_dir/" || true
+        "$out_dir/"
     echo "artifacts in $out_dir"
 }
 

@@ -43,10 +43,16 @@ phone would send, one JSON array per chunk in send order:
   its artifact.
 
 The watch side can replay these arrays into the Connect IQ
-simulator to exercise `RouteReceiver` without a phone. A future
-debug-only transport switch (`ConnectIQ.IQConnectType.TETHERED`
-with `adb forward tcp:7381 tcp:7381`, so the Android emulator
-talks to the watch simulator directly) would replace the file
+simulator to exercise `RouteReceiver` without a phone: each
+JSON array is exactly one chunk message in the format
+`RouteReceiver.handleMessage` consumes. The watch simulator UI
+harness (`tools/simulator-ui/`, merged separately) already
+injects synthetic chunks through that path from its test-only
+inject app; feeding it this file instead of its built-in
+synthetic route is the remaining glue. A future debug-only
+transport switch (`ConnectIQ.IQConnectType.TETHERED` with
+`adb forward tcp:7381 tcp:7381`, so the Android emulator talks
+to the watch simulator directly) would replace the file
 hand-off, but it changes production wiring
 (`SdkConnectIqGateway` currently fixes `WIRELESS`), so it belongs
 in its own PR and must stay debug-only.
@@ -59,10 +65,15 @@ dispatch. GitHub-hosted Linux x64 runners expose `/dev/kvm`; the
 workflow grants the job user access with GitHub's documented
 udev recipe, installs the official `emulator` package and the
 `system-images;android-35;google_apis;x86_64` image via
-`sdkmanager`, boots headless with SwiftShader, waits for
-`sys.boot_completed`, and runs `connectedDebugAndroidTest`.
-Screenshots, the payload file, test reports and the emulator log
-are uploaded as a 7-day artifact.
+`sdkmanager`, boots headless with SwiftShader (measured
+26-33 s to `sys.boot_completed` on the runner), installs the
+app and test APKs, and runs the instrumented tests with
+`am instrument` — manually rather than via
+`connectedDebugAndroidTest`, which uninstalls the app and
+deletes the evidence files before they can be pulled.
+Screenshots, the payload file, the instrument log and the
+emulator log are uploaded as a 7-day artifact. The whole job
+takes about 4 minutes.
 
 The `google_apis` image is sufficient: the app needs no Google
 account, Play Store, or Play services sign-in, and no Routes API

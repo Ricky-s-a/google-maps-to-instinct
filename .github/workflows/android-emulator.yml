@@ -150,23 +150,49 @@ jobs:
           adb_shell settings put global transition_animation_scale 0
           adb_shell settings put global animator_duration_scale 0
 
+          # Install and instrument manually instead of
+          # connectedDebugAndroidTest: that task uninstalls the
+          # app afterwards, deleting the screenshot/payload files
+          # the tests wrote to external files before they can be
+          # pulled as evidence.
           cd android
-          timeout 900 ./gradlew --no-daemon --max-workers=2 connectedDebugAndroidTest
+          timeout 900 ./gradlew --no-daemon --max-workers=2 \
+            assembleDebug assembleDebugAndroidTest
           cd ..
+          adb_install() {
+            "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
+              install -r "$1"
+          }
+          adb_install android/app/build/outputs/apk/debug/app-debug.apk
+          adb_install \
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          # am instrument exits 0 even on test failure; parse its
+          # summary line instead.
+          adb_shell am instrument -w -r \
+            com.ricky.mapsinstinct.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee emulator-artifacts/instrument.log
+          grep -q "^OK (" emulator-artifacts/instrument.log
 
-          # Evidence: launcher screenshot plus the files the tests
-          # wrote to the app's external files directory.
-          adb_shell am start -n com.ricky.mapsinstinct/.MainActivity >/dev/null
-          sleep 2
-          "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
-            exec-out screencap -p > emulator-artifacts/main-activity.png
+          # Evidence: files the tests wrote, plus a share-intent
+          # picker screenshot taken over adb.
           "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" pull \
             /sdcard/Android/data/com.ricky.mapsinstinct/files/screenshots \
-            emulator-artifacts/ || true
+            emulator-artifacts/
           "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" pull \
             /sdcard/Android/data/com.ricky.mapsinstinct/files/payload \
-            emulator-artifacts/ || true
-          ls -la emulator-artifacts
+            emulator-artifacts/
+          adb_shell pm grant com.ricky.mapsinstinct \
+            android.permission.ACCESS_FINE_LOCATION
+          adb_shell pm grant com.ricky.mapsinstinct \
+            android.permission.ACCESS_COARSE_LOCATION
+          adb_shell am start -a android.intent.action.SEND -t text/plain \
+            --es android.intent.extra.TEXT \
+            "Tokyo Station https://www.google.com/maps/place/Tokyo/@35.68,139.76,17z/data=!3d35.681236!4d139.767125" \
+            -n com.ricky.mapsinstinct/.MainActivity >/dev/null
+          sleep 2
+          "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" \
+            exec-out screencap -p > emulator-artifacts/share-picker.png
+          ls -laR emulator-artifacts
 
       - name: Upload emulator artifacts
         if: always()
