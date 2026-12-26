@@ -1,4 +1,6 @@
 <strings>
     <string id="AppName">Maps Route</string>
-    <string id="ExitStayPrompt">Stay</string>
+    <string id="ExitConfirmTitle">Exit?</string>
+    <string id="ExitConfirmExit">Exit</string>
+    <string id="ExitConfirmCancel">Cancel</string>
 </strings>

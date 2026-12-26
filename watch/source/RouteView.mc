@@ -57,8 +57,8 @@ class RouteView extends WatchUi.View {
     private var _menuIndex as Number = 0;
     private var _confirmIndex as Number = 0;
     // Exit confirmation while no recording is active is the
-    // system WatchUi.Confirmation pushed by RouteDelegate
-    // (issue #96); it is not part of this view's overlay.
+    // ExitConfirmView page pushed by RouteDelegate (issue
+    // #96); it is not part of this view's overlay.
 
     function initialize() {
         View.initialize();
@@ -104,8 +104,8 @@ class RouteView extends WatchUi.View {
 
     // Back while idle (no menu, no finish confirmation, no
     // recording) opens the exit confirmation instead of
-    // exiting at once. RouteDelegate pushes the system
-    // confirmation when this is true.
+    // exiting at once. RouteDelegate pushes ExitConfirmView
+    // when this is true.
     function shouldOpenExitConfirmation() as Boolean {
         return !_menuOpen && !_recorder.isConfirming()
             && !_recorder.isActive();
@@ -153,19 +153,6 @@ class RouteView extends WatchUi.View {
         return ["Retry Save", "Discard", "Cancel"];
     }
 
-    // The system confirmation has no configurable default:
-    // on this device Enter confirms and Down rejects
-    // (personality.mss confirmation_input__confirm/reject).
-    // Asking "Exit?" would make a stray Back followed by
-    // Enter leave the app, so the prompt is inverted to
-    // "Stay": Enter (CONFIRM_YES) stays, and leaving
-    // takes a deliberate Down (CONFIRM_NO). That keeps the
-    // old overlay's default-Cancel safety (issue #96).
-    static function exitConfirmationShouldExit(
-            response as Number) as Boolean {
-        return response == WatchUi.CONFIRM_NO;
-    }
-
     // Recording indicator layout: [boxX, boxY, boxWidth,
     // boxHeight, circleX, circleY, textX, textY]. Top-left,
     // below the north badge (center 38,38, radius 13), clear of
@@ -205,9 +192,9 @@ class RouteView extends WatchUi.View {
     // Back button outside pan mode, while an overlay is open
     // or a recording is active: closes the menu, cancels the
     // finish confirmation, or opens the finish confirmation.
-    // While idle RouteDelegate pushes the system exit
-    // confirmation instead (shouldOpenExitConfirmation), so
-    // this returns false then and never exits at once.
+    // While idle RouteDelegate pushes the exit confirmation
+    // page instead (shouldOpenExitConfirmation), so this
+    // returns false then and never exits at once.
     function onBackButton() as Boolean {
         if (_menuOpen) {
             _menuOpen = false;

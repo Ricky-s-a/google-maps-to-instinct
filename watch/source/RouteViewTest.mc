@@ -1,7 +1,6 @@
 import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Test;
-import Toybox.WatchUi;
 
 // Run No Evil tests for the heading-up rotation and pan offset
 // (issues #22, #28). Excluded from normal builds.
@@ -246,30 +245,64 @@ function testRecordingIndicatorAndOverlayLayout(
 }
 
 (:test)
-function testExitConfirmationResponseMapping(
+function testExitConfirmDefaultAndMove(
         logger as Test.Logger) as Boolean {
     var view = new RouteView();
-    // Idle: Back opens the system exit confirmation (pushed by
+    // Idle: Back opens the exit confirmation page (pushed by
     // RouteDelegate) instead of exiting at once, and the view
     // itself does not handle Back in that state.
     var idleOpens = !view.isRecordingActive()
         && !view.isOverlayOpen()
         && view.shouldOpenExitConfirmation()
         && !view.onBackButton();
-    // The prompt is inverted ("Stay") because Enter
-    // confirms and Down rejects with no configurable default:
-    // Enter (CONFIRM_YES) right after a stray Back stays, and
-    // only a deliberate Down (CONFIRM_NO) exits. Exit itself
-    // is never triggered here: it would terminate the runner.
-    var enterStays = !RouteView.exitConfirmationShouldExit(
-        WatchUi.CONFIRM_YES);
-    var downExits = RouteView.exitConfirmationShouldExit(
-        WatchUi.CONFIRM_NO);
-    var ok = idleOpens && enterStays && downExits;
-    logger.debug("exit confirmation ok = " + ok);
+    // Default selection is Cancel, so Enter right after a
+    // stray Back stays in the app (issue #96).
+    var confirm = new ExitConfirmView();
+    var defaultCancel = ExitConfirmView.items().size() == 2
+        && ExitConfirmView.items()[0].equals("Exit")
+        && ExitConfirmView.items()[1].equals("Cancel")
+        && confirm.selectedIndex()
+            == ExitConfirmView.defaultIndex()
+        && ExitConfirmView.items()[confirm.selectedIndex()]
+            .equals("Cancel");
+    // Down moves Cancel -> Exit, Down again wraps to Cancel,
+    // Up moves Cancel -> Exit and back (two items toggle).
+    confirm.move(1);
+    var downToExit = confirm.selectedIndex() == 0;
+    confirm.move(1);
+    var downWraps = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    confirm.move(-1);
+    var upToExit = confirm.selectedIndex() == 0;
+    confirm.move(-1);
+    var upBackToCancel = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    var ok = idleOpens && defaultCancel && downToExit
+        && downWraps && upToExit && upBackToCancel;
+    logger.debug("exit confirm selection ok = " + ok);
     return ok;
 }
 
+(:test)
+function testExitConfirmShouldExitGuard(
+        logger as Test.Logger) as Boolean {
+    // Enter exits only with Exit selected and no recording
+    // active. The default (Cancel) never exits, and a
+    // recording that started while the page was open (route
+    // received) blocks exit so the FIT session is not
+    // stranded. System.exit itself is never called here: it
+    // would terminate the test runner.
+    var exitIdle = ExitConfirmView.shouldExit(0, false);
+    var cancelIdle = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), false);
+    var exitRecording = !ExitConfirmView.shouldExit(0, true);
+    var cancelRecording = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), true);
+    var ok = exitIdle && cancelIdle && exitRecording
+        && cancelRecording;
+    logger.debug("exit confirm guard ok = " + ok);
+    return ok;
+}
 
 (:test)
 function testGpsHeadingFreshness(logger as Test.Logger) as Boolean {

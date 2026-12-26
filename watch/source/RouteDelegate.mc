@@ -1,5 +1,4 @@
 import Toybox.Lang;
-import Toybox.System;
 import Toybox.WatchUi;
 
 // Button allocation (issues #22, #28, #23). The Instinct 2X has no
@@ -15,8 +14,7 @@ import Toybox.WatchUi;
 //           north-up toggle
 //   Back    exit            pan left        close menu / cancel
 //           confirmation                    confirmation
-//           (system dialog,
-//            Enter = stay)
+//           (default Cancel)
 //   Menu (hold Up)
 //           enter pan mode  leave pan mode  (ignored)
 //           (recording active: open the recording menu instead;
@@ -27,10 +25,9 @@ import Toybox.WatchUi;
 // type arrives (issue #23). Back in normal mode never exits at
 // once: while a recording is active it opens the save/discard
 // confirmation, so a stray press cannot lose the activity, and
-// while idle it opens the system exit confirmation, worded so
-// Enter stays in the app (see RouteView
-// exitConfirmationShouldExit). Pause, resume, lap, and finish
-// live in the Menu overlay.
+// while idle it opens the exit confirmation page defaulting
+// to Cancel (ExitConfirmView, issue #96). Pause, resume, lap,
+// and finish live in the Menu overlay.
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
@@ -78,16 +75,13 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
             return true;
         }
         if (_view.shouldOpenExitConfirmation()) {
-            // System confirmation (issue #96). The prompt is
-            // inverted ("Stay") because Enter confirms
-            // and Down rejects on this device and the default
-            // cannot be changed: a stray Back followed by
-            // Enter stays, leaving takes a deliberate Down.
-            var prompt = WatchUi.loadResource(
-                Rez.Strings.ExitStayPrompt) as String;
+            // Exit confirmation page (issue #96), defaulting
+            // to Cancel: a stray Back followed by Enter stays,
+            // leaving takes a deliberate move to Exit first.
+            var confirmView = new ExitConfirmView();
             WatchUi.pushView(
-                new WatchUi.Confirmation(prompt),
-                new ExitConfirmationDelegate(_view),
+                confirmView,
+                new ExitConfirmDelegate(confirmView, _view),
                 WatchUi.SLIDE_IMMEDIATE);
             return true;
         }
@@ -105,25 +99,3 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
     }
 }
 
-// Response handler for the system exit confirmation pushed by
-// RouteDelegate.onBack while idle. A route can still arrive
-// while the confirmation is open and start a recording, so
-// re-check before exiting: never strand a FIT session.
-class ExitConfirmationDelegate
-        extends WatchUi.ConfirmationDelegate {
-    private var _view as RouteView;
-
-    function initialize(view as RouteView) {
-        ConfirmationDelegate.initialize();
-        _view = view;
-    }
-
-    function onResponse(response as WatchUi.Confirm)
-            as Boolean {
-        if (RouteView.exitConfirmationShouldExit(response)
-                && !_view.isRecordingActive()) {
-            System.exit();
-        }
-        return true;
-    }
-}
