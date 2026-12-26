@@ -2,8 +2,8 @@ import Toybox.Lang;
 import Toybox.Test;
 
 // Run No Evil tests for the activity data screen field
-// formatting and page switching (issue #102). Excluded
-// from normal builds.
+// formatting and page switching (issues #102, #133).
+// Excluded from normal builds.
 
 (:test)
 function testActivityTimerFormat(logger as Test.Logger)
@@ -68,14 +68,17 @@ function testActivityDistanceFieldFormat(logger as Test.Logger)
 (:test)
 function testActivityPageSwitching(logger as Test.Logger)
         as Boolean {
-    // Three pages (timer, HR, navigation/ETA issue #108),
-    // Up/Down wrap at both ends like the native data pages.
-    var ok = ActivityScreenView.pageCount() == 3
+    // Four pages (main, HR, navigation/ETA issue #108,
+    // TIME OF DAY issue #133), Up/Down wrap at both ends
+    // like the native data pages; Up from page 1 reaches
+    // the clock page in one press.
+    var ok = ActivityScreenView.pageCount() == 4
         && ActivityScreenView.movedPage(0, 1) == 1
         && ActivityScreenView.movedPage(1, 1) == 2
-        && ActivityScreenView.movedPage(2, 1) == 0
-        && ActivityScreenView.movedPage(0, -1) == 2
-        && ActivityScreenView.movedPage(2, -1) == 1
+        && ActivityScreenView.movedPage(2, 1) == 3
+        && ActivityScreenView.movedPage(3, 1) == 0
+        && ActivityScreenView.movedPage(0, -1) == 3
+        && ActivityScreenView.movedPage(3, -1) == 2
         && ActivityScreenView.formatNextTurn(390.0, -1)
             .equals("L 390m")
         && ActivityScreenView.formatNextTurn(390.0, 1)
@@ -85,5 +88,83 @@ function testActivityPageSwitching(logger as Test.Logger)
         && ActivityScreenView.formatNextTurn(null, -1)
             .equals("--");
     logger.debug("page switching ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testActivityTimerSubscriptSplit(logger as Test.Logger)
+        as Boolean {
+    // Issue #133: seconds render as a small subscript, so
+    // the timer splits into a large h:mm main part and a
+    // ":ss" subscript that recombine into formatTimer.
+    var ok = ActivityScreenView.formatTimerMain(0).equals("0:00")
+        && ActivityScreenView.formatTimerSeconds(0).equals(":00")
+        && ActivityScreenView.formatTimerMain(754000)
+            .equals("0:12")
+        && ActivityScreenView.formatTimerSeconds(754000)
+            .equals(":34")
+        && ActivityScreenView.formatTimerMain(3723000)
+            .equals("1:02")
+        && ActivityScreenView.formatTimerSeconds(3723000)
+            .equals(":03")
+        && ActivityScreenView.formatTimerMain(-5000)
+            .equals("0:00")
+        && ActivityScreenView.formatTimerSeconds(-5000)
+            .equals(":00");
+    logger.debug("timer subscript split ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testActivityClockAndDateFormat(logger as Test.Logger)
+        as Boolean {
+    // TIME OF DAY page (issue #133): 24-hour devices show
+    // the hour as-is with no suffix; 12-hour devices map
+    // 0/12 to 12 and carry AM/PM. Gregorian day_of_week is
+    // 1 for Sunday, so 7 is Saturday.
+    var ok = ActivityScreenView.formatClockMain(14, 5, true)
+            .equals("14:05")
+        && ActivityScreenView.formatClockMain(0, 5, true)
+            .equals("0:05")
+        && ActivityScreenView.formatClockSuffix(14, true)
+            .equals("")
+        && ActivityScreenView.formatClockMain(0, 5, false)
+            .equals("12:05")
+        && ActivityScreenView.formatClockSuffix(0, false)
+            .equals("AM")
+        && ActivityScreenView.formatClockMain(12, 5, false)
+            .equals("12:05")
+        && ActivityScreenView.formatClockSuffix(12, false)
+            .equals("PM")
+        && ActivityScreenView.formatClockMain(13, 5, false)
+            .equals("1:05")
+        && ActivityScreenView.formatClockSuffix(13, false)
+            .equals("PM")
+        && ActivityScreenView.formatDate(7, 27, 12)
+            .equals("SAT 27 DEC")
+        && ActivityScreenView.formatDate(1, 1, 1)
+            .equals("SUN 1 JAN")
+        && ActivityScreenView.formatDate(0, 1, 13)
+            .equals("--- 1 ---");
+    logger.debug("clock/date format ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testActivityGpsStatusFormat(logger as Test.Logger)
+        as Boolean {
+    // Clock-page subwindow GPS status from
+    // Position.Info.accuracy quality values.
+    var ok = ActivityScreenView.gpsStatusText(0).equals("--")
+        && ActivityScreenView.gpsStatusText(1).equals("LAST")
+        && ActivityScreenView.gpsStatusText(2).equals("POOR")
+        && ActivityScreenView.gpsStatusText(3).equals("OK")
+        && ActivityScreenView.gpsStatusText(4).equals("GOOD")
+        && ActivityScreenView.gpsBars(0) == 0
+        && ActivityScreenView.gpsBars(2) == 2
+        && ActivityScreenView.gpsBars(4) == 4
+        && ActivityScreenView.gpsBars(9) == 4
+        && ActivityScreenView.gpsBars(-1) == 0;
+    logger.debug("gps status format ok = " + ok);
     return ok;
 }
