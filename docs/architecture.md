@@ -2,7 +2,8 @@
 
 現行 `main` の構成。A案（PR #52）・B案（PR #55）は未マージの候補で、
 末尾に区別して書く。公開・販売時の方針は
-[release-and-policy.md](release-and-policy.md) を参照。
+[release-and-policy.md](release-and-policy.md) を、
+主要な判断の理由と代償は [adr/](adr/README.md) を参照。
 
 ## 実行時構成
 
