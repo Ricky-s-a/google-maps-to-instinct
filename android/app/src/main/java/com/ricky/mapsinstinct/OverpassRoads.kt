@@ -129,6 +129,7 @@ class OverpassRoads(
             paddingMeters = SURROUNDING_RADIUS_METERS,
             highwayClasses = SURROUNDING_HIGHWAY_CLASSES,
             layers = layers,
+            detailRadiusMeters = SURROUNDING_DETAIL_RADIUS_METERS,
         )
 
     /** Blocking; call from a background thread. Never throws. */
@@ -137,6 +138,7 @@ class OverpassRoads(
         paddingMeters: Double = DEFAULT_PADDING_METERS,
         highwayClasses: List<String>? = null,
         layers: Set<MapLayer> = MapLayer.DEFAULT,
+        detailRadiusMeters: Double = DETAIL_CORRIDOR_METERS,
     ): RoadFetchResult {
         val startedMs = nowMs()
         val deadlineMs = startedMs + totalBudgetMs
@@ -170,10 +172,11 @@ class OverpassRoads(
                     val body = queryPoster(endpoint, query, attemptBudgetMs)
                     AttemptOutcome(
                         index, endpoint, nowMs() - attemptStartedMs,
-                        simplifyRoads(
+                        simplifyRoadsLod(
                             parseResponse(body).filter {
                                 it.kind in MapLayer.kindsOf(layers)
                             },
+                            routePoints, detailRadiusMeters,
                         ), null,
                     )
                 } catch (e: Exception) {
@@ -361,16 +364,45 @@ class OverpassRoads(
         /** Below this, another attempt is not worth starting. */
         const val MIN_ATTEMPT_BUDGET_MS = 2_000L
 
-        const val DEFAULT_PADDING_METERS = 250.0
+        /**
+         * Wide-map corridor padding (issue #113): 500 m each side
+         * of the route, double the old 250 m, so the 1600 m and
+         * 3200 m zoom levels still show roads around the route
+         * instead of a narrow strip in a blank field. The point
+         * budget does not grow (issue #111: 600 points / 3 chunks
+         * default); the wide band is thinned harder instead (see
+         * [simplifyRoadsLod]).
+         */
+        const val DEFAULT_PADDING_METERS = 500.0
+
+        /** Detail band half-width along a route: old corridor. */
+        const val DETAIL_CORRIDOR_METERS = 250.0
 
         /**
-         * Surrounding-map half-side (issue #107): an 800 m box
-         * matches the watch's 800 m zoom level. Measured in
-         * issue #111: a dense urban box fills the 600-point
-         * budget (3 chunks); a larger box would mostly be cut
-         * by the budget instead of showing more detail.
+         * Surrounding-map half-side (issues #107, #113): 800 m,
+         * double the old 400 m, i.e. a 1600 m box matching the
+         * watch's 1600 m zoom level. Measured in issue #111: a
+         * dense urban box fills the 600-point budget (3 chunks),
+         * so the outer band is thinned harder rather than the
+         * budget growing.
          */
-        const val SURROUNDING_RADIUS_METERS = 400.0
+        const val SURROUNDING_RADIUS_METERS = 800.0
+
+        /** Detail band radius for the surrounding map (old box). */
+        const val SURROUNDING_DETAIL_RADIUS_METERS = 400.0
+
+        /** Simplification tolerance in the wide band (issue #113). */
+        const val WIDE_SIMPLIFY_TOLERANCE_METERS = 20.0
+
+        /**
+         * Point-budget split between the detail and wide bands
+         * (issue #113). Each band is guaranteed its share, so a
+         * dense center cannot starve the wide skeleton and the
+         * wide band cannot eat the near-zoom detail; unused share
+         * flows to the other band, detail first.
+         */
+        const val DETAIL_POINT_BUDGET = 400
+        const val WIDE_POINT_BUDGET = 200 // MAX_TOTAL_POINTS (600) - DETAIL_POINT_BUDGET
 
         /** Route chunk length for the corridor segment boxes. */
         const val SEGMENT_LENGTH_METERS = 1_000.0
@@ -403,6 +435,18 @@ class OverpassRoads(
         /** Surrounding-map classes: trails in, service roads out. */
         val SURROUNDING_HIGHWAY_CLASSES: List<String> =
             HIGHWAY_PRIORITY - setOf("service")
+
+        /**
+         * Classes kept in the wide band (issue #113): the road
+         * skeleton that stays readable at 1600-6400 m zoom, plus
+         * trails. Minor streets/paths are dropped there only;
+         * the detail band keeps every fetched class, so near
+         * zoom detail is unchanged.
+         */
+        val WIDE_HIGHWAY_CLASSES: List<String> = listOf(
+            "motorway", "trunk", "primary", "secondary", "tertiary",
+            "unclassified", "residential", "path", "track",
+        )
 
         /** Route bounding box expanded by [paddingMeters] on every side. */
         fun boundingBox(points: List<GeoPoint>, paddingMeters: Double): BoundingBox {
@@ -780,6 +824,160 @@ class OverpassRoads(
             // LayerBudget re-sorts by priority/length; feed it in
             // class order and cap line length by splitting there.
             return LayerBudget.apply(ordered, maxTotalPoints)
+        }
+
+        /**
+         * Wide-map LOD thinning (issue #113). Roads whose closest
+         * point lies within [detailRadiusMeters] of the focus
+         * (route polyline, or the single surrounding-map center)
+         * form the detail band: simplified at the usual
+         * [SIMPLIFY_TOLERANCE_METERS], every class kept, so near
+         * zoom looks as before. Roads entirely outside form the
+         * wide band: minor classes dropped ([WIDE_HIGHWAY_CLASSES])
+         * and simplified at [WIDE_SIMPLIFY_TOLERANCE_METERS], so
+         * the doubled coverage fits the same [MAX_TOTAL_POINTS]
+         * budget (issue #111: points do not grow with area, the
+         * thinning does). Each band is guaranteed its budget
+         * share ([DETAIL_POINT_BUDGET] / [WIDE_POINT_BUDGET]);
+         * leftover flows to the other band, detail first. Kept
+         * roads are returned in response order, major first
+         * within each band's selection.
+         */
+        fun simplifyRoadsLod(
+            roads: List<RoadWay>,
+            focusPoints: List<GeoPoint>,
+            detailRadiusMeters: Double,
+            maxTotalPoints: Int = MAX_TOTAL_POINTS,
+        ): List<RoadWay> {
+            require(focusPoints.isNotEmpty()) { "focus points must not be empty" }
+            val detailBudget = minOf(
+                DETAIL_POINT_BUDGET,
+                maxTotalPoints * DETAIL_POINT_BUDGET / MAX_TOTAL_POINTS,
+            )
+            val wideBudget = maxTotalPoints - detailBudget
+            data class Banded(val index: Int, val road: RoadWay, val detail: Boolean)
+            val banded = roads.mapIndexedNotNull { index, road ->
+                val detail = minDistanceToFocusMeters(road, focusPoints) <=
+                    detailRadiusMeters
+                // Wide band drops minor road classes only;
+                // detailed-map layers (#112) are already sparse
+                // and share the same budget below.
+                if (!detail && road.kind == LayerKind.ROAD &&
+                    road.highway !in WIDE_HIGHWAY_CLASSES
+                ) {
+                    return@mapIndexedNotNull null
+                }
+                val tolerance = if (detail) {
+                    SIMPLIFY_TOLERANCE_METERS
+                } else {
+                    WIDE_SIMPLIFY_TOLERANCE_METERS
+                }
+                val simplified = if (road.kind.isPoint) {
+                    road
+                } else {
+                    road.copy(
+                        points = PolylineSimplifier.simplify(
+                            road.points, tolerance, MAX_POINTS_PER_WAY,
+                        ),
+                    )
+                }
+                if (simplified.points.size <
+                    if (road.kind.isPoint) 1 else 2
+                ) {
+                    null
+                } else {
+                    Banded(index, simplified, detail)
+                }
+            }
+            fun priority(road: RoadWay): Int {
+                val idx = HIGHWAY_PRIORITY.indexOf(road.highway)
+                val classPriority =
+                    if (idx >= 0) idx else HIGHWAY_PRIORITY.size
+                // Layer priority first (#112), road class inside
+                // the road layer; road-only input is unchanged
+                // because every kind priority is then equal.
+                return road.kind.budgetPriority * 100 + classPriority
+            }
+            val kept = mutableSetOf<Int>()
+            var usedPoints = 0
+            val bandUsedPoints = mutableMapOf(true to 0, false to 0)
+            // Pass 1: each band up to its guaranteed share, so a
+            // dense center cannot starve the wide skeleton (and
+            // vice versa). Pass 2: leftover to detail first, then
+            // wide, so a sparse wide band never costs near detail.
+            for (pass in 1..2) {
+                for (detailBand in listOf(true, false)) {
+                    val bandCap = when {
+                        pass == 2 -> maxTotalPoints
+                        detailBand -> detailBudget
+                        else -> wideBudget
+                    }
+                    val candidates = banded
+                        .filter { it.detail == detailBand && it.index !in kept }
+                        .sortedBy { priority(it.road) }
+                    for (candidate in candidates) {
+                        val size = candidate.road.points.size
+                        if (usedPoints + size <= maxTotalPoints &&
+                            (bandUsedPoints[detailBand] ?: 0) + size <= bandCap
+                        ) {
+                            kept.add(candidate.index)
+                            usedPoints += size
+                            bandUsedPoints[detailBand] =
+                                (bandUsedPoints[detailBand] ?: 0) + size
+                        }
+                    }
+                }
+            }
+            return banded.filter { it.index in kept }
+                .sortedBy { it.index }
+                .map { it.road }
+        }
+
+        /** Closest approach of any road point to the focus polyline. */
+        fun minDistanceToFocusMeters(
+            road: RoadWay,
+            focusPoints: List<GeoPoint>,
+        ): Double {
+            var best = Double.MAX_VALUE
+            for (point in road.points) {
+                if (focusPoints.size == 1) {
+                    best = minOf(best, distanceMeters(point, focusPoints.first()))
+                } else {
+                    for (i in 1 until focusPoints.size) {
+                        best = minOf(
+                            best,
+                            pointToSegmentMeters(
+                                point, focusPoints[i - 1], focusPoints[i],
+                            ),
+                        )
+                    }
+                }
+                if (best == 0.0) return 0.0
+            }
+            return best
+        }
+
+        private fun pointToSegmentMeters(
+            point: GeoPoint,
+            segStart: GeoPoint,
+            segEnd: GeoPoint,
+        ): Double {
+            // Equirectangular meters relative to the segment start;
+            // plenty at corridor scale.
+            val cosLat = max(
+                cos(Math.toRadians((segStart.lat + segEnd.lat) / 2.0)), 0.01,
+            )
+            fun x(p: GeoPoint) =
+                (p.lon - segStart.lon) * BoundingBox.METERS_PER_DEG_LAT * cosLat
+            fun y(p: GeoPoint) =
+                (p.lat - segStart.lat) * BoundingBox.METERS_PER_DEG_LAT
+            val px = x(point); val py = y(point)
+            val ex = x(segEnd); val ey = y(segEnd)
+            val lengthSq = ex * ex + ey * ey
+            val t = if (lengthSq == 0.0) 0.0 else
+                ((px * ex + py * ey) / lengthSq).coerceIn(0.0, 1.0)
+            val dx = px - t * ex; val dy = py - t * ey
+            return sqrt(dx * dx + dy * dy)
         }
     }
 }

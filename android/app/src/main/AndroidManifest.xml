@@ -3,7 +3,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <application android:label="Maps to Instinct" android:theme="@android:style/Theme.Material.Light">
+    <!-- Package visibility for the Garmin Connect GPX hand-off (issue #50):
+         without this, resolveActivity cannot see Garmin Connect on
+         Android 11+. -->
+    <queries>
+        <package android:name="com.garmin.android.apps.connectmobile" />
+    </queries>
+    <application android:label="Maps to Instinct" android:theme="@style/Theme.MapsToInstinct">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden">
@@ -37,5 +43,15 @@
                 <data android:mimeType="text/xml" />
             </intent-filter>
         </activity>
+        <!-- Shares generated GPX courses from cacheDir/courses (issue #50). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

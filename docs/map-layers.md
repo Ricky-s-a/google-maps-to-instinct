@@ -34,8 +34,9 @@ OSM and the contours come from elevation tiles.
 ## Contours
 
 Generated on the phone (`ContourGenerator`): elevation tiles
-for the display box (800 m for the surrounding map; the route
-bounding box clamped to 800-1600 m for a route), marching
+for the display box (1600 m for the surrounding map, issue
+#113 wide coverage, so the adaptive interval is 50 m there;
+the route bounding box clamped to 800-1600 m for a route), marching
 squares, chaining, simplification at 10 m tolerance. Japan
 uses the GSI `dem_png` tiles first; elsewhere Terrain Tiles
 (terrarium) on AWS are the fallback. Both are key-less; no own

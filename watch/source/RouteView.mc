@@ -708,10 +708,13 @@ class RouteView extends WatchUi.View {
 
     // Zoom levels in meters across the screen width (issue #20:
     // 3200m added so a long route overall shape and the current
-    // position within it can be grasped; road detail is expected
-    // to crush at that scale).
+    // position within it can be grasped; issue #113: 6400m added
+    // as the wide-map overview now that the road underlay covers
+    // twice the area -- corridor 500m each side, surrounding map
+    // 1600m box -- thinned to a major-road skeleton at that
+    // scale instead of blank edges).
     static function zoomLevels() as Array<Float> {
-        return [200.0, 400.0, 800.0, 1600.0, 3200.0];
+        return [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
     }
 
     function currentZoomMeters() as Float {
@@ -1103,7 +1106,7 @@ class RouteView extends WatchUi.View {
         dc.setPenWidth(1);
 
         // Route line and flags, only when a route is loaded;
-        // a surrounding map is roads only (issue #107).
+        // a surrounding map has no route line (issue #107).
         if (_data.hasRoute()) {
         dc.setPenWidth(3);
         var routePrevDx = _data.routeX(0) - centerX;
@@ -1569,7 +1572,7 @@ class RouteView extends WatchUi.View {
     // goal flag is filled; the start flag is hollow (white fill
     // with a black outline, which also knocks out the route
     // line behind it). Fixed pixel size, so it stays visible at
-    // every zoom level from 200m to 3200m.
+    // every zoom level from 200m to 6400m.
     private function drawRouteFlag(dc as Graphics.Dc, x as Number,
                                    y as Number, filled as Boolean,
                                    width as Number) as Void {
