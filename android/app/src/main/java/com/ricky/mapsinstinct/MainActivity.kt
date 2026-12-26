@@ -795,8 +795,8 @@ class MainActivity : Activity() {
     }
 
     private fun showActivityPickerDialog(
-        onChosen: (ActivityType) -> Unit,
         onGarminCourse: ((ActivityType) -> Unit)? = null,
+        onChosen: (ActivityType) -> Unit,
     ) {
         val order = ActivityType.PICKER_ORDER
         var selected = lastActivityType()
