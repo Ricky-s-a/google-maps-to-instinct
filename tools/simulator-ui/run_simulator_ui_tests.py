@@ -770,8 +770,14 @@ class Runner:
                     {"log": "monkeydo-injection.log"})
         time.sleep(1)
         self.capture("27-reversed-map")
+        # In chunk-file mode there is no injected position, so
+        # reversing only swaps the start/goal flags on the same
+        # line geometry: a handful of pixels. The log marker
+        # above is the real assertion; this just checks the
+        # screen is not pixel-identical.
         self.assert_changed("reversed route redraws map",
-                            "25-map-after-data", "27-reversed-map")
+                            "25-map-after-data", "27-reversed-map",
+                            minimum=0.00005)
         self.key("m")
         for _ in range(4):
             self.key("Down", settle=0.5)
