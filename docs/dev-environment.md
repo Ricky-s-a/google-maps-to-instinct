@@ -29,11 +29,14 @@ PCが単一障害点にならないよう、環境をゼロから再構築でき
 
 | もの | 置き場所 | 紛失時 |
 |---|---|---|
-| Google Routes APIキー | `android/secrets.properties`（gitignore、権限600） | Google Cloudで再発行。旧キーは無効化 |
+| Google Routes APIキー | GitHub Secret `GOOGLE_ROUTES_API_KEY`（正本）＋PCの `android/secrets.properties`（gitignore、権限600） | Google Cloudで再発行し、SecretとPC側を更新。旧キーは無効化 |
 | 時計署名鍵 | `watch/developer_key.der`（gitignore） | 再生成可。ただし同じアプリとして更新できるかは要確認 |
 | Android署名 | 現状debug署名。release署名は#27で判断 | — |
 
-バックアップ先（鍵とAPIキーの控え）は未決定。決めたらここに書く。
+APIキーの正本はGitHub Secret。キー入りAPKは手動実行ワークフロー
+`build-apk` で生成し、artifact（保持7日）として受け取る。PR CIには
+注入しない。artifactはキー入りなので公開Releaseに添付しない。
+時計署名鍵のバックアップ先は未決定。決めたらここに書く。
 チャット・Issue・コミットに値を貼らない。
 
 ## 再構築手順
