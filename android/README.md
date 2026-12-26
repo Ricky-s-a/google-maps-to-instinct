@@ -25,6 +25,19 @@ the activity while navigating.
   them (no waypoint markers / arrival detection, no protocol
   change). A name-only stop fails closed instead of being dropped
   or guessed; confirmed name resolution is issue #58.
+- GPX import (issue #106): "Open GPX file" button, plus VIEW /
+  SEND intent filters for `application/gpx+xml` (and XML types),
+  so a GPX exported from a trail/route app can be opened or
+  shared straight into this app. Track points win over route
+  points, which win over bare waypoints; the line is simplified
+  to at most 200 points (start/end kept, large files
+  downsampled first) and sent through the unchanged protocol
+  version 3 transfer with a best-effort road/trail underlay
+  (paths/tracks included). No location permission or API key is
+  needed for the GPX route itself. A broken, empty or oversized
+  file shows the reason and sends nothing, so an old route is
+  never restarted by a bad file. Waypoints in the file are
+  counted but not drawn as separate markers yet.
 - In-app place search (issue #105): type a station, shop or
   address, pick a candidate (name, address, distance from here)
   and confirm it before the activity picker; a same-named place
