@@ -10,8 +10,8 @@ The official Google Maps Connect IQ app does not support the Instinct series. Th
 4. The watch app draws the route line, your current position, and heading, and vibrates near turns
 
 Without a destination, "Send surrounding map to watch" in the
-Android app sends the roads around the current location (800 m
-box, OpenStreetMap) as a route-less map: pan, zoom and heading-up
+Android app sends the roads around the current location (1600 m
+box, OpenStreetMap, issue #113) as a route-less map: pan, zoom and heading-up
 work the same, the subdisplay shows MAP and the map age, and
 leaving the fetched area is marked OUT OF MAP instead of
 presenting stale roads as current (issue #107). Sends are manual
