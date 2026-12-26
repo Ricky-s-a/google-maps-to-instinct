@@ -2,6 +2,8 @@ package com.ricky.mapsinstinct
 
 import androidx.appcompat.app.AlertDialog
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.content.Intent
 import android.os.Looper
 import android.view.View
@@ -20,8 +22,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Mock-injection seam E2E substitute (issue #100): share intent
@@ -42,6 +46,7 @@ import java.io.File
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MockInjectionRobolectricTest {
 
     private fun mockShareIntent(
@@ -157,25 +162,116 @@ class MockInjectionRobolectricTest {
                 )
             }
             clickDialogButton("Send route")
-            val status = awaitStatus(scenario, "mock file")
+            // Route first, road underlay as a follow-up (#65):
+            // the final status names both transfers.
+            val status = awaitStatus(scenario, "Road underlay sent")
             assertTrue(status, status.contains("recording: Walk"))
+            assertTrue(status, status.contains("road underlay sent separately"))
 
             val chunks = payloadFile("route-payload-chunks.jsonl")
             assertTrue(chunks.absolutePath, chunks.length() > 0)
             val lines = chunks.readLines().filter { it.isNotBlank() }
             val summary = payloadFile("route-payload-summary.txt").readText()
             assertTrue(summary, summary.contains("distanceMeters=2600"))
-            assertTrue(summary, summary.contains("chunks=${lines.size}"))
-            // Chunk header: version 3, transferId, index, total,
-            // totalInts, activityCode Walk=1.
-            val header = lines.first().trim('[', ']')
+            assertTrue(
+                summary,
+                summary.contains(
+                    "underlayVersion=" +
+                        RoutePayload.UNDERLAY_UPDATE_VERSION,
+                ),
+            )
+            fun headerOf(line: String): List<Int> = line.trim('[', ']')
                 .split(',').map { it.trim().toInt() }
-            // Recorded roads only: protocol v3 (#112 layers use v4).
+            // First transfer: route only, protocol v3, activity
+            // Walk=1, no roads. Its chunk count splits the file.
+            val header = headerOf(lines.first())
             assertEquals(RoutePayload.ROAD_ONLY_VERSION, header[0])
             assertTrue(header[1] > 0)
             assertEquals(0, header[2])
-            assertEquals(lines.size, header[3])
             assertEquals(ActivityType.WALK.code, header[5])
+            assertTrue(summary, summary.contains("chunks=${header[3]}"))
+            val routeStream = lines.first().trim('[', ']')
+                .split(',').map { it.trim().toInt() }.drop(6)
+            assertEquals(0, routeStream[1])
+            // Second transfer: version 5 underlay follow-up for
+            // the same route, activity code 0 (no recording
+            // request), carrying the recorded roads.
+            val underlayLines = lines.drop(header[3])
+            assertTrue(underlayLines.isNotEmpty())
+            val underlayHeader = headerOf(underlayLines.first())
+            assertEquals(
+                RoutePayload.UNDERLAY_UPDATE_VERSION, underlayHeader[0],
+            )
+            assertTrue(underlayHeader[1] != header[1])
+            assertEquals(0, underlayHeader[2])
+            assertEquals(underlayLines.size, underlayHeader[3])
+            assertEquals(0, underlayHeader[5])
+            val underlayStream = underlayLines.first().trim('[', ']')
+                .split(',').map { it.trim().toInt() }.drop(6)
+            assertEquals(routeStream[0], underlayStream[0])
+            assertTrue(underlayStream[1] > 0)
+            // Screenshot evidence of the final route-first status:
+            // render the status TextView itself (the entry screen
+            // is a ScrollView Robolectric does not paint whole).
+            scenario.onActivity { activity ->
+                fun findStatus(root: View): TextView? {
+                    if (root is TextView &&
+                        root.text?.toString()
+                            ?.contains("Road underlay sent") == true
+                    ) {
+                        return root
+                    }
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            findStatus(root.getChildAt(i))?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                val decor = findStatus(activity.window.decorView)
+                assertNotNull("final status view not found", decor)
+                val width = 1080
+                val height = 900
+                decor!!.measure(
+                    View.MeasureSpec.makeMeasureSpec(
+                        width, View.MeasureSpec.EXACTLY,
+                    ),
+                    View.MeasureSpec.makeMeasureSpec(
+                        height, View.MeasureSpec.AT_MOST,
+                    ),
+                )
+                decor.layout(0, 0, width, decor.measuredHeight)
+                assertTrue(
+                    "status view has no height: " + decor.measuredHeight,
+                    decor.measuredHeight > 0,
+                )
+                decor.setTextColor(android.graphics.Color.BLACK)
+                val bitmap = Bitmap.createBitmap(
+                    width, height, Bitmap.Config.ARGB_8888,
+                )
+                bitmap.eraseColor(android.graphics.Color.WHITE)
+                decor.draw(Canvas(bitmap))
+                val colours = HashSet<Int>()
+                var y = 0
+                while (y < height) {
+                    var x = 0
+                    while (x < width) {
+                        colours.add(bitmap.getPixel(x, y))
+                        x += 4
+                    }
+                    y += 16
+                }
+                assertTrue("screenshot looks blank: $colours", colours.size > 4)
+                val outDir = File("build/robolectric-screenshots")
+                    .apply { mkdirs() }
+                val outFile = File(outDir, "route-first-underlay-status.png")
+                FileOutputStream(outFile).use { stream ->
+                    assertTrue(
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream),
+                    )
+                }
+                assertTrue(outFile.absolutePath, outFile.length() > 1_000)
+            }
             copyToE2eFixture(chunks, "route-payload-chunks.jsonl")
             copyToE2eFixture(
                 payloadFile("route-payload-summary.txt"),
@@ -190,7 +286,7 @@ class MockInjectionRobolectricTest {
             mockShareIntent(SHARED_TEXT, ROUTES_JSON),
         ).use { scenario ->
             clickDialogButton("Send route")
-            awaitStatus(scenario, "mock file")
+            awaitStatus(scenario, "Road underlay sent")
             val firstChunks = payloadFile("route-payload-chunks.jsonl")
                 .readText()
             val firstSummary = payloadFile("route-payload-summary.txt")
@@ -222,7 +318,11 @@ class MockInjectionRobolectricTest {
                 idle()
                 summary = payloadFile("route-payload-summary.txt")
                     .takeIf { it.exists() }?.readText().orEmpty()
-                if (summary.contains("distanceMeters=3400")) break
+                if (summary.contains("distanceMeters=3400") &&
+                    summary.contains("underlayVersion=")
+                ) {
+                    break
+                }
                 Thread.sleep(50)
             }
             assertTrue(summary, summary.contains("distanceMeters=3400"))

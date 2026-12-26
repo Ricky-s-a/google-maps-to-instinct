@@ -123,6 +123,9 @@ internal object DebugMockSeam {
  *
  * A re-share overwrites the file with the newest transfer, the
  * same latest-wins rule the real sender applies on the watch.
+ * A road-underlay follow-up (issue #65) appends its chunks after
+ * the route chunks it belongs to, so replaying the file sends
+ * route first and underlay second, exactly as the phone does.
  */
 internal class FileRouteSender(
     private val activity: Activity,
@@ -143,11 +146,14 @@ internal class FileRouteSender(
         activityType: ActivityType,
         priorTimings: List<PhaseTiming>,
         shareStartedAtMs: Long,
+        underlayPending: Boolean,
+        onComplete: ((SendCompletion) -> Unit)?,
         onResult: (String) -> Unit,
     ) {
         cancelled = false
         val transferId = nextTransferId()
         thread {
+            var success = true
             val message = try {
                 val encoded = RoutePayload.encode(
                     route, simplified, roads, transferId, activityType,
@@ -180,16 +186,86 @@ internal class FileRouteSender(
                 )
                 "Route sent to watch (mock file): " +
                     "${encoded.chunks.size} chunks, " +
-                    underlayStatus(
-                        encoded.roadCount,
-                        encoded.roadPointCount,
-                        underlayFailure,
-                    ) + ", " + recordingStatus(activityType)
+                    if (underlayPending) {
+                        "road underlay pending"
+                    } else {
+                        underlayStatus(
+                            encoded.roadCount,
+                            encoded.roadPointCount,
+                            underlayFailure,
+                            hasLayers = encoded.hasLayers,
+                        )
+                    } + ", " + recordingStatus(activityType)
             } catch (e: Exception) {
+                success = false
                 "Error: could not write mock payload (${e.message})"
             }
             if (!cancelled) {
-                Handler(Looper.getMainLooper()).post { onResult(message) }
+                Handler(Looper.getMainLooper()).post {
+                    onResult(message)
+                    onComplete?.invoke(SendCompletion(success, message))
+                }
+            }
+        }
+    }
+
+    override fun sendUnderlayUpdate(
+        route: Route,
+        simplified: List<GeoPoint>,
+        roads: List<RoadWay>,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
+        onComplete: ((SendCompletion) -> Unit)?,
+        onResult: (String) -> Unit,
+    ) {
+        cancelled = false
+        val transferId = nextTransferId()
+        thread {
+            var success = true
+            val message = try {
+                val encoded = RoutePayload.encodeUnderlayUpdate(
+                    route, simplified, roads, transferId,
+                )
+                val outDir = File(
+                    activity.getExternalFilesDir(null), "payload",
+                ).apply { mkdirs() }
+                // Append after the route chunks: replay order is
+                // route first, underlay follow-up second (#65).
+                File(outDir, CHUNKS_FILE_NAME).appendText(
+                    encoded.chunks.joinToString(
+                        separator = "\n", postfix = "\n",
+                    ) { chunk ->
+                        chunk.joinToString(
+                            prefix = "[", postfix = "]", separator = ",",
+                        )
+                    },
+                )
+                File(outDir, SUMMARY_FILE_NAME).appendText(
+                    """
+                    underlayVersion=${encoded.version}
+                    underlayTransferId=$transferId
+                    underlayChunks=${encoded.chunks.size}
+                    underlayRoads=${encoded.roadCount}
+                    underlayRoadPoints=${encoded.roadPointCount}
+                    """.trimIndent() + "\n",
+                )
+                "Road underlay sent to watch (mock file): " +
+                    "${encoded.chunks.size} chunks, " +
+                    underlayStatus(
+                        encoded.roadCount,
+                        encoded.roadPointCount,
+                        underlayFailure = null,
+                        hasLayers = encoded.hasLayers,
+                    )
+            } catch (e: Exception) {
+                success = false
+                "Error: could not write mock underlay (${e.message})"
+            }
+            if (!cancelled) {
+                Handler(Looper.getMainLooper()).post {
+                    onResult(message)
+                    onComplete?.invoke(SendCompletion(success, message))
+                }
             }
         }
     }
@@ -201,11 +277,13 @@ internal class FileRouteSender(
         underlayFailure: String?,
         priorTimings: List<PhaseTiming>,
         shareStartedAtMs: Long,
+        onComplete: ((SendCompletion) -> Unit)?,
         onResult: (String) -> Unit,
     ) {
         cancelled = false
         val transferId = nextTransferId()
         thread {
+            var success = true
             val message = try {
                 val encoded = RoutePayload.encodeSurroundingMap(
                     center, roads, radiusMeters, transferId,
@@ -228,12 +306,17 @@ internal class FileRouteSender(
                         encoded.roadCount,
                         encoded.roadPointCount,
                         underlayFailure,
+                        hasLayers = encoded.hasLayers,
                     ) + ", no route, no recording"
             } catch (e: Exception) {
+                success = false
                 "Error: could not write mock payload (${e.message})"
             }
             if (!cancelled) {
-                Handler(Looper.getMainLooper()).post { onResult(message) }
+                Handler(Looper.getMainLooper()).post {
+                    onResult(message)
+                    onComplete?.invoke(SendCompletion(success, message))
+                }
             }
         }
     }

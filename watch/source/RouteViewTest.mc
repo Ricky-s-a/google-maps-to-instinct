@@ -390,3 +390,65 @@ function testLayerDrawOrderAndStyles(logger as Test.Logger) as Boolean {
     logger.debug("layer order/style ok");
     return orderOk && styleOk;
 }
+
+function routeOnlyData() as RouteData {
+    // 3-point route, no underlay (the route-first transfer).
+    var data = RouteData.fromStream(
+        [3, 0, 0, 1000, 35763800, 139869800,
+         0, 0, 100, 0, 200, 50]);
+    return data as RouteData;
+}
+
+function underlayData() as RouteData {
+    // The same route plus one road line, version 5 layout.
+    var data = RouteData.fromStreamVersioned(
+        [3, 1, 2, 1000, 35763800, 139869800,
+         2,
+         0,
+         0, 0, 100, 0, 200, 50,
+         0, 10, 200, 60], 5);
+    return data as RouteData;
+}
+
+(:test)
+function testUnderlayMergeAndStaleDrop(logger as Test.Logger) as Boolean {
+    // Issue #65: the follow-up merges into the identical
+    // route; a follow-up for a different route is dropped and
+    // the displayed underlay is unchanged.
+    var view = new RouteView();
+    // No route yet: dropped.
+    var droppedEmpty = !view.applyUnderlayUpdate(underlayData())
+        && view.underlayRoadCount() == 0;
+    view.setRouteData(routeOnlyData());
+    var merged = view.applyUnderlayUpdate(underlayData())
+        && view.underlayRoadCount() == 1
+        && view.hasRoute();
+    // Different route points: stale follow-up, dropped.
+    var stale = RouteData.fromStreamVersioned(
+        [3, 1, 2, 1000, 35763800, 139869800,
+         2,
+         0,
+         0, 0, 100, 0, 999, 50,
+         0, 10, 200, 60], 5) as RouteData;
+    var droppedStale = !view.applyUnderlayUpdate(stale)
+        && view.underlayRoadCount() == 1;
+    logger.debug("underlay merge=" + merged
+                 + " stale=" + droppedStale);
+    return droppedEmpty && merged && droppedStale;
+}
+
+(:test)
+function testUnderlayMergeWhileReversed(logger as Test.Logger) as Boolean {
+    // Reversing the route before the follow-up lands must not
+    // un-reverse it: the underlay is reversed to match and
+    // the reversed flag survives.
+    var view = new RouteView();
+    view.setRouteData(routeOnlyData());
+    view.reverseRoute();
+    var merged = view.applyUnderlayUpdate(underlayData());
+    logger.debug("reversed merge=" + merged
+                 + " reversed=" + view.isReversed());
+    return merged && view.isReversed()
+        && view.underlayRoadCount() == 1;
+}
+

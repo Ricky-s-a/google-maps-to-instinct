@@ -13,8 +13,6 @@ class RouteReceiverCollector {
     // Reroute key callbacks (issue #119); empty entries are
     // clears. Dummy keys only in tests.
     var keys as Array<String> = [];
-    // Late sent-time callbacks (issue #64): [transferId,
-    // sentAtEpochSec] pairs.
     var sentAts as Array<Array<Number>> = [];
 
     function onAck(ack as Array<Number>) as Void {
@@ -189,8 +187,9 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
                                      collector.method(:onRerouteKey));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
-    // Version 5 does not exist yet (v4 = layers, issue #112).
-    receiver.handleMessage([5, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
+    // Version 6 does not exist yet (v5 = underlay follow-up,
+    // issue #65; sent-time messages are [5, 1, id, epoch]).
+    receiver.handleMessage([6, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
     receiver.handleMessage([1, 1, 0]);
     return collector.acks.size() == 0 && collector.routes.size() == 0;
 }
@@ -622,6 +621,54 @@ function testLayerStreamValidation(logger as Test.Logger) as Boolean {
     return badKind == null && badLength == null
         && v3 != null && !(v3 as RouteData).hasLayers()
         && (v3 as RouteData).roadKind(0) == 0;
+}
+
+(:test)
+function testUnderlayUpdateV5KeepsKey(logger as Test.Logger) as Boolean {
+    // Issue #65: route first, then a version 5 underlay
+    // follow-up. It completes through the route callback with
+    // no recording code, is acknowledged as version 5, and
+    // neither applies nor clears the reroute key.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    var routeStream = [3, 0, 0, 1000, 35763800, 139869800,
+                       0, 0, 100, 0, 200, 50];
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(42, "DUMMY-REROUTE-KEY-0123456789"));
+    var routeChunk = [3, 42, 0, 1, routeStream.size(), 1];
+    for (var i = 0; i < routeStream.size(); i += 1) {
+        routeChunk.add(routeStream[i]);
+    }
+    receiver.handleMessage(routeChunk);
+    var keysAfterRoute = collector.keys.size();
+    // Same route, one road line, kinds present (kind 0).
+    var underlayStream = [3, 1, 2, 1000, 35763800, 139869800,
+                          2,
+                          0,
+                          0, 0, 100, 0, 200, 50,
+                          0, 10, 200, 60];
+    var underlayChunk = [5, 43, 0, 1, underlayStream.size(), 0];
+    for (var j = 0; j < underlayStream.size(); j += 1) {
+        underlayChunk.add(underlayStream[j]);
+    }
+    receiver.handleMessage(underlayChunk);
+    logger.debug("underlay routes=" + collector.routes.size()
+                 + " keys=" + collector.keys.size());
+    if (collector.routes.size() != 2) {
+        return false;
+    }
+    var update = collector.routes[1];
+    return keysAfterRoute == 1
+        // No key callback at all for the follow-up.
+        && collector.keys.size() == 1
+        && update.version == 5
+        && update.activityCode == 0
+        && update.roadCount == 1
+        && update.roadKind(0) == 0
+        && update.sameRouteAs(collector.routes[0])
+        && ackEqualsVersion(collector.lastAck(), 5, 43, 0, 1, 1);
 }
 
 (:test)

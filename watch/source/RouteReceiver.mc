@@ -1,9 +1,14 @@
 import Toybox.Lang;
 
 // Reassembles a route payload sent in chunks from the phone
-// (protocol version 4, see RoutePayload.kt on the Android side;
+// (protocol version 5, see RoutePayload.kt on the Android side;
 // version 4 adds detailed-map layer kinds, issue #112, and
-// road-only transfers still arrive as version 3).
+// road-only transfers still arrive as version 3. Version 5,
+// issue #65, is a road-underlay follow-up for the route already
+// shown: it completes through the same route callback, and the
+// view merges it only into the identical route. It never starts
+// a recording and never applies or clears the reroute key, so
+// the route, its recording and its key survive the follow-up.)
 //
 // Chunk message:  [version, transferId, chunkIndex, totalChunks,
 //                  totalInts, activityCode, ints...]
@@ -61,7 +66,8 @@ import Toybox.Lang;
 // leaves sentAtEpochSec 0 (unknown), which the view treats
 // as old for the recording auto-start decision.
 class RouteReceiver {
-    const VERSION = 4;
+    const VERSION = 5;
+    const UNDERLAY_VERSION = 5;
     const MIN_VERSION = 1;
 
     // Payload ints per chunk in protocol version 3 (issue #47).
@@ -298,8 +304,11 @@ class RouteReceiver {
         _completedTotalChunks = totalChunks;
         _completedVersion = version;
         // A surrounding map (issue #107) never starts a
-        // recording, whatever the header carried.
+        // recording, whatever the header carried. Neither does
+        // an underlay follow-up (issue #65): recording was
+        // decided by the route transfer itself.
         routeData.activityCode = routeData.hasRoute()
+                && version != UNDERLAY_VERSION
             ? receivedActivityCode : 0;
         routeData.transferId = transferId;
         routeData.sentAtEpochSec =
@@ -308,6 +317,14 @@ class RouteReceiver {
         _pendingSentAtTransferId = 0;
         _pendingSentAtEpochSec = 0;
         _routeMethod.invoke(routeData);
+        if (version == UNDERLAY_VERSION) {
+            // The reroute key stays exactly as the route
+            // transfer left it: neither applied nor cleared
+            // here, and a key still pending for its route is
+            // kept for that route's completion.
+            acknowledge(version, transferId, chunkIndex, totalChunks, 1);
+            return;
+        }
         // Apply the key provisioned for this transfer, or
         // clear any key held from an earlier route when this
         // transfer carried none (issue #119). A surrounding

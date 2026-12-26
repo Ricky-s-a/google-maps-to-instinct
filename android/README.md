@@ -108,19 +108,25 @@ the activity while navigating.
   200-point share, and unused share flows to the other band. Implemented, unit-tested. Best-effort: a failed attempt
   retries against the next mirror endpoint at once, and an attempt
   still running after 4 s is hedged by the next mirror alongside it
-  (at most 2 concurrent, 24 s total budget, issue #35); if every
-  endpoint fails the route is still sent without an underlay and
-  the final status says why (timeout / HTTP error / network error,
-  issue #21).
+  (at most 2 concurrent, 24 s total budget, issue #35). The route
+  is sent first and the underlay fetch runs in parallel, following
+  as a protocol version 5 update the watch merges only into that
+  exact route (issue #65), so a slow or failing fetch cannot delay
+  or lose the route; if every endpoint fails the final status says
+  the route send itself succeeded and why there is no underlay
+  (timeout / HTTP error / network error, issue #21). The
+  surrounding map is unchanged: its roads are the content, so it
+  still fetches before sending.
 - Watch send (issue #3): implemented with the Connect IQ Mobile SDK
   for Android (`com.garmin.connectiq:ciq-companion-app-sdk:2.4.0@aar`,
   no transitive runtime dependencies). Traffic goes through Garmin
   Connect Mobile, which must be installed with the watch paired.
   The sender finds a connected device with the watch app installed
   (UUID from `../watch/manifest.xml`; a sideloaded build counts),
-  prompts the watch to open Maps Route, then sends the route and
-  road underlay as integer-meter coordinates in chunks of 480 ints
-  (protocol version 3), pipelined up to 4 chunks in flight with
+  prompts the watch to open Maps Route, then sends the route
+  (protocol version 3, or 4 with detailed-map layers) followed by
+  the road underlay as a version 5 update, as integer-meter
+  coordinates in chunks of 480 ints, pipelined up to 4 chunks in flight with
   150 ms pacing between send starts instead of waiting for each
   chunk's delivery callback (~3.6 s per chunk on a real watch,
   issue #47), with bounded retries on send failures. The watch

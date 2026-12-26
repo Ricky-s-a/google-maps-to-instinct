@@ -27,6 +27,20 @@ Both test suites verify the same ints:
   `RouteReceiver` and assert the acknowledgement sequence, the
   reassembled stream, route/road points and the activity code.
 
+## Version 5 underlay follow-up (issue #65)
+
+The route transfer above is unchanged. After it succeeds, the
+phone sends the same route plus the fetched road underlay as a
+version 5 transfer (version 4 stream layout, kinds always
+present, activity code 0). The watch merges it only when the
+route points exactly match the route on screen, preserving
+navigation and recording state, and drops it otherwise. This
+shape is pinned by unit tests on both sides
+(`RoutePayloadTest`, `GarminRouteSenderTest`,
+`RouteReceiverTest`, `RouteViewTest`) rather than a golden
+fixture, because the route part must stay byte-identical to
+the route-only transfer, which those tests assert directly.
+
 ## Regenerating
 
 Never edit the fixture ints by hand. `generate_payload_golden.py`
