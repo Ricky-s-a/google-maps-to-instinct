@@ -38,6 +38,17 @@ the activity while navigating.
   file shows the reason and sends nothing, so an old route is
   never restarted by a bad file. Waypoints in the file are
   counted but not drawn as separate markers yet.
+- Go to start (issue #114): after a GPX file parses, choose
+  "Go to start, then follow GPX" or "Send GPX route only".
+  Go-to-start routes from the current position to the GPX
+  start with Google Routes and combines approach + GPX into
+  one route line in one transfer, so guidance/remaining
+  distance run continuously over the junction and recording
+  starts exactly once. Within 50 m of the start the approach
+  (and the Routes call) is omitted. A failed approach route
+  sends nothing instead of silently dropping the guidance.
+  This path needs precise-location permission and the API
+  key, like a Google share.
 - In-app place search (issue #105): type a station, shop or
   address, pick a candidate (name, address, distance from here)
   and confirm it before the activity picker; a same-named place
@@ -53,10 +64,16 @@ the activity while navigating.
   Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
-  (corridor query: the route split into ~1 km segment boxes with 250 m
+  (corridor query: the route split into ~1 km segment boxes with 500 m
   padding, one union request; minor highway classes dropped as the
   route grows), simplified to a 600-point total budget (issue #47), major roads
-  first. Implemented, unit-tested. Best-effort: a failed attempt
+  first. Wide map (issue #113): coverage doubled (500 m corridor,
+  1600 m surrounding box) at the same 600-point / 3-chunk budget
+  (issue #111) by LOD thinning -- detail band near the route/center
+  (250 m / 400 m) keeps every class at 5 m tolerance with a
+  guaranteed 400-point share, the wide band keeps only the
+  major-road/trail skeleton at 20 m tolerance with a guaranteed
+  200-point share, and unused share flows to the other band. Implemented, unit-tested. Best-effort: a failed attempt
   retries against the next mirror endpoint at once, and an attempt
   still running after 4 s is hedged by the next mirror alongside it
   (at most 2 concurrent, 24 s total budget, issue #35); if every

@@ -184,18 +184,22 @@ function testOnPositionFiresTurnAlert(logger as Test.Logger) as Boolean {
 function testZoomLevelsInclude3200(logger as Test.Logger) as Boolean {
     var levels = RouteView.zoomLevels();
     logger.debug("zoomLevels size = " + levels.size());
-    return levels.size() == 5
+    // Issue #113: 6400m wide-map overview appended; the near
+    // levels are unchanged so near-zoom detail is not lost.
+    return levels.size() == 6
         && levels[0] == 200.0
         && levels[1] == 400.0
         && levels[2] == 800.0
         && levels[3] == 1600.0
         && levels[4] == 3200.0
+        && levels[5] == 6400.0
+        && RouteView.zoomLabel(6400.0).equals("6400m")
         && RouteView.zoomLabel(3200.0).equals("3200m")
         && RouteView.zoomLabel(200.0).equals("200m");
 }
 
 (:test)
-function testZoomOutReaches3200AndStops(logger as Test.Logger) as Boolean {
+function testZoomOutReaches6400AndStops(logger as Test.Logger) as Boolean {
     var view = new RouteView();
     // Initial zoom is 400m; zooming out walks every level and
     // stops at the widest instead of running past the array.
@@ -207,8 +211,10 @@ function testZoomOutReaches3200AndStops(logger as Test.Logger) as Boolean {
     view.zoomOut();
     ok = ok && view.currentZoomMeters() == 3200.0;
     view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 6400.0;
     view.zoomOut();
-    ok = ok && view.currentZoomMeters() == 3200.0;
+    view.zoomOut();
+    ok = ok && view.currentZoomMeters() == 6400.0;
     logger.debug("widest zoom = " + view.currentZoomMeters());
     if (!ok) {
         return false;
