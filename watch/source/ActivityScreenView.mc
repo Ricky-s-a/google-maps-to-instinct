@@ -22,6 +22,13 @@ import Toybox.WatchUi;
 // page is never pushed: Menu then enters pan directly, as
 // before.
 //
+// Page 3 (issue #108) is the navigation page: remaining
+// distance large, ETA and next-turn distance below. It lives
+// here rather than on the map so the map stays uncluttered;
+// with no recording active this screen is never pushed, so
+// No-recording navigation has no ETA page (known limitation,
+// recorded on issue #108).
+//
 // Values come from Activity.getActivityInfo() for the
 // in-app session, except the timer, which uses the
 // recorder's own elapsed time (pause time excluded, the
@@ -41,7 +48,26 @@ class ActivityScreenView extends WatchUi.View {
     }
 
     static function pageCount() as Number {
-        return 2;
+        return 3;
+    }
+
+    // Next-turn field on the navigation page: direction letter
+    // plus distance ("L 390m"), plain distance when no turn
+    // direction remains, "--" when there is no next turn.
+    static function formatNextTurn(meters as Float?,
+                                   direction as Number)
+            as String {
+        if (meters == null) {
+            return "--";
+        }
+        var distance = RouteView.formatDistance(meters);
+        if (direction < 0) {
+            return "L " + distance;
+        }
+        if (direction > 0) {
+            return "R " + distance;
+        }
+        return distance;
     }
 
     // Up/Down page switch, wrapping at both ends like the
@@ -194,7 +220,7 @@ class ActivityScreenView extends WatchUi.View {
                           formatSpeedKmh(currentSpeed),
                           Graphics.FONT_MEDIUM);
             }
-        } else {
+        } else if (_page == 1) {
             drawField(dc, width / 2, 58, "Heart Rate",
                       formatWhole(heartRate),
                       Graphics.FONT_NUMBER_MEDIUM);
@@ -205,6 +231,27 @@ class ActivityScreenView extends WatchUi.View {
             drawField(dc, width - 48, 120, "Calories",
                       formatWhole(calories),
                       Graphics.FONT_MEDIUM);
+        } else {
+            // Navigation page (issue #108): remaining distance
+            // large, ETA and next turn below. ETA reads "--"
+            // while paused or off route (EtaEstimator), so a
+            // wrong number is never shown.
+            drawField(dc, width / 2, 58, "Remaining",
+                      formatDistanceField(
+                          _routeView.remainingMeters()),
+                      Graphics.FONT_MEDIUM);
+            dc.drawLine(24, 116, width - 24, 116);
+            // FONT_TINY here: "~1h44m" in FONT_MEDIUM ran into
+            // the chamfered left edge in the simulator
+            // screenshot.
+            drawField(dc, 48, 120, "ETA",
+                      _routeView.etaText(),
+                      Graphics.FONT_TINY);
+            drawField(dc, width - 48, 120, "Next turn",
+                      formatNextTurn(
+                          _routeView.nextTurnMeters(),
+                          _routeView.nextTurnDirection()),
+                      Graphics.FONT_TINY);
         }
         drawPageDots(dc, width, height);
     }

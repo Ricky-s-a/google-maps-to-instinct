@@ -45,6 +45,9 @@ class RouteView extends WatchUi.View {
     private var _hasMapHeading as Boolean = false;
     private var _speed as Float?;
     private var _speedAtMs as Number?;
+    // Smoothed GPS speed for the ETA estimate (issue #108);
+    // raw fixes jitter too much to divide by directly.
+    private var _smoothedSpeed as Float?;
     private var _gpsHeading as Float?;
     private var _gpsHeadingAtMs as Number?;
     private var _compassHeading as Float?;
@@ -467,6 +470,12 @@ class RouteView extends WatchUi.View {
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
         _speed = info.speed;
+        if (info.speed != null) {
+            var speed = info.speed as Float;
+            _smoothedSpeed = _smoothedSpeed == null
+                ? speed
+                : (_smoothedSpeed as Float) * 0.7 + speed * 0.3;
+        }
         var nowMs = System.getTimer();
         _speedAtMs = info.speed != null ? nowMs : null;
         _gpsHeading = info.heading;
@@ -518,6 +527,59 @@ class RouteView extends WatchUi.View {
 
     function isOffRoute() as Boolean {
         return _offRoute.isOffRoute();
+    }
+
+    // Remaining distance / next turn / ETA for the activity
+    // data screen's third page (issue #108), read through this
+    // view like the recorder accessors above. All null / "--"
+    // before the first position fix. The ETA uses the smoothed
+    // GPS speed while it is fresh and moving, and the assumed
+    // speed for the activity otherwise (EtaEstimator); a stale
+    // speed (GPS lost) must not keep an old pace alive.
+    function remainingMeters() as Float? {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            // No fix yet, or a surrounding map with no route
+            // to measure along (issue #107).
+            return null;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.remainingMeters(gps[0], gps[1]);
+    }
+
+    function nextTurnMeters() as Float? {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            return null;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.nextTurnMeters(gps[0], gps[1]);
+    }
+
+    function nextTurnDirection() as Number {
+        if (_lastGpsMeters == null || !_data.hasRoute()) {
+            return 0;
+        }
+        var gps = _lastGpsMeters as Array<Float>;
+        return _turnDetector.nextTurnDirection(gps[0], gps[1]);
+    }
+
+    function etaSeconds() as Number? {
+        var remaining = remainingMeters();
+        if (remaining == null) {
+            return null;
+        }
+        var speed = isFreshReading(System.getTimer(),
+                                   _speedAtMs, 10000)
+            ? _smoothedSpeed : null;
+        var code = _recorder.isActive()
+            ? _recorder.code() : _data.activityCode;
+        // Recorder state 2 is paused (see ActivityRecorder).
+        return EtaEstimator.estimateSeconds(
+            remaining, speed, code,
+            _recorder.state() == 2, _offRoute.isOffRoute());
+    }
+
+    function etaText() as String {
+        return EtaEstimator.formatEta(etaSeconds());
     }
 
     // Last known position in route meters, or null before the
@@ -742,6 +804,16 @@ class RouteView extends WatchUi.View {
                                       height as Number)
             as Array<Number> {
         return [32, height - 30, width / 2];
+    }
+
+    // ETA label layout: [x, y] above the mode label, same left
+    // edge inside the safe area. One row above the version
+    // label: at height-54 the ETA text ("ETA ~1h44m") ran into
+    // the version/commit text in the simulator screenshot.
+    static function etaLabelLayout(width as Number,
+                                   height as Number)
+            as Array<Number> {
+        return [32, height - 78];
     }
 
     // World offset (meters east/north of the view center) to
@@ -994,6 +1066,36 @@ class RouteView extends WatchUi.View {
         dc.drawText(bottom[0], bottom[1], Graphics.FONT_XTINY,
                     _panMode ? "PAN" : (_headingUp ? "HDG" : "N-UP"),
                     Graphics.TEXT_JUSTIFY_LEFT);
+
+        // Remaining time on the map (issue #108): next turn and
+        // remaining distance live in the subdisplay, and the ETA
+        // sits above the mode label so all three are visible
+        // without leaving the map. The 62px subdisplay has no
+        // room for a third row at readable size (its two rows
+        // already fill the circle), so the ETA goes here
+        // instead of shrinking the subdisplay text. Hidden
+        // before the first fix and while paused or off route
+        // (no meaningful ETA then; the data screen page shows
+        // "--"), which also keeps it clear of the off-route
+        // banner. This is remaining time, not elapsed time, so
+        // the no-REC/elapsed-on-map rule (issue #102) stands.
+        var eta = etaSeconds();
+        if (eta != null) {
+            var etaLayout = etaLabelLayout(width, height);
+            var etaLabel = "ETA " + EtaEstimator.formatEta(eta);
+            // White backing so route/road lines do not strike
+            // through the text.
+            var etaWidth = dc.getTextWidthInPixels(
+                etaLabel, Graphics.FONT_XTINY);
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+            dc.fillRectangle(etaLayout[0] - 2, etaLayout[1],
+                             etaWidth + 4, 23);
+            dc.setColor(Graphics.COLOR_BLACK,
+                        Graphics.COLOR_TRANSPARENT);
+            dc.drawText(etaLayout[0], etaLayout[1],
+                        Graphics.FONT_XTINY, etaLabel,
+                        Graphics.TEXT_JUSTIFY_LEFT);
+        }
 
         if (_headingUp) {
             // North indicator badge, top left (the subdisplay

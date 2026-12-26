@@ -693,6 +693,14 @@ class Runner:
         self.assert_changed("Down switches data page",
                             "20-activity-data-page1",
                             "21-activity-data-page2")
+        # Page 3 (issue #108): remaining distance, ETA and
+        # next turn from the injected on-route position.
+        self.key("Down")
+        self.capture("21b-activity-data-page3-eta")
+        self.assert_changed("Down switches to ETA page",
+                            "21-activity-data-page2",
+                            "21b-activity-data-page3-eta")
+        self.key("Up")              # page 2 again
         self.key("Up")              # back to page 1
         self.capture("22-activity-data-page1-back")
         self.assert_returned("Up returns to data page 1",
