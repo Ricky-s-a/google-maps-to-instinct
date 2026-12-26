@@ -105,6 +105,13 @@ class RouteView extends WatchUi.View {
     // Exit confirmation while no recording is active is the
     // ExitConfirmView page pushed by RouteDelegate (issue
     // #96); it is not part of this view's overlay.
+    // Plan B course import (issue #53): status text from
+    // CourseImporter, drawn as a centered box over the map.
+    // Enter/Start while ready hands the course to the native
+    // activity through the start method.
+    private var _courseStatus as String?;
+    private var _courseReady as Boolean = false;
+    private var _courseStartMethod as Method() as Void?;
 
     function initialize() {
         View.initialize();
@@ -158,6 +165,8 @@ class RouteView extends WatchUi.View {
     function setRouteData(data as RouteData) as Void {
         exitPanMode();
         _menuOpen = false;
+        _courseStatus = null;
+        _courseReady = false;
         _data = data;
         _hasData = true;
         _dataReceivedAtMs = System.getTimer();
@@ -201,6 +210,53 @@ class RouteView extends WatchUi.View {
                                _recorder.code()));
         }
         WatchUi.requestUpdate();
+    }
+
+
+    function setCourseStartMethod(method as Method() as Void) as Void {
+        _courseStartMethod = method;
+    }
+
+    function setCourseStatus(text as String, ready as Boolean) as Void {
+        _courseStatus = text;
+        _courseReady = ready;
+        WatchUi.requestUpdate();
+    }
+
+    function isCourseReady() as Boolean {
+        return _courseReady;
+    }
+
+    function startCourse() as Void {
+        var start = _courseStartMethod;
+        if (_courseReady && start != null) {
+            start.invoke();
+        }
+    }
+
+    // Centered status box for the plan B course import
+    // (issue #53): downloading / Press Start / error text.
+    private function drawCourseStatus(dc as Graphics.Dc,
+                                      width as Number,
+                                      height as Number) as Void {
+        var text = _courseStatus;
+        if (text == null) {
+            return;
+        }
+        var boxWidth = width - 24;
+        var boxHeight = height / 2;
+        var boxX = (width - boxWidth) / 2;
+        var boxY = (height - boxHeight) / 2;
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.fillRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        dc.drawRectangle(boxX, boxY, boxWidth, boxHeight);
+        dc.setPenWidth(1);
+        dc.drawText(width / 2, height / 2, Graphics.FONT_XTINY,
+                    text,
+                    Graphics.TEXT_JUSTIFY_CENTER
+                    | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     function recorderState() as Number {
@@ -970,10 +1026,13 @@ class RouteView extends WatchUi.View {
 
     // Zoom levels in meters across the screen width (issue #20:
     // 3200m added so a long route overall shape and the current
-    // position within it can be grasped; road detail is expected
-    // to crush at that scale).
+    // position within it can be grasped; issue #113: 6400m added
+    // as the wide-map overview now that the road underlay covers
+    // twice the area -- corridor 500m each side, surrounding map
+    // 1600m box -- thinned to a major-road skeleton at that
+    // scale instead of blank edges).
     static function zoomLevels() as Array<Float> {
-        return [200.0, 400.0, 800.0, 1600.0, 3200.0];
+        return [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
     }
 
     function currentZoomMeters() as Float {
@@ -1236,7 +1295,7 @@ class RouteView extends WatchUi.View {
                     || (prevX >= width && x >= width)
                     || (prevY < 0 && y < 0)
                     || (prevY >= height && y >= height);
-                // At wide zooms (3200m across 176px) many segments
+                // At wide zooms (6400m across 176px) many segments
                 // collapse onto a single pixel; drawing them is
                 // wasted work, and skipping keeps the last drawn
                 // point as the segment start.
@@ -1466,6 +1525,7 @@ class RouteView extends WatchUi.View {
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
         }
+        drawCourseStatus(dc, width, height);
     }
 
     // Off-route banner layout: [x, y, width, height], centered
@@ -1721,7 +1781,7 @@ class RouteView extends WatchUi.View {
     // goal flag is filled; the start flag is hollow (white fill
     // with a black outline, which also knocks out the route
     // line behind it). Fixed pixel size, so it stays visible at
-    // every zoom level from 200m to 3200m.
+    // every zoom level from 200m to 6400m.
     private function drawRouteFlag(dc as Graphics.Dc, x as Number,
                                    y as Number, filled as Boolean,
                                    width as Number) as Void {

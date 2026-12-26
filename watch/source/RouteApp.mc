@@ -11,6 +11,7 @@ import Toybox.WatchUi;
 class RouteApp extends Application.AppBase {
     private var _view as RouteView;
     private var _receiver as RouteReceiver;
+    private var _courseImporter as CourseImporter;
 
     function initialize() {
         AppBase.initialize();
@@ -18,6 +19,8 @@ class RouteApp extends Application.AppBase {
         _receiver = new RouteReceiver(method(:sendAck),
                                       method(:onRouteReceived),
                                       method(:onRerouteKey));
+        _courseImporter = new CourseImporter(method(:onCourseStatus));
+        _view.setCourseStartMethod(method(:onCourseStart));
         if (Communications has :registerForPhoneAppMessages) {
             Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
         }
@@ -28,7 +31,22 @@ class RouteApp extends Application.AppBase {
     }
 
     function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {
+        // Plan B course notifications (issue #53) are string-led
+        // lists; route chunks are number-led. The importer
+        // returns false for anything that is not a course
+        // notification.
+        if (_courseImporter.handleMessage(msg.data)) {
+            return;
+        }
         _receiver.handleMessage(msg.data);
+    }
+
+    function onCourseStatus(text as String, ready as Boolean) as Void {
+        _view.setCourseStatus(text, ready);
+    }
+
+    function onCourseStart() as Void {
+        _courseImporter.startCourse();
     }
 
     function onRouteReceived(data as RouteData) as Void {

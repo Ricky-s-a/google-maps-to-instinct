@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark overrides for Theme.MapsToInstinct (issue #123): lighter
+     primary so pill buttons and icons stay legible on dark surfaces.
+     Surface/background colours come from the Material 3 DayNight
+     parent. -->
+<resources>
+    <style name="Theme.MapsToInstinct"
+        parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#7BD8AE</item>
+        <item name="colorOnPrimary">#003825</item>
+        <item name="colorPrimaryContainer">#005138</item>
+        <item name="colorOnPrimaryContainer">#A6F2D0</item>
+        <item name="colorSecondary">#B1CCBE</item>
+        <item name="colorOnSecondary">#1D3529</item>
+        <item name="colorSecondaryContainer">#334B3F</item>
+        <item name="colorOnSecondaryContainer">#CEE9D9</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

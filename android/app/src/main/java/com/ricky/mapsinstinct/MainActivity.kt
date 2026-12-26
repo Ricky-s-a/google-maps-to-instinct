@@ -2,8 +2,8 @@ package com.ricky.mapsinstinct
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,23 +17,41 @@ import android.os.CancellationSignal
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.View
 import android.widget.EditText
+import android.widget.ImageView
+import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.FileProvider
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.text.SimpleDateFormat
+import java.security.SecureRandom
+import java.util.Date
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
     private lateinit var searchInput: EditText
@@ -63,6 +81,18 @@ class MainActivity : Activity() {
     /** Share currently in the activity picker, for recreation (#60). */
     private var pickerSharedText: String? = null
 
+    /** GPX route currently in the activity picker (#106). */
+    private var pickerGpxRoute: GpxRoute? = null
+
+    /** True when the picker GPX route uses go-to-start (#114). */
+    private var pickerGpxGoToStart = false
+
+    /** GPX go-to-start waiting for location permission (#114). */
+    private var pendingGpxGoToStart: GpxRoute? = null
+
+    /** GPX send-mode dialog currently shown, if any (#114). */
+    private var gpxModeDialog: AlertDialog? = null
+
     /** True while route processing/sending is in flight (#60). */
     private var processingInFlight = false
 
@@ -78,20 +108,59 @@ class MainActivity : Activity() {
     /** True while the system permission dialog result is still pending. */
     private var locationPermissionRequestInFlight = false
 
+    /** Plan B course server / notifier, while a course is offered. */
+    private var courseServer: CourseServer? = null
+    private var courseNotifier: CourseWatchNotifier? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = ConnectIqGarminRouteSender(this)
-        status = TextView(this).apply {
-            textSize = 18f
-            text = "Maps to Instinct ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})"
-            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, 0)
+        setContentView(buildEntryScreen())
+        // targetSdk 35 enforces edge-to-edge on Android 15+: the content
+        // view is laid out from the top of the screen, behind the status
+        // bar. Without insets padding the headline is drawn underneath
+        // it and the screen looks blank (seen on a real Pixel 9a,
+        // issue #17). The Material 3 theme has no action bar, so only
+        // the system bar insets are added.
+        findViewById<View>(android.R.id.content).setOnApplyWindowInsetsListener {
+            view, insets ->
+            val (insetTop, insetBottom) = systemBarInsets(insets)
+            view.setPadding(
+                0,
+                edgeToEdgePaddingPx(0, insetTop, 0, Build.VERSION.SDK_INT),
+                0,
+                edgeToEdgePaddingPx(0, insetBottom, 0, Build.VERSION.SDK_INT),
+            )
+            insets
         }
-        // Minimal in-app place search entry (issue #105): a query
-        // field plus button under the status text. The full entry
-        // redesign is a separate issue; this only adds the search
-        // path next to Google Maps sharing.
-        searchInput = EditText(this).apply {
-            hint = "Search a place (station, shop, address)"
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        } else {
+            restoreShareState(savedInstanceState)
+        }
+    }
+
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * Material 3 card entry screen (issue #123): the face shown when
+     * launched from the launcher. Each card is one way to get a route
+     * or map onto the watch; the Google Maps share flow is unchanged
+     * and only adds its dialogs on top of this screen. Card order
+     * matches the features behind them: place search (#105),
+     * surrounding map (#107), GPX follow (#106), then settings.
+     */
+    private fun buildEntryScreen(): View {
+        status = TextView(this).apply {
+            textSize = 15f
+            text = entryPrompt()
+        }
+        // Minimal in-app place search entry (issue #105), now inside
+        // its card: a query field plus a pill button. Candidates are
+        // always confirmed before anything is routed or sent.
+        searchInput = TextInputEditText(this).apply {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setSingleLine(true)
             setOnEditorActionListener { _, actionId, _ ->
@@ -103,67 +172,194 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val searchButton = Button(this).apply {
-            text = "Search"
-            setOnClickListener { startPlaceSearch() }
+        val searchField = TextInputLayout(this).apply {
+            hint = "駅・店・住所"
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            addView(searchInput)
         }
-        val searchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val searchButton = pillButton("探す") { startPlaceSearch() }
+        val surroundingMapButton = pillButton("周辺地図を送る") {
+            requestSurroundingMap()
+        }
+        // GPX import entry point (issue #106): system file picker.
+        // Files can also arrive through the VIEW / SEND intent
+        // filters in the manifest.
+        val gpxButton = pillButton("GPXファイルを開く") { openGpxFile() }
+        val settingsButton = pillButton("アプリ設定を開く", filled = false) {
+            openAppSettings()
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+            addView(TextView(this@MainActivity).apply {
+                text = "Maps to Instinct"
+                textSize = 28f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "目的地や地図を、Instinctへ送る"
+                textSize = 16f
+                setPadding(0, dp(4), 0, dp(16))
+            })
+            addView(entryCard("entry-status", null, null, null, status))
             addView(
-                searchInput,
-                LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                entryCard(
+                    "entry-place-search",
+                    android.R.drawable.ic_menu_search,
+                    "場所を探す",
+                    "駅・店・住所を検索して、現在地からのルートを時計へ送ります。",
+                    searchField,
+                    searchButton,
                 ),
             )
-            addView(searchButton)
+            addView(
+                entryCard(
+                    "entry-surrounding-map",
+                    android.R.drawable.ic_menu_mapmode,
+                    "周辺地図を送る",
+                    "目的地なしで、いまいる場所のまわりの地図を時計へ送ります。",
+                    surroundingMapButton,
+                ),
+            )
+            addView(
+                entryCard(
+                    "entry-gpx",
+                    android.R.drawable.ic_menu_directions,
+                    "GPXを追う",
+                    "GPXファイルのルートを、時計の地図で追います。",
+                    gpxButton,
+                ),
+            )
+            addView(
+                entryCard(
+                    "entry-settings",
+                    android.R.drawable.ic_menu_manage,
+                    "設定",
+                    "位置情報の許可など、アプリの設定を開きます。",
+                    settingsButton,
+                ),
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
+                    "(${BuildConfig.GIT_COMMIT})\n" +
+                    "Map data (c) OpenStreetMap contributors."
+                textSize = 12f
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
         }
-        // Surrounding-map entry point (issue #107): like the
-        // competitor's companion app, the map around the current
-        // location can be sent without sharing a destination.
-        val surroundingMapButton = Button(this).apply {
-            text = "Send surrounding map to watch"
-            setOnClickListener { requestSurroundingMap() }
-        }
-        fun entryParams() = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            setMargins(
-                BASE_PADDING_PX, BASE_PADDING_PX,
-                BASE_PADDING_PX, BASE_PADDING_PX,
+        return ScrollView(this).apply {
+            isFillViewport = true
+            addView(
+                content,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
             )
         }
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            // targetSdk 35 enforces edge-to-edge on Android 15+: the content
-            // view is laid out from the top of the screen, behind the status
-            // bar and the framework ActionBar. Without insets padding the
-            // status text is drawn underneath the opaque action bar and the
-            // screen looks blank (seen on a real Pixel 9a, issue #17).
-            setOnApplyWindowInsetsListener { view, insets ->
-                val (insetTop, insetBottom) = systemBarInsets(insets)
-                view.setPadding(
-                    0,
-                    edgeToEdgePaddingPx(
-                        0,
-                        insetTop,
-                        actionBarHeightPx(),
-                        Build.VERSION.SDK_INT,
-                    ),
-                    0,
-                    edgeToEdgePaddingPx(0, insetBottom, 0, Build.VERSION.SDK_INT),
-                )
-                insets
-            }
-            addView(status)
-            addView(searchRow, entryParams())
-            addView(surroundingMapButton, entryParams())
-        }
-        setContentView(layout)
-        if (savedInstanceState == null) {
-            handleIntent(intent)
+    }
+
+    /** Idle prompt shown in the status card on the entry screen. */
+    private fun entryPrompt(): String =
+        "Googleマップから目的地を共有するか、下のカードから始めてください。"
+
+    /** Large pill-shaped Material 3 button, full card width. */
+    private fun pillButton(
+        label: String,
+        filled: Boolean = true,
+        onClick: () -> Unit,
+    ): MaterialButton = MaterialButton(
+        this,
+        null,
+        if (filled) {
+            com.google.android.material.R.attr.materialButtonStyle
         } else {
-            restoreShareState(savedInstanceState)
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        },
+    ).apply {
+        text = label
+        textSize = 16f
+        minHeight = dp(56)
+        cornerRadius = dp(28)
+        insetTop = 0
+        insetBottom = 0
+        setOnClickListener { onClick() }
+    }
+
+    /**
+     * One entry card: optional icon + headline, a short Japanese
+     * description, then the card's controls stacked full width.
+     */
+    private fun entryCard(
+        tag: String,
+        iconRes: Int?,
+        title: String?,
+        description: String?,
+        vararg controls: View,
+    ): MaterialCardView {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            if (title != null) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (iconRes != null) {
+                        addView(ImageView(this@MainActivity).apply {
+                            setImageResource(iconRes)
+                            imageTintList = ColorStateList.valueOf(
+                                MaterialColors.getColor(
+                                    this@MainActivity,
+                                    com.google.android.material.R.attr.colorPrimary,
+                                    0,
+                                ),
+                            )
+                            contentDescription = null
+                        }, LinearLayout.LayoutParams(dp(28), dp(28)))
+                    }
+                    addView(TextView(this@MainActivity).apply {
+                        text = title
+                        textSize = 20f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setPadding(dp(12), 0, 0, 0)
+                    })
+                })
+            }
+            if (description != null) {
+                addView(TextView(this@MainActivity).apply {
+                    text = description
+                    textSize = 14f
+                    setPadding(0, dp(8), 0, dp(16))
+                })
+            }
+            controls.forEachIndexed { index, control ->
+                addView(
+                    control,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        if (index > 0) topMargin = dp(12)
+                    },
+                )
+            }
+        }
+        return MaterialCardView(this).apply {
+            this.tag = tag
+            radius = dp(24).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            strokeColor = MaterialColors.getColor(
+                this@MainActivity,
+                com.google.android.material.R.attr.colorOutlineVariant,
+                0,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(16) }
+            addView(inner)
         }
     }
 
@@ -171,6 +367,11 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PENDING_SHARED, pendingSharedText)
         outState.putString(STATE_PICKER_SHARED, pickerSharedText)
+        // The parsed GPX route itself is not put in the bundle
+        // (it can be large); recreation asks for the file again
+        // instead of silently sending something stale (#106).
+        outState.putBoolean(STATE_PICKER_GPX, pickerGpxRoute != null)
+        outState.putBoolean(STATE_PICKER_GPX_GO_TO_START, pickerGpxGoToStart)
         outState.putBoolean(STATE_PROCESSING, processingInFlight)
     }
 
@@ -183,15 +384,18 @@ class MainActivity : Activity() {
     private fun restoreShareState(savedInstanceState: Bundle) {
         pendingSharedText = savedInstanceState.getString(STATE_PENDING_SHARED)
         val pickerShared = savedInstanceState.getString(STATE_PICKER_SHARED)
+        val pickerWasGpx = savedInstanceState.getBoolean(STATE_PICKER_GPX)
         val wasProcessing = savedInstanceState.getBoolean(STATE_PROCESSING)
         when {
             wasProcessing -> status.text =
                 "Share processing was interrupted. Share the destination again."
+            pickerWasGpx -> status.text =
+                "GPX import was interrupted. Open the GPX file again; " +
+                    "nothing was sent to the watch."
             pickerShared != null -> showActivityPicker(pickerShared)
             pendingSharedText != null -> status.text =
                 "Location permission is needed to route from your current location."
-            else -> status.text =
-                "Share a destination from Google Maps to this app."
+            else -> status.text = entryPrompt()
         }
     }
 
@@ -208,15 +412,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun actionBarHeightPx(): Int {
-        val value = TypedValue()
-        return if (theme.resolveAttribute(android.R.attr.actionBarSize, value, true)) {
-            TypedValue.complexToDimensionPixelSize(value.data, resources.displayMetrics)
-        } else {
-            (56 * resources.displayMetrics.density).toInt()
-        }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -225,6 +420,7 @@ class MainActivity : Activity() {
 
     private fun handleIntent(intent: Intent?) {
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
+        val gpxUri = gpxUriFromIntent(intent)
         // A new share supersedes any picker, processing, or sending
         // still open for the previous one. Invalidate first so an old
         // background thread cannot start a send after this point.
@@ -240,6 +436,17 @@ class MainActivity : Activity() {
         mockInjection = DebugMockSeam.fromIntent(intent)
         searchDialog?.dismiss()
         searchDialog = null
+        gpxModeDialog?.dismiss()
+        gpxModeDialog = null
+        pendingGpxGoToStart = null
+        if (gpxUri != null) {
+            // A GPX file opened/shared into the app (#106). The
+            // file is parsed before any picker or send, so a
+            // broken file shows its reason and starts nothing.
+            pendingSharedText = null
+            handleGpxUri(gpxUri)
+            return
+        }
         if (shared.isNullOrBlank()) {
             // A debug mock without a share still drives the search
             // entry (recorded Places response, issue #105); a plain
@@ -250,11 +457,7 @@ class MainActivity : Activity() {
                 mockInjection = null
             }
             pendingSharedText = null
-            status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
-                "(${BuildConfig.GIT_COMMIT})\n" +
-                "Share a destination from Google Maps to this app, " +
-                "search a place below, or send the surrounding map.\n" +
-                "Map data (c) OpenStreetMap contributors."
+            status.text = entryPrompt()
             return
         }
         handleSharedText(shared)
@@ -321,6 +524,30 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_LOCATION_PERMISSION) return
         locationPermissionRequestInFlight = false
+        if (pendingGpxGoToStart != null) {
+            when (
+                LocationPermissionPolicy.fromGrantResults(
+                    permissions = permissions,
+                    grantResults = grantResults,
+                    finePermission = Manifest.permission.ACCESS_FINE_LOCATION,
+                    coarsePermission = Manifest.permission.ACCESS_COARSE_LOCATION,
+                    grantedValue = PackageManager.PERMISSION_GRANTED,
+                )
+            ) {
+                LocationPermissionState.PRECISE -> {
+                    val route = pendingGpxGoToStart
+                    pendingGpxGoToStart = null
+                    if (route != null) {
+                        showGpxActivityPicker(route, goToStart = true)
+                    }
+                }
+                LocationPermissionState.APPROXIMATE ->
+                    showApproximateLocationDialog()
+                LocationPermissionState.DENIED ->
+                    showLocationDeniedDialog()
+            }
+            return
+        }
         if (pendingSurroundingMap) {
             when (
                 LocationPermissionPolicy.fromGrantResults(
@@ -363,6 +590,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val pendingGpx = pendingGpxGoToStart
+        if (pendingGpx != null && permissionDialog == null &&
+            !locationPermissionRequestInFlight &&
+            locationPermissionState() == LocationPermissionState.PRECISE
+        ) {
+            pendingGpxGoToStart = null
+            showGpxActivityPicker(pendingGpx, goToStart = true)
+            return
+        }
         if (pendingSurroundingMap && permissionDialog == null &&
             !locationPermissionRequestInFlight &&
             locationPermissionState() == LocationPermissionState.PRECISE
@@ -393,7 +629,7 @@ class MainActivity : Activity() {
     private fun showApproximateLocationDialog() {
         status.text =
             "Approximate location only; precise location is needed for the route origin."
-        permissionDialog = AlertDialog.Builder(this)
+        permissionDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Precise location needed")
             .setMessage(
                 "Only approximate location is allowed. That can place the " +
@@ -412,7 +648,7 @@ class MainActivity : Activity() {
     private fun showLocationDeniedDialog() {
         status.text =
             "Location permission denied; cannot compute a route from your current location."
-        permissionDialog = AlertDialog.Builder(this)
+        permissionDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Location permission denied")
             .setMessage(
                 "No route was computed. The shared destination is kept; " +
@@ -431,12 +667,15 @@ class MainActivity : Activity() {
         stopPreviousShare()
         pendingSharedText = null
         pendingSurroundingMap = false
+        pendingGpxGoToStart = null
         status.text = "Cancelled; nothing was sent to the watch."
     }
 
     private fun stopPreviousShare() {
         shareGate.invalidate()
         if (::sender.isInitialized) sender.cancel()
+        courseServer?.stop()
+        courseNotifier?.cancel()
     }
 
     private fun openAppSettings() {
@@ -456,7 +695,11 @@ class MainActivity : Activity() {
         permissionDialog = null
         searchDialog?.dismiss()
         searchDialog = null
+        gpxModeDialog?.dismiss()
+        gpxModeDialog = null
         if (::sender.isInitialized) sender.cancel()
+        courseServer?.stop()
+        courseNotifier?.cancel()
         super.onDestroy()
     }
 
@@ -513,7 +756,7 @@ class MainActivity : Activity() {
         from: GeoPoint?,
     ) {
         status.text = "Choose the destination place."
-        searchDialog = AlertDialog.Builder(this)
+        searchDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Search results")
             .setItems(
                 candidates.map {
@@ -539,7 +782,7 @@ class MainActivity : Activity() {
         from: GeoPoint?,
     ) {
         status.text = "Confirm the destination place."
-        searchDialog = AlertDialog.Builder(this)
+        searchDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Send route to this place?")
             .setMessage(candidate.confirmationText(from))
             .setPositiveButton("Use this place") { _, _ ->
@@ -612,10 +855,112 @@ class MainActivity : Activity() {
      */
     private fun showActivityPicker(shared: String) {
         pickerSharedText = shared
+        pickerGpxRoute = null
+        pickerGpxGoToStart = false
+        showActivityPickerDialog(
+            onChosen = { activityType ->
+                startProcessing(shared, activityType)
+            },
+            onGarminCourse = { activityType ->
+                startDirectCourseProcessing(shared, activityType)
+            },
+        )
+    }
+
+    /**
+     * GPX variant (#106/#114): same picker, GPX send
+     * afterwards, optionally with go-to-start guidance.
+     */
+    private fun showGpxActivityPicker(
+        route: GpxRoute,
+        goToStart: Boolean,
+    ) {
+        pickerGpxRoute = route
+        pickerGpxGoToStart = goToStart
+        pickerSharedText = null
+        status.text = GpxParser.summary(route) +
+            (if (goToStart) {
+                "\nGo to start, then follow the GPX route."
+            } else {
+                ""
+            }) +
+            "\nChoose the activity to record on the watch."
+        showActivityPickerDialog { activityType ->
+            startGpxProcessing(route, activityType, goToStart)
+        }
+    }
+
+    /**
+     * Send-mode choice after a GPX file parses (#114):
+     * guidance to the start first, or the GPX line only.
+     * Nothing is routed or sent before this choice.
+     */
+    private fun showGpxModeDialog(route: GpxRoute) {
+        status.text = GpxParser.summary(route) +
+            "\nChoose how to send it to the watch."
+        gpxModeDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Send GPX route")
+            .setItems(
+                arrayOf(
+                    "Go to start, then follow GPX" as CharSequence,
+                    "Send GPX route only" as CharSequence,
+                ),
+            ) { _, which ->
+                gpxModeDialog = null
+                if (which == 0) {
+                    requestGpxGoToStart(route)
+                } else {
+                    showGpxActivityPicker(route, goToStart = false)
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                gpxModeDialog = null
+                stopPreviousShare()
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .setOnCancelListener {
+                gpxModeDialog = null
+                stopPreviousShare()
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .show()
+    }
+
+    /**
+     * Go-to-start needs the current position, so it goes
+     * through the same precise-location gate as a Google
+     * share; the parsed GPX route is kept across the
+     * permission dialog instead of asking for the file again.
+     */
+    private fun requestGpxGoToStart(route: GpxRoute) {
+        if (mockInjection?.origin != null) {
+            showGpxActivityPicker(route, goToStart = true)
+            return
+        }
+        when (locationPermissionState()) {
+            LocationPermissionState.PRECISE ->
+                showGpxActivityPicker(route, goToStart = true)
+            LocationPermissionState.APPROXIMATE -> {
+                pendingGpxGoToStart = route
+                showApproximateLocationDialog()
+            }
+            LocationPermissionState.DENIED -> {
+                pendingGpxGoToStart = route
+                requestLocationPermissions()
+            }
+        }
+    }
+
+    private fun showActivityPickerDialog(
+        onGarminCourse: ((ActivityType) -> Unit)? = null,
+        onChosen: (ActivityType) -> Unit,
+    ) {
         val order = ActivityType.PICKER_ORDER
         var selected = lastActivityType()
-        status.text = "Choose the activity to record on the watch."
-        activityPicker = AlertDialog.Builder(this)
+        if (pickerGpxRoute == null) {
+            status.text = "Choose the activity to record on the watch."
+        }
+        activityPicker = MaterialAlertDialogBuilder(this)
             .setTitle("Record activity")
             .setSingleChoiceItems(
                 order.map { it.label as CharSequence }.toTypedArray(),
@@ -624,18 +969,39 @@ class MainActivity : Activity() {
             .setPositiveButton("Send route") { _, _ ->
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 rememberActivityType(selected)
-                startProcessing(shared, selected)
+                onChosen(selected)
+            }
+            .apply {
+                // Garmin course (plan B #53, plan A #50 fallback)
+                // is only for Google shares; a GPX import already
+                // is a course file.
+                if (onGarminCourse != null) {
+                    setNeutralButton("Garmin course") { _, _ ->
+                        activityPicker = null
+                        pickerSharedText = null
+                        pickerGpxRoute = null
+                        pickerGpxGoToStart = false
+                        rememberActivityType(selected)
+                        onGarminCourse(selected)
+                    }
+                }
             }
             .setNegativeButton("Cancel") { _, _ ->
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
             .setOnCancelListener {
                 activityPicker = null
                 pickerSharedText = null
+                pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
@@ -658,7 +1024,8 @@ class MainActivity : Activity() {
             .apply()
     }
 
-    private fun startProcessing(shared: String, activityType: ActivityType) {
+    /** Picks the mock sender for a debug injection, else production. */
+    private fun prepareSender() {
         val mock = mockInjection
         if (mock != null) {
             sender.cancel()
@@ -671,6 +1038,11 @@ class MainActivity : Activity() {
             sender = ConnectIqGarminRouteSender(this)
             senderIsMock = false
         }
+    }
+
+    private fun startProcessing(shared: String, activityType: ActivityType) {
+        val mock = mockInjection
+        prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
         val shareStartedAtMs = SystemClock.elapsedRealtime()
@@ -809,6 +1181,565 @@ class MainActivity : Activity() {
     }
 
     /**
+     * Plan A (issue #50): write the route as a GPX course and
+     * hand it to Garmin Connect, so a native activity records
+     * it. No road underlay and no watch-app recording; the
+     * existing "Send route" flow is unchanged. Multi-stop
+     * shares (#110) and the picked activity travel mode carry
+     * over, like the watch flow.
+     */
+    private fun startCourseProcessing(
+        shared: String,
+        activityType: ActivityType,
+    ) {
+        val mock = mockInjection
+        processingInFlight = true
+        val generation = shareGate.next()
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val originRef = AtomicReference<GeoPoint?>(null)
+                val originError = AtomicReference<Exception?>(null)
+                val originThread = thread {
+                    try {
+                        originRef.set(mock?.origin ?: currentLocation())
+                    } catch (e: Exception) {
+                        originError.set(e)
+                    }
+                }
+                val sharedRoute = resolveSharedRoute(shared)
+                originThread.join()
+                originError.get()?.let { throw it }
+                val resolvedRoute = sharedRoute
+                    ?: error(
+                        "No usable coordinates found in shared text. " +
+                            "Name-only stops are not guessed; share " +
+                            "each stop as a coordinate pin.",
+                    )
+                val origin = originRef.get()
+                    ?: error("Current location unavailable")
+                val route = if (mock?.routesResponseJson != null) {
+                    GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+                } else {
+                    GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                        .fetchRoute(
+                            origin,
+                            resolvedRoute.destination,
+                            activityType.routesTravelMode,
+                            resolvedRoute.intermediates,
+                        )
+                }
+                val simplified = PolylineSimplifier.simplify(route.points)
+                if (!shareGate.isCurrent(generation)) return@thread
+                val now = Date()
+                val prefix = SimpleDateFormat("MMdd-HHmm", Locale.US).format(now)
+                val distanceKm = String.format(
+                    Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
+                )
+                // Devices distinguish courses by the first 15
+                // characters of the name, so the timestamp leads.
+                val courseName = "$prefix Route $distanceKm"
+                val gpx = GpxCourse.buildGpx(
+                    courseName,
+                    simplified,
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                        .format(now),
+                )
+                val dir = File(cacheDir, "courses").apply { mkdirs() }
+                val file = File(
+                    dir, GpxCourse.fileName(prefix, "Route $distanceKm"),
+                )
+                file.writeText(gpx)
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        openCourseInGarminConnect(
+                            file, courseName, simplified.size,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+
+    /**
+     * Resolves a Google share and fetches its route for the
+     * course flows (plan A/B). Blocking; background thread only.
+     * Multi-stop shares (#110) and the picked travel mode carry
+     * over, like the watch flow.
+     */
+    private fun fetchCourseRoute(
+        shared: String,
+        activityType: ActivityType,
+    ): Route {
+        val mock = mockInjection
+        val originRef = AtomicReference<GeoPoint?>(null)
+        val originError = AtomicReference<Exception?>(null)
+        val originThread = thread {
+            try {
+                originRef.set(mock?.origin ?: currentLocation())
+            } catch (e: Exception) {
+                originError.set(e)
+            }
+        }
+        val sharedRoute = resolveSharedRoute(shared)
+        originThread.join()
+        originError.get()?.let { throw it }
+        val resolvedRoute = sharedRoute
+            ?: error(
+                "No usable coordinates found in shared text. " +
+                    "Name-only stops are not guessed; share " +
+                    "each stop as a coordinate pin.",
+            )
+        val origin = originRef.get()
+            ?: error("Current location unavailable")
+        return if (mock?.routesResponseJson != null) {
+            GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+        } else {
+            GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                .fetchRoute(
+                    origin,
+                    resolvedRoute.destination,
+                    activityType.routesTravelMode,
+                    resolvedRoute.intermediates,
+                )
+        }
+    }
+
+    /**
+     * Plan B (issue #53): serve the route as a course FIT file
+     * from a one-shot loopback HTTP server and tell the watch
+     * app to download it and offer Press Start, so a native
+     * activity starts without the Garmin Connect save/send/
+     * select steps of plan A. Plan A stays as the fallback
+     * offered when the direct path fails.
+     */
+    private fun startDirectCourseProcessing(shared: String, activityType: ActivityType) {
+        processingInFlight = true
+        val generation = shareGate.next()
+        courseServer?.stop()
+        courseNotifier?.cancel()
+        status.text = "Resolving destination..."
+        thread {
+            try {
+                val route = fetchCourseRoute(shared, activityType)
+                val simplified = PolylineSimplifier.simplify(route.points)
+                if (!shareGate.isCurrent(generation)) return@thread
+                val now = Date()
+                val prefix = SimpleDateFormat("MMdd-HHmmss", Locale.US).format(now)
+                val unique = "%03x".format(SecureRandom().nextInt(0x1000))
+                val distanceKm = String.format(
+                    Locale.US, "%.1fkm", route.distanceMeters / 1000.0,
+                )
+                // Devices may distinguish courses by only the first
+                // 15 characters, so the timestamp and random suffix
+                // must both fit inside that prefix.
+                val courseName = "$prefix-$unique Route $distanceKm"
+                val fit = FitCourse.buildFitCourse(
+                    courseName,
+                    simplified,
+                    now.time / 1000L,
+                    serialNumber = SecureRandom().nextInt().toLong() and 0xFFFFFFFFL,
+                )
+                val gpx = GpxCourse.buildGpx(
+                    courseName,
+                    simplified,
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+                        .format(now),
+                ).toByteArray(Charsets.UTF_8)
+                runOnUiThread {
+                    if (!shareGate.isCurrent(generation)) return@runOnUiThread
+                    val server = CourseServer(
+                        fit,
+                        gpx,
+                        onServed = { kind ->
+                            runOnUiThread {
+                                if (shareGate.isCurrent(generation)) {
+                                    status.text =
+                                        "Course \"$courseName\" downloaded " +
+                                            "to the watch ($kind, " +
+                                            "${simplified.size} points). " +
+                                            "Press Start on the watch to " +
+                                            "begin the native activity."
+                                }
+                            }
+                        },
+                        onStopped = {
+                            runOnUiThread {
+                                if (shareGate.isCurrent(generation) &&
+                                    courseServer?.servedCount == 0
+                                ) {
+                                    status.text =
+                                        "The watch did not download the " +
+                                            "course in time. Share again, " +
+                                            "or use the Garmin Connect " +
+                                            "course flow instead."
+                                }
+                            }
+                        },
+                    )
+                    courseServer = server
+                    processingInFlight = false
+                    val port = server.start()
+                    status.text =
+                        "Course \"$courseName\" ready. Opening Maps " +
+                            "Route on the watch..."
+                    val notifier = CourseWatchNotifier(this)
+                    courseNotifier = notifier
+                    notifier.notifyCourse(port, server.token, courseName) { error ->
+                        if (!shareGate.isCurrent(generation)) {
+                            return@notifyCourse
+                        }
+                        if (error == null) {
+                            status.text =
+                                "Course \"$courseName\" sent to the " +
+                                    "watch. Accept the app prompt if " +
+                                    "shown; the watch downloads the " +
+                                    "course and offers Press Start."
+                        } else {
+                            server.stop()
+                            offerPlanAFallback(shared, activityType, error)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /** Offers the plan A Garmin Connect flow after a B failure. */
+    private fun offerPlanAFallback(shared: String, activityType: ActivityType, error: String) {
+        status.text = "Direct course transfer failed: $error"
+        activityPicker = MaterialAlertDialogBuilder(this)
+            .setTitle("Garmin course")
+            .setMessage(
+                "Direct transfer to the watch failed:\n$error\n\n" +
+                    "Open the course in Garmin Connect instead " +
+                    "(save, send to watch, then pick the course)?",
+            )
+            .setPositiveButton("Garmin Connect") { _, _ ->
+                activityPicker = null
+                startCourseProcessing(shared, activityType)
+            }
+            .setNegativeButton("Cancel") { _, _ -> activityPicker = null }
+            .show()
+    }
+
+    /**
+     * Opens the GPX in Garmin Connect. Garmin Connect does not
+     * appear in ACTION_SEND choosers for application/gpx+xml,
+     * but does handle opening a .gpx file (ACTION_VIEW), so VIEW
+     * targeted at its package is tried first, then a VIEW
+     * chooser, then a SEND chooser as a last resort. Whether
+     * Garmin Connect accepts the file as a course is a
+     * real-device check (issue #50).
+     */
+    private fun openCourseInGarminConnect(
+        file: File,
+        courseName: String,
+        pointCount: Int,
+    ) {
+        val uri = FileProvider.getUriForFile(
+            this, "$packageName.fileprovider", file,
+        )
+        val guidance = "Course \"$courseName\" ($pointCount points). " +
+            "In Garmin Connect: save it as a course (choose the course " +
+            "type), send it to the watch, then start a native activity " +
+            "and pick the course under Navigation."
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, GPX_MIME_TYPE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(courseName, uri)
+        }
+        val targeted = Intent(viewIntent).setPackage(GARMIN_CONNECT_PACKAGE)
+        try {
+            if (packageManager.resolveActivity(targeted, 0) != null) {
+                startActivity(targeted)
+                status.text = "Opened the GPX in Garmin Connect. $guidance"
+                return
+            }
+        } catch (e: ActivityNotFoundException) {
+            // Fall through to the chooser.
+        }
+        try {
+            startActivity(Intent.createChooser(viewIntent, "Open GPX course"))
+            status.text = "Choose Garmin Connect to import the course. $guidance"
+        } catch (e: ActivityNotFoundException) {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = GPX_MIME_TYPE
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newRawUri(courseName, uri)
+            }
+            try {
+                startActivity(
+                    Intent.createChooser(sendIntent, "Share GPX course"),
+                )
+                status.text = "Share the GPX to Garmin Connect. $guidance"
+            } catch (e2: ActivityNotFoundException) {
+                status.text = "No app can open the GPX course. $guidance"
+            }
+        }
+    }
+
+    /**
+     * GPX import (issue #106): system file picker. No location
+     * permission is needed to send a GPX route -- its start is
+     * in the file -- so this path skips the permission gate the
+     * Google-routed share needs.
+     */
+    private fun openGpxFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Many exporters/file managers label GPX with a
+            // generic type, so accept any file and let the
+            // parser fail closed with a reason instead.
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/gpx+xml",
+                    "application/xml",
+                    "text/xml",
+                    "application/octet-stream",
+                    "*/*",
+                ),
+            )
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQUEST_OPEN_GPX)
+    }
+
+    @Deprecated("Activity result API kept minimal for #106")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_OPEN_GPX) return
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            status.text = "Cancelled; nothing was sent to the watch."
+            return
+        }
+        stopPreviousShare()
+        activityPicker?.dismiss()
+        activityPicker = null
+        pendingSharedText = null
+        handleGpxUri(uri)
+    }
+
+    /** GPX Uri from a VIEW data or SEND stream extra, if any. */
+    private fun gpxUriFromIntent(intent: Intent?): Uri? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Reads and parses a GPX file off the UI thread. Only a
+     * successfully parsed route reaches the activity picker;
+     * every failure shows its reason and sends nothing, so an
+     * old route is never (re)started by a broken file (#106).
+     */
+    private fun handleGpxUri(uri: Uri) {
+        val generation = shareGate.next()
+        processingInFlight = true
+        status.text = "Reading GPX file..."
+        thread {
+            try {
+                val route = GpxParser.parse(readGpxText(uri))
+                runOnUiThread {
+                    processingInFlight = false
+                    if (shareGate.isCurrent(generation)) {
+                        showGpxModeDialog(route)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    processingInFlight = false
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message} " +
+                            "Nothing was sent to the watch."
+                    }
+                }
+            }
+        }
+    }
+
+    /** Bounded GPX read: oversized files fail with a reason. */
+    private fun readGpxText(uri: Uri): String {
+        val input = contentResolver.openInputStream(uri)
+            ?: error("Could not open the GPX file.")
+        return input.use { stream ->
+            val buffer = ByteArray(64 * 1024)
+            val bytes = java.io.ByteArrayOutputStream()
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                bytes.write(buffer, 0, read)
+                require(bytes.size() <= GpxParser.MAX_FILE_BYTES) {
+                    "GPX file is too large " +
+                        "(over ${GpxParser.MAX_FILE_BYTES / (1024 * 1024)} MB); " +
+                        "split or simplify it first."
+                }
+            }
+            bytes.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    /**
+     * Sends a parsed GPX route through the existing transfer
+     * (#106, go-to-start #114): simplified to the watch point
+     * budget, road/trail
+     * underlay fetched best-effort (paths and tracks included,
+     * unlike road routes), then the same chunk send and
+     * recording start as a Google-routed share.
+     */
+    private fun startGpxProcessing(
+        route: GpxRoute,
+        activityType: ActivityType,
+        goToStart: Boolean,
+    ) {
+        val mock = mockInjection
+        prepareSender()
+        processingInFlight = true
+        val generation = shareGate.next()
+        val startedAtMs = SystemClock.elapsedRealtime()
+        status.text = if (goToStart) {
+            "Routing to the GPX start..."
+        } else {
+            "Fetching surrounding roads..."
+        }
+        thread {
+            try {
+                // Go to start (#114): one combined line, one
+                // transfer, one recording start. Near the
+                // start the approach leg (and the Routes
+                // call) is omitted. A failed approach route
+                // sends nothing instead of silently dropping
+                // the guidance.
+                var note = ""
+                val plan = if (!goToStart) {
+                    null
+                } else {
+                    val origin = mock?.origin ?: currentLocation()
+                        ?: error("Current location unavailable")
+                    if (GoToStartPlanner.isNearStart(origin, route)) {
+                        note = "Already near the GPX start; " +
+                            "guidance to the start was omitted.\n"
+                        GoToStartPlanner.plan(origin, null, route)
+                    } else {
+                        val approach = if (
+                            mock?.routesResponseJson != null
+                        ) {
+                            GoogleRoutesRouter.parseResponse(
+                                mock.routesResponseJson,
+                            )
+                        } else {
+                            GoogleRoutesRouter(
+                                BuildConfig.GOOGLE_ROUTES_API_KEY,
+                            ).fetchRoute(
+                                origin,
+                                route.start,
+                                activityType.routesTravelMode,
+                            )
+                        }
+                        GoToStartPlanner.plan(origin, approach, route)
+                    }
+                }
+                val sendRoute = plan?.route ?: route.toRoute()
+                val simplified = plan?.simplified
+                    ?: route.simplifiedForWatch()
+                if (plan != null && !plan.approachOmitted) {
+                    note = String.format(
+                        Locale.US,
+                        "Go to start: %.1f km to the GPX start, " +
+                            "then follow the GPX route.\n",
+                        plan.approachDistanceMeters / 1_000.0,
+                    )
+                }
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Fetching surrounding roads..."
+                    }
+                }
+                val roadsStartedAtMs = SystemClock.elapsedRealtime()
+                val roadResult = if (mock?.overpassResponseJson != null) {
+                    OverpassRoads(
+                        endpoints = listOf(
+                            "https://overpass.example.invalid/api/interpreter",
+                        ),
+                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
+                    ).fetchRoadsResult(
+                        simplified,
+                        highwayClasses =
+                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
+                    )
+                } else {
+                    OverpassRoads().fetchRoadsResult(
+                        simplified,
+                        highwayClasses =
+                            OverpassRoads.SURROUNDING_HIGHWAY_CLASSES,
+                    )
+                }
+                val roadsMs =
+                    SystemClock.elapsedRealtime() - roadsStartedAtMs
+                if (!shareGate.isCurrent(generation)) return@thread
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        sender.send(
+                            sendRoute,
+                            simplified,
+                            roadResult.roads,
+                            roadResult.failureReason,
+                            activityType,
+                            listOf(PhaseTiming("roads", roadsMs)),
+                            startedAtMs,
+                        ) { message ->
+                            processingInFlight = false
+                            if (shareGate.isCurrent(generation)) {
+                                status.text = GpxParser.summary(route) +
+                                    "\n" + note + message
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                processingInFlight = false
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Surrounding-map entry (issue #107). Permission first, like
      * a share; the actual fetch/send is [startSurroundingMap].
      */
@@ -845,15 +1776,7 @@ class MainActivity : Activity() {
      */
     private fun startSurroundingMap() {
         val mock = mockInjection
-        if (mock != null) {
-            sender.cancel()
-            sender = DebugMockSeam.createSender(this, mock)
-            senderIsMock = true
-        } else if (senderIsMock) {
-            sender.cancel()
-            sender = ConnectIqGarminRouteSender(this)
-            senderIsMock = false
-        }
+        prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
         val startedAtMs = SystemClock.elapsedRealtime()
@@ -1083,12 +2006,18 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1
+        private const val REQUEST_OPEN_GPX = 2
         private const val STATE_PENDING_SHARED = "pending_shared"
         private const val STATE_PICKER_SHARED = "picker_shared"
+        private const val STATE_PICKER_GPX = "picker_gpx"
+        private const val STATE_PICKER_GPX_GO_TO_START =
+            "picker_gpx_go_to_start"
         private const val STATE_PROCESSING = "processing"
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
-        private const val BASE_PADDING_PX = 48
+        private const val GARMIN_CONNECT_PACKAGE =
+            "com.garmin.android.apps.connectmobile"
+        private const val GPX_MIME_TYPE = "application/gpx+xml"
 
         /**
          * Top/bottom padding for the status text. On Android 15+ (API 35,

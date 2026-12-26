@@ -4,7 +4,8 @@ Draws the route polyline (3px) over a thin road underlay (1px),
 with flag markers at the start (hollow) and goal (filled), plus
 the current GPS position and heading, on the Instinct 2X
 (176x176 monochrome). Up/down buttons zoom
-(200m / 400m / 800m / 1600m / 3200m across the screen).
+(200m / 400m / 800m / 1600m / 3200m / 6400m across the screen;
+6400m is the wide-map overview, issue #113).
 Enter toggles heading-up (map rotates so the smoothed heading
 points up, with a north indicator badge top-left) and
 north-up (issue #22). The heading comes from GPS at 0.5 m/s

@@ -1,11 +1,12 @@
 package com.ricky.mapsinstinct
 
 import android.Manifest
-import android.app.AlertDialog
+import androidx.appcompat.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -115,7 +116,7 @@ class MainActivityRobolectricTest {
                 assertTrue(status, status.contains("Maps to Instinct"))
                 assertTrue(
                     status,
-                    status.contains("Share a destination from Google Maps"),
+                    status.contains("Googleマップから目的地を共有"),
                 )
             }
         }
@@ -318,7 +319,7 @@ class MainActivityRobolectricTest {
             assertTrue(
                 statusText(controller.get()),
                 statusText(controller.get())
-                    .contains("Share a destination from Google Maps"),
+                    .contains("Googleマップから目的地を共有"),
             )
         } finally {
             controller.close()
@@ -418,7 +419,7 @@ class MainActivityRobolectricTest {
                 assertNotNull("search input not found", input)
                 input!!.setText("Example Station")
                 val search = findView(decor, Button::class.java) {
-                    it.text?.toString() == "Search"
+                    it.text?.toString() == "探す"
                 }
                 assertNotNull("search button not found", search)
                 search!!.performClick()
@@ -456,14 +457,186 @@ class MainActivityRobolectricTest {
                 clickDialogButton(confirm, "Use this place")
                 val picker = latestDialog()
                 assertNotNull("activity picker not shown", picker)
-                val pickerTexts = dialogTexts(picker!!).joinToString("\n")
-                assertTrue(pickerTexts, pickerTexts.contains("Motorbike"))
-                assertTrue(pickerTexts, pickerTexts.contains("Cycling"))
+                // The Material dialog list scrolls, so only the first
+                // rows are rendered; assert on the adapter contents
+                // (same as the share picker test above).
+                val pickerList = picker!!.listView
+                val pickerLabels = (0 until pickerList.adapter.count).map {
+                    pickerList.adapter.getItem(it).toString()
+                }
+                assertTrue(pickerLabels.toString(), pickerLabels.contains("Motorbike"))
+                assertTrue(pickerLabels.toString(), pickerLabels.contains("Cycling"))
                 clickDialogButton(picker, "Cancel")
                 assertTrue(
                     statusText(activity),
                     statusText(activity).contains("nothing was sent"),
                 )
+            }
+        }
+    }
+
+
+    private fun gpxIntent(gpx: String): Intent {
+        val uri = Uri.parse("content://synthetic/route.gpx")
+        org.robolectric.Shadows.shadowOf(
+            RuntimeEnvironment.getApplication().contentResolver,
+        ).registerInputStream(
+            uri,
+            java.io.ByteArrayInputStream(gpx.toByteArray(Charsets.UTF_8)),
+        )
+        return Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            action = Intent.ACTION_VIEW
+            setDataAndType(uri, "application/gpx+xml")
+        }
+    }
+
+    private fun waitForStatus(
+        activity: MainActivity,
+        needle: String,
+    ): String {
+        var waitedMs = 0
+        var status = statusText(activity)
+        while (!status.contains(needle) && waitedMs < 5_000) {
+            Thread.sleep(50)
+            idle()
+            waitedMs += 50
+            status = statusText(activity)
+        }
+        return status
+    }
+
+    @Test
+    fun launchShowsOpenGpxButton() {
+        ActivityScenario.launch<MainActivity>(
+            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("GPXファイルを開く"),
+                )
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("GPXを追う"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun validGpxViewIntentShowsSummaryAndPickerWithoutPermission() {
+        // No location permission granted: GPX import must not
+        // need it, the route start is in the file (#106).
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="35.0000" lon="139.0000"/>
+              <trkpt lat="35.0050" lon="139.0040"/>
+              <trkpt lat="35.0100" lon="139.0100"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        ActivityScenario.launch<MainActivity>(gpxIntent(gpx)).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "Synthetic Trail")
+                assertTrue(status, status.contains("3 points"))
+                // Send-mode choice first (#114): go to start or
+                // GPX only; nothing sent before choosing.
+                assertTrue(status, status.contains("Choose how to send"))
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                assertTrue(modeDialog!!.isShowing)
+                val modeTexts = dialogTexts(modeDialog).joinToString("\n")
+                assertTrue(modeTexts, modeTexts.contains("Go to start"))
+                assertTrue(modeTexts, modeTexts.contains("Send GPX route only"))
+                val modeList = modeDialog.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(1) ?: modeList,
+                    1,
+                    modeList.getItemIdAtPosition(1),
+                )
+                idle()
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                clickDialogButton(dialog, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun invalidGpxShowsReasonAndSendsNothing() {
+        ActivityScenario.launch<MainActivity>(
+            gpxIntent("<html>not a route</html>"),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "not GPX")
+                assertTrue(status, status.contains("Nothing was sent"))
+                assertTrue(latestDialog()?.isShowing != true)
+            }
+        }
+    }
+
+
+    @Test
+    fun gpxGoToStartWithMockOriginSendsCombinedRoute() {
+        // Synthetic GPX far from the injected origin; recorded
+        // Routes/Overpass responses drive the approach leg
+        // through the real activity (#114). Extra keys are
+        // literals: they exist only in the debug source set.
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="38.5200" lon="-120.1850"/>
+              <trkpt lat="38.5250" lon="-120.1800"/>
+              <trkpt lat="38.5300" lon="-120.1750"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        val intent = gpxIntent(gpx).apply {
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 38.498)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", -120.202)
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON",
+                "{\"routes\": [{\"distanceMeters\": 2600," +
+                    "\"duration\": \"1800s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"_p~iF~ps|Ug^g^wj@g^_q@g^\"}}]}",
+            )
+            putExtra(
+                "com.ricky.mapsinstinct.mock.OVERPASS_JSON",
+                "{\"version\":0.6,\"elements\":[]}",
+            )
+        }
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            scenario.onActivity { activity ->
+                waitForStatus(activity, "Choose how to send")
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                val modeList = modeDialog!!.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(0) ?: modeList,
+                    0,
+                    modeList.getItemIdAtPosition(0),
+                )
+                idle()
+                val status = statusText(activity)
+                assertTrue(status, status.contains("Go to start, then"))
+                assertTrue(status, status.contains("Choose the activity"))
+                val picker = latestDialog()
+                assertNotNull(picker)
+                clickDialogButton(picker!!, "Send route")
+                val sent = waitForStatus(activity, "mock file")
+                assertTrue(sent, sent.contains("Go to start: 2.6 km"))
+                assertTrue(sent, sent.contains("Synthetic Trail"))
             }
         }
     }

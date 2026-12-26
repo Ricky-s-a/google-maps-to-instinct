@@ -43,7 +43,7 @@ issue #61), with activity code 1 so recording starts. Then:
 | Off-route + automatic reroute (issues #109, #12) | sustained far position, recorded Routes response, second excursion and return (synthetic route only) | console markers `Off route`, `Reroute requested`, `Reroute succeeded`, `Back on route`; REROUTING banner screenshot differs from rerouted and back-on-route screenshots. No network: the injection app disables the reroute transport and feeds a recorded response with a dummy key |
 | Finish confirmation | Back, Down, Back | overlay opens, selection move redraws, Back cancels |
 | Recording menu | `m` (Menu), Down, Back | opens / redraws / closes; skipped-with-note if Menu is not delivered |
-| Activity data screen | `m`, Enter (Data preselected), Down/Up pages, Enter pause/resume, `m`, Back | console markers `ActivityScreen: open`, `Recording paused/resumed`; page switch and paused banner redraw; Menu reaches the recording menu; map returns |
+| Activity data screen | `m`, Enter (Data preselected), Down/Up pages, Enter pause/resume, `m`, Back | console markers `ActivityScreen: open`, `Recording paused/resumed`; page switch (incl. page 4 TIME OF DAY clock, issue #133) and paused banner redraw; Menu reaches the recording menu; map returns |
 
 Assertions are pixel statistics, not golden images: each capture
 must be non-blank (size, non-background fraction, sampled unique
