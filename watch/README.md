@@ -201,6 +201,22 @@ script header. This covers unit/internal-integration checks only:
 BLE transfer and ACKs, compass behaviour, vibration, and FIT save
 to Garmin Connect sync still need a real-device E2E run.
 
+Simulator UI tests (issue #43) screenshot the representative
+screens headlessly -- map/version, zoom, heading-up, pan, Exit
+confirmation, and, via a test-only injection app that feeds chunks
+through the real receiver, the injected route with REC indicator,
+Finish confirmation and recording menu -- and assert on pixel
+differences between screens:
+
+```sh
+tools/simulator-ui/run-simulator-ui-tests.sh
+```
+
+See `tools/simulator-ui/README.md` for prerequisites (xdotool),
+the assertion model, and what still needs a real device. Like the
+unit tests, this runs PC-locally only: GitHub Actions has no
+Connect IQ SDK, device definition or signing key.
+
 ## Status
 
 - Builds with Connect IQ SDK 8.4.0 for instinct2x

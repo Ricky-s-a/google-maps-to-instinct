@@ -245,46 +245,64 @@ function testRecordingIndicatorAndOverlayLayout(
 }
 
 (:test)
-function testBackOpensExitConfirmationWhenIdle(
+function testExitConfirmDefaultAndMove(
         logger as Test.Logger) as Boolean {
     var view = new RouteView();
-    // No session: Back opens the exit confirmation instead of
-    // exiting at once, defaulting to Cancel so Enter (SET)
-    // right after a stray Back stays in the app.
-    var opened = !view.isRecordingActive()
+    // Idle: Back opens the exit confirmation page (pushed by
+    // RouteDelegate) instead of exiting at once, and the view
+    // itself does not handle Back in that state.
+    var idleOpens = !view.isRecordingActive()
         && !view.isOverlayOpen()
-        && view.onBackButton()
-        && view.isExitConfirmOpen()
-        && view.isOverlayOpen()
-        && RouteView.exitConfirmItems().size() == 2
-        && RouteView.exitConfirmItems()[0].equals("Exit")
-        && RouteView.exitConfirmItems()[1].equals("Cancel")
-        && view.exitConfirmIndex()
-            == RouteView.exitConfirmDefaultIndex()
-        && RouteView.exitConfirmItems()[view.exitConfirmIndex()]
+        && view.shouldOpenExitConfirmation()
+        && !view.onBackButton();
+    // Default selection is Cancel, so Enter right after a
+    // stray Back stays in the app (issue #96).
+    var confirm = new ExitConfirmView();
+    var defaultCancel = ExitConfirmView.items().size() == 2
+        && ExitConfirmView.items()[0].equals("Exit")
+        && ExitConfirmView.items()[1].equals("Cancel")
+        && confirm.selectedIndex()
+            == ExitConfirmView.defaultIndex()
+        && ExitConfirmView.items()[confirm.selectedIndex()]
             .equals("Cancel");
-    // Selecting the default (Cancel) closes it and stays.
-    view.overlaySelect();
-    var cancelledBySelect = !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    // Reopen, move to Exit and back to Cancel (wrapping), then
-    // Back itself cancels the confirmation. Exit is never
-    // selected here: it would terminate the test runner.
-    view.onBackButton();
-    view.overlayMove(1);
-    var wrappedToExit = view.exitConfirmIndex() == 0;
-    view.overlayMove(-1);
-    var backToCancel = view.exitConfirmIndex()
-        == RouteView.exitConfirmDefaultIndex();
-    var cancelledByBack = view.onBackButton()
-        && !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    var ok = opened && cancelledBySelect && wrappedToExit
-        && backToCancel && cancelledByBack;
-    logger.debug("exit confirmation ok = " + ok);
+    // Down moves Cancel -> Exit, Down again wraps to Cancel,
+    // Up moves Cancel -> Exit and back (two items toggle).
+    confirm.move(1);
+    var downToExit = confirm.selectedIndex() == 0;
+    confirm.move(1);
+    var downWraps = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    confirm.move(-1);
+    var upToExit = confirm.selectedIndex() == 0;
+    confirm.move(-1);
+    var upBackToCancel = confirm.selectedIndex()
+        == ExitConfirmView.defaultIndex();
+    var ok = idleOpens && defaultCancel && downToExit
+        && downWraps && upToExit && upBackToCancel;
+    logger.debug("exit confirm selection ok = " + ok);
     return ok;
 }
 
+(:test)
+function testExitConfirmShouldExitGuard(
+        logger as Test.Logger) as Boolean {
+    // Enter exits only with Exit selected and no recording
+    // active. The default (Cancel) never exits, and a
+    // recording that started while the page was open (route
+    // received) blocks exit so the FIT session is not
+    // stranded. System.exit itself is never called here: it
+    // would terminate the test runner.
+    var exitIdle = ExitConfirmView.shouldExit(0, false);
+    var cancelIdle = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), false);
+    var exitRecording = !ExitConfirmView.shouldExit(0, true);
+    var cancelRecording = !ExitConfirmView.shouldExit(
+        ExitConfirmView.defaultIndex(), true);
+    var ok = exitIdle && cancelIdle && exitRecording
+        && cancelRecording;
+    logger.debug("exit confirm guard ok = " + ok);
+    return ok;
+}
 
 (:test)
 function testGpsHeadingFreshness(logger as Test.Logger) as Boolean {

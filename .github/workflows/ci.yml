@@ -29,7 +29,18 @@ jobs:
         run: python3 protocol/generate_payload_golden.py --check
 
       - name: Lint shell scripts
-        run: shellcheck deploy-route.sh watch/deploy-route.sh watch/run-tests-headless.sh tools/dev-doctor.sh tools/android-emulator.sh
+        run: shellcheck deploy-route.sh watch/deploy-route.sh watch/run-tests-headless.sh tools/dev-doctor.sh tools/android-emulator.sh tools/simulator-ui/run-simulator-ui-tests.sh
+
+      # The simulator UI tests themselves need the Connect IQ SDK,
+      # the instinct2x device definition (Garmin login to download)
+      # and a signing key, none of which exist on GitHub Actions,
+      # so CI only checks the driver's syntax and the pure image
+      # helpers.  The full run is a PC-local step; see
+      # tools/simulator-ui/README.md.
+      - name: Check simulator UI test driver
+        run: |
+          python3 -m py_compile tools/simulator-ui/run_simulator_ui_tests.py tools/simulator-ui/x11_capture.py tools/simulator-ui/test_x11_capture.py
+          cd tools/simulator-ui && python3 -m unittest test_x11_capture -v
 
   android:
     name: Android

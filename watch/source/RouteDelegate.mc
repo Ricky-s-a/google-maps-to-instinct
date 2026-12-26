@@ -25,9 +25,9 @@ import Toybox.WatchUi;
 // type arrives (issue #23). Back in normal mode never exits at
 // once: while a recording is active it opens the save/discard
 // confirmation, so a stray press cannot lose the activity, and
-// while idle it opens an Exit/Cancel confirmation defaulting to
-// Cancel. Pause, resume, lap, and finish live in the Menu
-// overlay.
+// while idle it opens the exit confirmation page defaulting
+// to Cancel (ExitConfirmView, issue #96). Pause, resume, lap,
+// and finish live in the Menu overlay.
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
@@ -74,9 +74,20 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
             _view.panScreen(-1, 0);
             return true;
         }
+        if (_view.shouldOpenExitConfirmation()) {
+            // Exit confirmation page (issue #96), defaulting
+            // to Cancel: a stray Back followed by Enter stays,
+            // leaving takes a deliberate move to Exit first.
+            var confirmView = new ExitConfirmView();
+            WatchUi.pushView(
+                confirmView,
+                new ExitConfirmDelegate(confirmView, _view),
+                WatchUi.SLIDE_IMMEDIATE);
+            return true;
+        }
         // Handles overlay close/cancel and opens the finish
-        // (recording) or exit (idle) confirmation; never exits
-        // at once, so a stray press is harmless.
+        // confirmation while recording; never exits at once,
+        // so a stray press is harmless.
         return _view.onBackButton();
     }
 
@@ -87,3 +98,4 @@ class RouteDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 }
+
