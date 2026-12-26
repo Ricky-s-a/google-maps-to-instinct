@@ -19,11 +19,13 @@ function testActivityCodeMapping(logger as Test.Logger) as Boolean {
     // Codes are the wire contract with ActivityType.kt.
     var ok = ActivityRecorder.isValidCode(0)
         && ActivityRecorder.isValidCode(6)
-        && !ActivityRecorder.isValidCode(7)
+        && ActivityRecorder.isValidCode(7)
+        && !ActivityRecorder.isValidCode(8)
         && !ActivityRecorder.isValidCode(-1)
         && ActivityRecorder.labelForCode(0).equals("None")
         && ActivityRecorder.labelForCode(1).equals("Walk")
         && ActivityRecorder.labelForCode(3).equals("Trail Run")
+        && ActivityRecorder.labelForCode(7).equals("Motorbike")
         && ActivityRecorder.labelForCode(99).equals("None")
         && ActivityRecorder.sportForCode(1)
             == Activity.SPORT_WALKING
@@ -37,6 +39,8 @@ function testActivityCodeMapping(logger as Test.Logger) as Boolean {
             == Activity.SPORT_MOUNTAINEERING
         && ActivityRecorder.sportForCode(6)
             == Activity.SPORT_CYCLING
+        && ActivityRecorder.sportForCode(7)
+            == Activity.SPORT_MOTORCYCLING
         && ActivityRecorder.subSportForCode(3)
             == Activity.SUB_SPORT_TRAIL
         && ActivityRecorder.subSportForCode(1)

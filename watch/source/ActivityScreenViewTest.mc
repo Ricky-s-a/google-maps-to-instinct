@@ -68,13 +68,22 @@ function testActivityDistanceFieldFormat(logger as Test.Logger)
 (:test)
 function testActivityPageSwitching(logger as Test.Logger)
         as Boolean {
-    // Two pages, Up/Down wrap at both ends like the native
-    // data pages.
-    var ok = ActivityScreenView.pageCount() == 2
+    // Three pages (timer, HR, navigation/ETA issue #108),
+    // Up/Down wrap at both ends like the native data pages.
+    var ok = ActivityScreenView.pageCount() == 3
         && ActivityScreenView.movedPage(0, 1) == 1
-        && ActivityScreenView.movedPage(1, 1) == 0
-        && ActivityScreenView.movedPage(0, -1) == 1
-        && ActivityScreenView.movedPage(1, -1) == 0;
+        && ActivityScreenView.movedPage(1, 1) == 2
+        && ActivityScreenView.movedPage(2, 1) == 0
+        && ActivityScreenView.movedPage(0, -1) == 2
+        && ActivityScreenView.movedPage(2, -1) == 1
+        && ActivityScreenView.formatNextTurn(390.0, -1)
+            .equals("L 390m")
+        && ActivityScreenView.formatNextTurn(390.0, 1)
+            .equals("R 390m")
+        && ActivityScreenView.formatNextTurn(390.0, 0)
+            .equals("390m")
+        && ActivityScreenView.formatNextTurn(null, -1)
+            .equals("--");
     logger.debug("page switching ok = " + ok);
     return ok;
 }

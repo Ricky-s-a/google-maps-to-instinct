@@ -168,7 +168,7 @@ sport/sub-sport mapping, the recording state transitions
 confirmation), and the real FIT session flow in the simulator
 (createSession -> start -> lap -> pause/resume -> finish
 confirmation/cancel -> save, discard from paused, and every
-activity code 1-6; issue #42). The real-session tests
+activity code 1-7; issues #42, #105). The real-session tests
 save/discard simulator sessions, so run the test build in the
 simulator only, never sideloaded on a real watch (the save
 would create a real activity). Test functions are excluded
