@@ -9,7 +9,7 @@
     <queries>
         <package android:name="com.garmin.android.apps.connectmobile" />
     </queries>
-    <application android:label="Maps to Instinct" android:theme="@android:style/Theme.Material.Light">
+    <application android:label="Maps to Instinct" android:theme="@style/Theme.MapsToInstinct">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden">

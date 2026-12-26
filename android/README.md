@@ -7,6 +7,10 @@ the activity while navigating.
 
 ## Status
 
+- Material 3 entry screen (issue #123): launching the app shows
+  cards for place search, surrounding map, GPX follow and settings
+  with large pill buttons, following the system light/dark theme.
+  The share flow below is unchanged and adds its dialogs on top.
 - Share intent receiver (`ACTION_SEND`, text/plain): implemented
 - Activity picker (issue #23): on share, choose Walk (default) /
   Run / Trail run / Hike / Mountaineering / Cycling / Motorbike /
@@ -42,7 +46,8 @@ the activity while navigating.
   them (no waypoint markers / arrival detection, no protocol
   change). A name-only stop fails closed instead of being dropped
   or guessed; confirmed name resolution is issue #58.
-- GPX import (issue #106): "Open GPX file" button, plus VIEW /
+- GPX import (issue #106): the "GPXファイルを開く" button on the
+  entry card, plus VIEW /
   SEND intent filters for `application/gpx+xml` (and XML types),
   so a GPX exported from a trail/route app can be opened or
   shared straight into this app. Track points win over route
@@ -81,10 +86,16 @@ the activity while navigating.
   Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
-  (corridor query: the route split into ~1 km segment boxes with 250 m
+  (corridor query: the route split into ~1 km segment boxes with 500 m
   padding, one union request; minor highway classes dropped as the
   route grows), simplified to a 600-point total budget (issue #47), major roads
-  first. Implemented, unit-tested. Best-effort: a failed attempt
+  first. Wide map (issue #113): coverage doubled (500 m corridor,
+  1600 m surrounding box) at the same 600-point / 3-chunk budget
+  (issue #111) by LOD thinning -- detail band near the route/center
+  (250 m / 400 m) keeps every class at 5 m tolerance with a
+  guaranteed 400-point share, the wide band keeps only the
+  major-road/trail skeleton at 20 m tolerance with a guaranteed
+  200-point share, and unused share flows to the other band. Implemented, unit-tested. Best-effort: a failed attempt
   retries against the next mirror endpoint at once, and an attempt
   still running after 4 s is hedged by the next mirror alongside it
   (at most 2 concurrent, 24 s total budget, issue #35); if every

@@ -2,8 +2,6 @@ package com.ricky.mapsinstinct
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
@@ -19,11 +17,15 @@ import android.os.CancellationSignal
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.View
 import android.widget.EditText
+import android.widget.ImageView
+import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.FileProvider
@@ -35,12 +37,20 @@ import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Date
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
     private lateinit var searchInput: EditText
@@ -100,17 +110,52 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = ConnectIqGarminRouteSender(this)
-        status = TextView(this).apply {
-            textSize = 18f
-            text = "Maps to Instinct ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})"
-            setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, 0)
+        setContentView(buildEntryScreen())
+        // targetSdk 35 enforces edge-to-edge on Android 15+: the content
+        // view is laid out from the top of the screen, behind the status
+        // bar. Without insets padding the headline is drawn underneath
+        // it and the screen looks blank (seen on a real Pixel 9a,
+        // issue #17). The Material 3 theme has no action bar, so only
+        // the system bar insets are added.
+        findViewById<View>(android.R.id.content).setOnApplyWindowInsetsListener {
+            view, insets ->
+            val (insetTop, insetBottom) = systemBarInsets(insets)
+            view.setPadding(
+                0,
+                edgeToEdgePaddingPx(0, insetTop, 0, Build.VERSION.SDK_INT),
+                0,
+                edgeToEdgePaddingPx(0, insetBottom, 0, Build.VERSION.SDK_INT),
+            )
+            insets
         }
-        // Minimal in-app place search entry (issue #105): a query
-        // field plus button under the status text. The full entry
-        // redesign is a separate issue; this only adds the search
-        // path next to Google Maps sharing.
-        searchInput = EditText(this).apply {
-            hint = "Search a place (station, shop, address)"
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        } else {
+            restoreShareState(savedInstanceState)
+        }
+    }
+
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * Material 3 card entry screen (issue #123): the face shown when
+     * launched from the launcher. Each card is one way to get a route
+     * or map onto the watch; the Google Maps share flow is unchanged
+     * and only adds its dialogs on top of this screen. Card order
+     * matches the features behind them: place search (#105),
+     * surrounding map (#107), GPX follow (#106), then settings.
+     */
+    private fun buildEntryScreen(): View {
+        status = TextView(this).apply {
+            textSize = 15f
+            text = entryPrompt()
+        }
+        // Minimal in-app place search entry (issue #105), now inside
+        // its card: a query field plus a pill button. Candidates are
+        // always confirmed before anything is routed or sent.
+        searchInput = TextInputEditText(this).apply {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setSingleLine(true)
             setOnEditorActionListener { _, actionId, _ ->
@@ -122,76 +167,194 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val searchButton = Button(this).apply {
-            text = "Search"
-            setOnClickListener { startPlaceSearch() }
+        val searchField = TextInputLayout(this).apply {
+            hint = "駅・店・住所"
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            addView(searchInput)
         }
-        val searchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val searchButton = pillButton("探す") { startPlaceSearch() }
+        val surroundingMapButton = pillButton("周辺地図を送る") {
+            requestSurroundingMap()
+        }
+        // GPX import entry point (issue #106): system file picker.
+        // Files can also arrive through the VIEW / SEND intent
+        // filters in the manifest.
+        val gpxButton = pillButton("GPXファイルを開く") { openGpxFile() }
+        val settingsButton = pillButton("アプリ設定を開く", filled = false) {
+            openAppSettings()
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+            addView(TextView(this@MainActivity).apply {
+                text = "Maps to Instinct"
+                textSize = 28f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "目的地や地図を、Instinctへ送る"
+                textSize = 16f
+                setPadding(0, dp(4), 0, dp(16))
+            })
+            addView(entryCard("entry-status", null, null, null, status))
             addView(
-                searchInput,
-                LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                entryCard(
+                    "entry-place-search",
+                    android.R.drawable.ic_menu_search,
+                    "場所を探す",
+                    "駅・店・住所を検索して、現在地からのルートを時計へ送ります。",
+                    searchField,
+                    searchButton,
                 ),
             )
-            addView(searchButton)
+            addView(
+                entryCard(
+                    "entry-surrounding-map",
+                    android.R.drawable.ic_menu_mapmode,
+                    "周辺地図を送る",
+                    "目的地なしで、いまいる場所のまわりの地図を時計へ送ります。",
+                    surroundingMapButton,
+                ),
+            )
+            addView(
+                entryCard(
+                    "entry-gpx",
+                    android.R.drawable.ic_menu_directions,
+                    "GPXを追う",
+                    "GPXファイルのルートを、時計の地図で追います。",
+                    gpxButton,
+                ),
+            )
+            addView(
+                entryCard(
+                    "entry-settings",
+                    android.R.drawable.ic_menu_manage,
+                    "設定",
+                    "位置情報の許可など、アプリの設定を開きます。",
+                    settingsButton,
+                ),
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
+                    "(${BuildConfig.GIT_COMMIT})\n" +
+                    "Map data (c) OpenStreetMap contributors."
+                textSize = 12f
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
         }
-        // Surrounding-map entry point (issue #107): like the
-        // competitor's companion app, the map around the current
-        // location can be sent without sharing a destination.
-        val surroundingMapButton = Button(this).apply {
-            text = "Send surrounding map to watch"
-            setOnClickListener { requestSurroundingMap() }
-        }
-        // GPX import entry point (issue #106): minimal button
-        // next to the other entries; the entry redesign is a
-        // separate issue (#123). Files can also arrive through
-        // the VIEW / SEND intent filters in the manifest.
-        val gpxButton = Button(this).apply {
-            text = "Open GPX file"
-            setOnClickListener { openGpxFile() }
-        }
-        fun entryParams() = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            setMargins(
-                BASE_PADDING_PX, BASE_PADDING_PX,
-                BASE_PADDING_PX, BASE_PADDING_PX,
+        return ScrollView(this).apply {
+            isFillViewport = true
+            addView(
+                content,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
             )
         }
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            // targetSdk 35 enforces edge-to-edge on Android 15+: the content
-            // view is laid out from the top of the screen, behind the status
-            // bar and the framework ActionBar. Without insets padding the
-            // status text is drawn underneath the opaque action bar and the
-            // screen looks blank (seen on a real Pixel 9a, issue #17).
-            setOnApplyWindowInsetsListener { view, insets ->
-                val (insetTop, insetBottom) = systemBarInsets(insets)
-                view.setPadding(
-                    0,
-                    edgeToEdgePaddingPx(
-                        0,
-                        insetTop,
-                        actionBarHeightPx(),
-                        Build.VERSION.SDK_INT,
-                    ),
-                    0,
-                    edgeToEdgePaddingPx(0, insetBottom, 0, Build.VERSION.SDK_INT),
-                )
-                insets
-            }
-            addView(status)
-            addView(searchRow, entryParams())
-            addView(surroundingMapButton, entryParams())
-            addView(gpxButton, entryParams())
-        }
-        setContentView(layout)
-        if (savedInstanceState == null) {
-            handleIntent(intent)
+    }
+
+    /** Idle prompt shown in the status card on the entry screen. */
+    private fun entryPrompt(): String =
+        "Googleマップから目的地を共有するか、下のカードから始めてください。"
+
+    /** Large pill-shaped Material 3 button, full card width. */
+    private fun pillButton(
+        label: String,
+        filled: Boolean = true,
+        onClick: () -> Unit,
+    ): MaterialButton = MaterialButton(
+        this,
+        null,
+        if (filled) {
+            com.google.android.material.R.attr.materialButtonStyle
         } else {
-            restoreShareState(savedInstanceState)
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        },
+    ).apply {
+        text = label
+        textSize = 16f
+        minHeight = dp(56)
+        cornerRadius = dp(28)
+        insetTop = 0
+        insetBottom = 0
+        setOnClickListener { onClick() }
+    }
+
+    /**
+     * One entry card: optional icon + headline, a short Japanese
+     * description, then the card's controls stacked full width.
+     */
+    private fun entryCard(
+        tag: String,
+        iconRes: Int?,
+        title: String?,
+        description: String?,
+        vararg controls: View,
+    ): MaterialCardView {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            if (title != null) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (iconRes != null) {
+                        addView(ImageView(this@MainActivity).apply {
+                            setImageResource(iconRes)
+                            imageTintList = ColorStateList.valueOf(
+                                MaterialColors.getColor(
+                                    this@MainActivity,
+                                    com.google.android.material.R.attr.colorPrimary,
+                                    0,
+                                ),
+                            )
+                            contentDescription = null
+                        }, LinearLayout.LayoutParams(dp(28), dp(28)))
+                    }
+                    addView(TextView(this@MainActivity).apply {
+                        text = title
+                        textSize = 20f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setPadding(dp(12), 0, 0, 0)
+                    })
+                })
+            }
+            if (description != null) {
+                addView(TextView(this@MainActivity).apply {
+                    text = description
+                    textSize = 14f
+                    setPadding(0, dp(8), 0, dp(16))
+                })
+            }
+            controls.forEachIndexed { index, control ->
+                addView(
+                    control,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        if (index > 0) topMargin = dp(12)
+                    },
+                )
+            }
+        }
+        return MaterialCardView(this).apply {
+            this.tag = tag
+            radius = dp(24).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            strokeColor = MaterialColors.getColor(
+                this@MainActivity,
+                com.google.android.material.R.attr.colorOutlineVariant,
+                0,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(16) }
+            addView(inner)
         }
     }
 
@@ -227,8 +390,7 @@ class MainActivity : Activity() {
             pickerShared != null -> showActivityPicker(pickerShared)
             pendingSharedText != null -> status.text =
                 "Location permission is needed to route from your current location."
-            else -> status.text =
-                "Share a destination from Google Maps to this app."
+            else -> status.text = entryPrompt()
         }
     }
 
@@ -242,15 +404,6 @@ class MainActivity : Activity() {
         } else {
             @Suppress("DEPRECATION")
             insets.systemWindowInsetTop to insets.systemWindowInsetBottom
-        }
-    }
-
-    private fun actionBarHeightPx(): Int {
-        val value = TypedValue()
-        return if (theme.resolveAttribute(android.R.attr.actionBarSize, value, true)) {
-            TypedValue.complexToDimensionPixelSize(value.data, resources.displayMetrics)
-        } else {
-            (56 * resources.displayMetrics.density).toInt()
         }
     }
 
@@ -299,12 +452,7 @@ class MainActivity : Activity() {
                 mockInjection = null
             }
             pendingSharedText = null
-            status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
-                "(${BuildConfig.GIT_COMMIT})\n" +
-                "Share a destination from Google Maps to this app, " +
-                "search a place below, send the surrounding map, " +
-                "or open a GPX file.\n" +
-                "Map data (c) OpenStreetMap contributors."
+            status.text = entryPrompt()
             return
         }
         handleSharedText(shared)
@@ -476,7 +624,7 @@ class MainActivity : Activity() {
     private fun showApproximateLocationDialog() {
         status.text =
             "Approximate location only; precise location is needed for the route origin."
-        permissionDialog = AlertDialog.Builder(this)
+        permissionDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Precise location needed")
             .setMessage(
                 "Only approximate location is allowed. That can place the " +
@@ -495,7 +643,7 @@ class MainActivity : Activity() {
     private fun showLocationDeniedDialog() {
         status.text =
             "Location permission denied; cannot compute a route from your current location."
-        permissionDialog = AlertDialog.Builder(this)
+        permissionDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Location permission denied")
             .setMessage(
                 "No route was computed. The shared destination is kept; " +
@@ -599,7 +747,7 @@ class MainActivity : Activity() {
         from: GeoPoint?,
     ) {
         status.text = "Choose the destination place."
-        searchDialog = AlertDialog.Builder(this)
+        searchDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Search results")
             .setItems(
                 candidates.map {
@@ -625,7 +773,7 @@ class MainActivity : Activity() {
         from: GeoPoint?,
     ) {
         status.text = "Confirm the destination place."
-        searchDialog = AlertDialog.Builder(this)
+        searchDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Send route to this place?")
             .setMessage(candidate.confirmationText(from))
             .setPositiveButton("Use this place") { _, _ ->
@@ -741,7 +889,7 @@ class MainActivity : Activity() {
     private fun showGpxModeDialog(route: GpxRoute) {
         status.text = GpxParser.summary(route) +
             "\nChoose how to send it to the watch."
-        gpxModeDialog = AlertDialog.Builder(this)
+        gpxModeDialog = MaterialAlertDialogBuilder(this)
             .setTitle("Send GPX route")
             .setItems(
                 arrayOf(
@@ -803,7 +951,7 @@ class MainActivity : Activity() {
         if (pickerGpxRoute == null) {
             status.text = "Choose the activity to record on the watch."
         }
-        activityPicker = AlertDialog.Builder(this)
+        activityPicker = MaterialAlertDialogBuilder(this)
             .setTitle("Record activity")
             .setSingleChoiceItems(
                 order.map { it.label as CharSequence }.toTypedArray(),
@@ -1689,7 +1837,6 @@ class MainActivity : Activity() {
         private const val GARMIN_CONNECT_PACKAGE =
             "com.garmin.android.apps.connectmobile"
         private const val GPX_MIME_TYPE = "application/gpx+xml"
-        private const val BASE_PADDING_PX = 48
 
         /**
          * Top/bottom padding for the status text. On Android 15+ (API 35,

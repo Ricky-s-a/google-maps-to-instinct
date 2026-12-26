@@ -59,7 +59,7 @@ class MainActivityInstrumentedTest {
             // The status text also carries the app name/version, but
             // that string matches the ActionBar title too, so assert
             // on the share prompt line only.
-            onView(withText(containsString("Share a destination from Google Maps")))
+            onView(withText(containsString("Googleマップから目的地を共有")))
                 .check(matches(isDisplayed()))
         }
     }
