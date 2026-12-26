@@ -6,6 +6,10 @@
 
 ## 実行時構成
 
+![実行時構成図](architecture-runtime.svg)
+
+<details><summary>Mermaidソース</summary>
+
 ```mermaid
 flowchart LR
     subgraph Phone["Pixel（Android）"]
@@ -33,6 +37,8 @@ flowchart LR
     WAPP -->|"FIT記録"| GCM
 ```
 
+</details>
+
 要点:
 
 - サーバーを持たない。計算はスマホ、表示と記録は時計、外部依存は
@@ -44,6 +50,10 @@ flowchart LR
 - 経路と道路は時計のメモリ上だけにあり、アプリ再起動で消える（#70）。
 
 ## 開発・CI構成
+
+![開発・CI構成図](architecture-dev.svg)
+
+<details><summary>Mermaidソース</summary>
 
 ```mermaid
 flowchart LR
@@ -65,6 +75,8 @@ flowchart LR
     PC -->|"APIキー入りAPK"| PHONE
     PC -->|"deploy-route.sh<br/>SHA-256照合"| WATCH
 ```
+
+</details>
 
 - CI は Android と protocol・スクリプトだけを検証する。Monkey C は
   SDK・デバイス定義・署名鍵がローカル前提のため CI でコンパイル
