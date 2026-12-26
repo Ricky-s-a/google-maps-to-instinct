@@ -16,9 +16,9 @@ import Toybox.Test;
 (:test)
 function testRouteStoreChunkRoundTrip(
         logger as Test.Logger) as Boolean {
-    // 2000 ints span five 400-int chunks.
-    var stream = new Array<Number>[2000];
-    for (var i = 0; i < 2000; i += 1) {
+    // 500 ints span five 100-int chunks.
+    var stream = new Array<Number>[500];
+    for (var i = 0; i < 500; i += 1) {
         stream[i] = i * 3 - 1000;
     }
     var chunks = [
@@ -28,21 +28,21 @@ function testRouteStoreChunkRoundTrip(
         RouteStore.splitChunk(stream, 3),
         RouteStore.splitChunk(stream, 4)
     ];
-    var joined = RouteStore.joinChunks(chunks, 2000);
-    var ok = RouteStore.chunkCountFor(2000) == 5
-        && RouteStore.chunkCountFor(400) == 1
-        && RouteStore.chunkCountFor(401) == 2
-        && chunks[0].size() == 400
-        && chunks[4].size() == 400
+    var joined = RouteStore.joinChunks(chunks, 500);
+    var ok = RouteStore.chunkCountFor(500) == 5
+        && RouteStore.chunkCountFor(100) == 1
+        && RouteStore.chunkCountFor(101) == 2
+        && chunks[0].size() == 100
+        && chunks[4].size() == 100
         && joined != null
         && (joined as Array<Number>)[0] == -1000
-        && (joined as Array<Number>)[1999] == 4997
+        && (joined as Array<Number>)[499] == 497
         && RouteStore.checksum(joined as Array<Number>)
             == RouteStore.checksum(stream)
         // A short or missing chunk never reassembles.
-        && RouteStore.joinChunks(chunks, 2001) == null
+        && RouteStore.joinChunks(chunks, 501) == null
         && RouteStore.joinChunks(
-               [chunks[0], chunks[1]], 2000) == null;
+               [chunks[0], chunks[1]], 500) == null;
     // One flipped int changes the checksum.
     var corrupt = RouteStore.splitChunk(stream, 0);
     corrupt[0] = corrupt[0] + 1;
@@ -55,7 +55,7 @@ function testRouteStoreChunkRoundTrip(
 (:test)
 function testRouteStoreMetaValidation(
         logger as Test.Logger) as Boolean {
-    var meta = [1, 1, 2000, 5, 3, 1, 1700000000, 1,
+    var meta = [1, 1, 500, 5, 3, 1, 1700000000, 1,
                 1699999900, 42, 12345];
     var decoded = RouteStore.decodeMeta(meta);
     var ok = decoded != null
@@ -66,13 +66,13 @@ function testRouteStoreMetaValidation(
         && RouteStore.decodeMeta("route") == null
         && RouteStore.decodeMeta([1, 0, 6]) == null;
     // Each field is range-checked whole.
-    var bad = [1, 0, 2000, 5, 3, 1, 1700000000, 0, 0, 0, 1];
+    var bad = [1, 0, 500, 5, 3, 1, 1700000000, 0, 0, 0, 1];
     bad[0] = 2;
     ok = ok && RouteStore.decodeMeta(bad) == null;
-    bad = [1, 0, 2000, 5, 3, 1, 1700000000, 0, 0, 0, 1];
+    bad = [1, 0, 500, 5, 3, 1, 1700000000, 0, 0, 0, 1];
     bad[3] = 2;
     ok = ok && RouteStore.decodeMeta(bad) == null;
-    bad = [1, 0, 2000, 5, 3, 1, 1700000000, 0, 0, 0, 1];
+    bad = [1, 0, 500, 5, 3, 1, 1700000000, 0, 0, 0, 1];
     bad[5] = 99;
     ok = ok && RouteStore.decodeMeta(bad) == null;
     logger.debug("route store meta ok = " + ok);
