@@ -134,4 +134,37 @@ class RoutePayloadTest {
         assertNull(RoutePayload.parseAck(listOf(0, 42, 3, 4, 0)))
         assertNull(RoutePayload.parseAck(listOf("hello")))
     }
+
+    @Test
+    fun encodesSurroundingMapWithoutRoute() {
+        val roads = listOf(
+            RoadWay(
+                "path",
+                listOf(GeoPoint(35.7625, 139.8690), GeoPoint(35.7660, 139.8693)),
+            ),
+        )
+        val encoded = RoutePayload.encodeSurroundingMap(
+            origin, roads, radiusMeters = 400, transferId = 9,
+        )
+        assertEquals(0, encoded.routePointCount)
+        assertEquals(ActivityType.NONE, encoded.activityType)
+        assertEquals(0, encoded.chunks[0][5])
+        val stream = encoded.chunks[0].drop(6)
+        // routePoints=0, roads=1, roadPoints=2, radius=400, origin.
+        assertEquals(listOf(0, 1, 2, 400, 35_763_800, 139_869_800),
+            stream.take(6))
+        assertEquals(encoded.totalInts, stream.size)
+    }
+
+    @Test
+    fun encodesEmptySurroundingMapToClearStaleMap() {
+        val encoded = RoutePayload.encodeSurroundingMap(
+            origin, emptyList(), radiusMeters = 400, transferId = 10,
+        )
+        assertEquals(6, encoded.totalInts)
+        assertEquals(1, encoded.chunks.size)
+        assertEquals(listOf(0, 0, 0, 400),
+            encoded.chunks[0].drop(6).take(4))
+    }
+
 }

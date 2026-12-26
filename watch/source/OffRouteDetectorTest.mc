@@ -98,6 +98,9 @@ function testRouteViewOffRoutePipeline(logger as Test.Logger)
     // and returning to the start clears it. The vibration call
     // runs against the simulator, as in the turn-alert test.
     var view = new RouteView();
+    // No sample route at startup since issue #107; load the
+    // fixture explicitly.
+    view.setRouteData(RouteData.sample());
     view.onGpsMeters(0.0, -100.0, 0);
     var early = view.isOffRoute();
     view.onGpsMeters(0.0, -100.0, 11000);

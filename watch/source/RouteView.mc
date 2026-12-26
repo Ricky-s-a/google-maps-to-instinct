@@ -11,13 +11,23 @@ import Toybox.WatchUi;
 // Draws the route polyline over a thin road underlay, with flag
 // markers at the start (hollow) and goal (filled), plus the
 // current GPS position and heading. Zoom levels are meters across
-// the screen width. Until the first route arrives from the Android
-// companion app (issue #3), a built-in sample route is shown. The
-// top-right circular subdisplay shows the distance to the next
-// turn (with a direction arrow) and the remaining distance to
-// the destination, marked with a flag (issues #10, #19).
+// the screen width. Until the first payload arrives from the
+// Android companion app, a "no route" prompt is shown instead of
+// a sample route (issue #107). A route-less payload is a
+// surrounding map: roads around the phone's location, no route
+// line, no flags, and the subdisplay shows MAP plus the map age
+// (or OUT when the position has left the fetched area) instead
+// of turn/remaining distances. With a route, the top-right
+// circular subdisplay shows the distance to the next turn (with
+// a direction arrow) and the remaining distance to the
+// destination, marked with a flag (issues #10, #19).
 class RouteView extends WatchUi.View {
     private var _data as RouteData;
+    // False until the first payload (route or surrounding map)
+    // arrives; _data is RouteData.empty() with a meaningless
+    // origin until then (issue #107).
+    private var _hasData as Boolean = false;
+    private var _dataReceivedAtMs as Number = 0;
     private var _zoomLevels as Array<Float> = zoomLevels();
     private var _zoomIndex as Number = 1;
     private var _position as Position.Location?;
@@ -69,8 +79,45 @@ class RouteView extends WatchUi.View {
 
     function initialize() {
         View.initialize();
-        _data = RouteData.sample();
+        _data = RouteData.empty();
         _turnDetector = new TurnDetector(_data);
+    }
+
+    function hasData() as Boolean {
+        return _hasData;
+    }
+
+    function hasRoute() as Boolean {
+        return _hasData && _data.hasRoute();
+    }
+
+    // Surrounding-map status for the banner/subdisplay
+    // (issue #107): 0 = fresh and covering the position,
+    // 1 = position outside the fetched radius, 2 = map older
+    // than OLD_MAP_MS, 3 = no data yet. Route mode is always 0.
+    // A stale or out-of-coverage map is never presented as the
+    // current surroundings without this marker.
+    static function mapStatus(hasData as Boolean,
+                              hasRoute as Boolean,
+                              gpsDistanceFromOriginMeters as Float?,
+                              mapRadiusMeters as Number,
+                              ageMs as Number) as Number {
+        if (!hasData) {
+            return 3;
+        }
+        if (hasRoute) {
+            return 0;
+        }
+        if (gpsDistanceFromOriginMeters != null
+                && mapRadiusMeters > 0
+                && (gpsDistanceFromOriginMeters as Float)
+                    > mapRadiusMeters.toFloat()) {
+            return 1;
+        }
+        if (ageMs > 900000) {
+            return 2;
+        }
+        return 0;
     }
 
     // Replaces the displayed route with one received from the phone.
@@ -83,15 +130,23 @@ class RouteView extends WatchUi.View {
         exitPanMode();
         _menuOpen = false;
         _data = data;
+        _hasData = true;
+        _dataReceivedAtMs = System.getTimer();
         _turnDetector = new TurnDetector(data);
         // The old route's excursion state and last position are
         // meaningless in the new route's coordinates.
         _offRoute.reset();
         _lastGpsMeters = null;
-        System.println("Route received: " + data.routePointCount
-                       + " points, " + data.distanceMeters + " m, "
-                       + data.roadCount + " roads, activity code "
-                       + data.activityCode);
+        if (data.hasRoute()) {
+            System.println("Route received: " + data.routePointCount
+                           + " points, " + data.distanceMeters + " m, "
+                           + data.roadCount + " roads, activity code "
+                           + data.activityCode);
+        } else {
+            System.println("Surrounding map received: "
+                           + data.roadCount + " roads, radius "
+                           + data.mapRadiusMeters() + " m");
+        }
         if (!_recorder.startForRoute(data.activityCode)
                 && _recorder.isActive() && data.activityCode != 0) {
             System.println("Recording already active; keeping "
@@ -423,7 +478,7 @@ class RouteView extends WatchUi.View {
         } else if (source == 2) {
             applyHeading(_compassHeading as Float, 0.4, 0.035);
         }
-        if (_position != null) {
+        if (_position != null && _hasData) {
             var gps = gpsMeters();
             onGpsMeters(gps[0], gps[1], nowMs);
         }
@@ -440,6 +495,12 @@ class RouteView extends WatchUi.View {
     function onGpsMeters(xMeters as Float, yMeters as Float,
                          nowMs as Number) as Void {
         _lastGpsMeters = [xMeters, yMeters];
+        if (!_data.hasRoute()) {
+            // Surrounding map: no turns to alert and no route
+            // to be off (issue #107).
+            WatchUi.requestUpdate();
+            return;
+        }
         var direction = _turnDetector.checkPosition(xMeters, yMeters);
         if (direction != 0) {
             vibrateForTurn(direction);
@@ -737,8 +798,14 @@ class RouteView extends WatchUi.View {
             var dyMeters = gpsY - _data.centerY;
             var distanceMeters = Math.sqrt(dxMeters * dxMeters
                                            + dyMeters * dyMeters);
-            if (distanceMeters <= _zoomLevels[_zoomIndex] * 2.0
-                    + _data.radiusMeters) {
+            if (!_data.hasRoute()
+                    || distanceMeters <= _zoomLevels[_zoomIndex] * 2.0
+                        + _data.radiusMeters) {
+                // Surrounding map stays centered on the current
+                // position even outside the fetched area; the
+                // OUT OF MAP marker says the roads no longer
+                // cover here instead of silently re-centering
+                // on the stale map (issue #107).
                 centerX = gpsX;
                 centerY = gpsY;
             }
@@ -800,7 +867,9 @@ class RouteView extends WatchUi.View {
             roadOffset += length * 2;
         }
 
-        // Route line
+        // Route line and flags, only when a route is loaded;
+        // a surrounding map is roads only (issue #107).
+        if (_data.hasRoute()) {
         dc.setPenWidth(3);
         var routePrevDx = _data.routeX(0) - centerX;
         var routePrevDy = _data.routeY(0) - centerY;
@@ -853,6 +922,7 @@ class RouteView extends WatchUi.View {
                       halfWidth + (destOffset[0] / metersPerPixel).toNumber(),
                       halfHeight + (destOffset[1] / metersPerPixel).toNumber(),
                       true, width);
+        }
 
         // Current position + heading arrow, drawn only when it falls
         // inside the visible area (it is off screen when the view is
@@ -875,8 +945,35 @@ class RouteView extends WatchUi.View {
                     dc.setPenWidth(1);
                 }
             }
-        } else {
+        } else if (_hasData) {
             dc.drawText(width / 2, 8, Graphics.FONT_XTINY, "GPS...", Graphics.TEXT_JUSTIFY_CENTER);
+        }
+
+        if (!_hasData) {
+            dc.drawText(width / 2, halfHeight - 24, Graphics.FONT_SMALL,
+                        "NO ROUTE", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(width / 2, halfHeight + 4, Graphics.FONT_XTINY,
+                        "Send route or map", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(width / 2, halfHeight + 28, Graphics.FONT_XTINY,
+                        "from phone", Graphics.TEXT_JUSTIFY_CENTER);
+        } else if (!_data.hasRoute()) {
+            var gpsDistance = null;
+            if (hasGps) {
+                gpsDistance = Math.sqrt(gpsX * gpsX + gpsY * gpsY)
+                    .toFloat();
+            }
+            var status = mapStatus(
+                true, false, gpsDistance, _data.mapRadiusMeters(),
+                System.getTimer() - _dataReceivedAtMs);
+            if (status == 1 || status == 2) {
+                dc.drawText(width / 2, 8, Graphics.FONT_XTINY,
+                            status == 1 ? "OUT OF MAP" : "OLD MAP",
+                            Graphics.TEXT_JUSTIFY_CENTER);
+            }
+            // OSM attribution for the road linework (issue #71
+            // tracks the full attribution design).
+            dc.drawText(8, height - 52, Graphics.FONT_XTINY, "(c)OSM",
+                        Graphics.TEXT_JUSTIFY_LEFT);
         }
 
         // Zoom scale and mode labels, inside the safe area
@@ -940,7 +1037,7 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
-        if (_offRoute.isOffRoute()) {
+        if (_data.hasRoute() && _offRoute.isOffRoute()) {
             drawOffRouteBanner(dc, width, height);
         }
 
@@ -1063,6 +1160,40 @@ class RouteView extends WatchUi.View {
         dc.fillCircle(centerX, centerY, radius);
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
         dc.drawCircle(centerX, centerY, radius);
+
+        if (!_data.hasRoute()) {
+            // Surrounding map / no data (issue #107): no turn
+            // arrow, no remaining distance. MAP over the map
+            // age in minutes, OUT when the position has left
+            // the fetched area, -- before the first payload.
+            dc.drawText(centerX, centerY - 18, Graphics.FONT_TINY,
+                        "MAP", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawLine(centerX - 18, centerY + 4,
+                        centerX + 18, centerY + 4);
+            var mapText = "--";
+            if (_hasData) {
+                var gpsDistance = null;
+                if (_lastGpsMeters != null) {
+                    var gps = _lastGpsMeters as Array<Float>;
+                    gpsDistance = Math.sqrt(
+                        gps[0] * gps[0] + gps[1] * gps[1]).toFloat();
+                }
+                var status = mapStatus(
+                    true, false, gpsDistance,
+                    _data.mapRadiusMeters(),
+                    System.getTimer() - _dataReceivedAtMs);
+                if (status == 1) {
+                    mapText = "OUT";
+                } else {
+                    var ageMinutes = (System.getTimer()
+                        - _dataReceivedAtMs) / 60000;
+                    mapText = ageMinutes.toString() + "m";
+                }
+            }
+            dc.drawText(centerX, centerY + 4, Graphics.FONT_XTINY,
+                        mapText, Graphics.TEXT_JUSTIFY_CENTER);
+            return;
+        }
 
         var nextTurnText = "--";
         var remainingText = "--";
