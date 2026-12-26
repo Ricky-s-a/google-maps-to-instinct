@@ -1,3 +1,9 @@
 <drawables>
     <bitmap id="LauncherIcon" filename="launcher_icon.png"/>
+    <!-- Full-screen dark background for Personality prompt-style
+         pages (issue #96 exit confirmation). -->
+    <drawable-list id="DarkBackground">
+        <shape type="rectangle" x="0" y="0" personality="system_size__screen
+                                                        system_color_dark__background" />
+    </drawable-list>
 </drawables>

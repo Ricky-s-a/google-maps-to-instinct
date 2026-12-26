@@ -56,12 +56,9 @@ class RouteView extends WatchUi.View {
     private var _menuOpen as Boolean = false;
     private var _menuIndex as Number = 0;
     private var _confirmIndex as Number = 0;
-    // Exit confirmation while no recording is active: Back opens
-    // it instead of exiting at once, so a stray Back/SET press
-    // cannot drop the user out of the route display. Cancel is
-    // the default selection (see exitConfirmDefaultIndex).
-    private var _exitConfirmOpen as Boolean = false;
-    private var _exitIndex as Number = 1;
+    // Exit confirmation while no recording is active is the
+    // ExitConfirmView page pushed by RouteDelegate (issue
+    // #96); it is not part of this view's overlay.
 
     function initialize() {
         View.initialize();
@@ -78,7 +75,6 @@ class RouteView extends WatchUi.View {
     function setRouteData(data as RouteData) as Void {
         exitPanMode();
         _menuOpen = false;
-        _exitConfirmOpen = false;
         _data = data;
         _turnDetector = new TurnDetector(data);
         System.println("Route received: " + data.routePointCount
@@ -103,16 +99,16 @@ class RouteView extends WatchUi.View {
     }
 
     function isOverlayOpen() as Boolean {
-        return _menuOpen || _recorder.isConfirming()
-            || _exitConfirmOpen;
+        return _menuOpen || _recorder.isConfirming();
     }
 
-    function isExitConfirmOpen() as Boolean {
-        return _exitConfirmOpen;
-    }
-
-    function exitConfirmIndex() as Number {
-        return _exitIndex;
+    // Back while idle (no menu, no finish confirmation, no
+    // recording) opens the exit confirmation instead of
+    // exiting at once. RouteDelegate pushes ExitConfirmView
+    // when this is true.
+    function shouldOpenExitConfirmation() as Boolean {
+        return !_menuOpen && !_recorder.isConfirming()
+            && !_recorder.isActive();
     }
 
     // Menu items for a recorder state (ActivityRecorder STATE_*:
@@ -157,18 +153,6 @@ class RouteView extends WatchUi.View {
         return ["Retry Save", "Discard", "Cancel"];
     }
 
-    // Exit confirmation shown by Back while no recording is
-    // active. The default selection is Cancel, so pressing
-    // Enter (SET) right after a stray Back stays in the app;
-    // leaving takes a deliberate move to Exit first.
-    static function exitConfirmItems() as Array<String> {
-        return ["Exit", "Cancel"];
-    }
-
-    static function exitConfirmDefaultIndex() as Number {
-        return 1;
-    }
-
     // Recording indicator layout: [boxX, boxY, boxWidth,
     // boxHeight, circleX, circleY, textX, textY]. Top-left,
     // below the north badge (center 38,38, radius 13), clear of
@@ -205,18 +189,13 @@ class RouteView extends WatchUi.View {
         WatchUi.requestUpdate();
     }
 
-    // Back button outside pan mode. Always handled, so a stray
-    // press never exits at once: it closes the menu, cancels
-    // the finish or exit confirmation, opens the finish
-    // confirmation while a recording is active, or opens the
-    // exit confirmation (default Cancel) while idle. Leaving
-    // the app takes selecting Exit in that confirmation.
+    // Back button outside pan mode, while an overlay is open
+    // or a recording is active: closes the menu, cancels the
+    // finish confirmation, or opens the finish confirmation.
+    // While idle RouteDelegate pushes the exit confirmation
+    // page instead (shouldOpenExitConfirmation), so this
+    // returns false then and never exits at once.
     function onBackButton() as Boolean {
-        if (_exitConfirmOpen) {
-            _exitConfirmOpen = false;
-            WatchUi.requestUpdate();
-            return true;
-        }
         if (_menuOpen) {
             _menuOpen = false;
             WatchUi.requestUpdate();
@@ -233,10 +212,7 @@ class RouteView extends WatchUi.View {
             WatchUi.requestUpdate();
             return true;
         }
-        _exitIndex = exitConfirmDefaultIndex();
-        _exitConfirmOpen = true;
-        WatchUi.requestUpdate();
-        return true;
+        return false;
     }
 
     // Up/Down while the overlay is open: move the selection,
@@ -245,9 +221,6 @@ class RouteView extends WatchUi.View {
         if (_recorder.isConfirming()) {
             var count = confirmItems().size();
             _confirmIndex = (_confirmIndex + delta + count) % count;
-        } else if (_exitConfirmOpen) {
-            var exitCount = exitConfirmItems().size();
-            _exitIndex = (_exitIndex + delta + exitCount) % exitCount;
         } else if (_menuOpen) {
             var items = menuItems(_recorder.state());
             if (items.size() == 0) {
@@ -270,17 +243,6 @@ class RouteView extends WatchUi.View {
                 _recorder.confirmDiscard();
             } else {
                 _recorder.cancelFinish();
-            }
-            WatchUi.requestUpdate();
-            return;
-        }
-        if (_exitConfirmOpen) {
-            _exitConfirmOpen = false;
-            if (_exitIndex == 0) {
-                // No recording is active here (Back opens the
-                // finish confirmation instead while one is), so
-                // exiting cannot strand a FIT session.
-                System.exit();
             }
             WatchUi.requestUpdate();
             return;
@@ -910,7 +872,7 @@ class RouteView extends WatchUi.View {
         }
     }
 
-    // Recording menu / finish / exit confirmation overlay
+    // Recording menu / finish confirmation overlay
     // (issue #23).
     // Up/Down move, Enter selects, Back closes/cancels (see
     // RouteDelegate). Drawn last so it covers the map and part
@@ -932,27 +894,21 @@ class RouteView extends WatchUi.View {
         var confirming = _recorder.isConfirming();
         var elapsed = ActivityRecorder.formatElapsed(
             _recorder.elapsedMs());
-        var title = _exitConfirmOpen
-            ? "Exit?"
-            : (confirming
-                ? (_recorder.lastFinishFailed()
-                    ? "Save failed"
-                    : "Finish? " + elapsed)
-                : (_recorder.isRecording() ? "REC " : "PAUSE ")
-                    + elapsed);
+        var title = confirming
+            ? (_recorder.lastFinishFailed()
+                ? "Save failed"
+                : "Finish? " + elapsed)
+            : (_recorder.isRecording() ? "REC " : "PAUSE ")
+                + elapsed;
         dc.drawText(width / 2, layout[4], Graphics.FONT_XTINY, title,
                     Graphics.TEXT_JUSTIFY_CENTER);
 
-        var items = _exitConfirmOpen
-            ? exitConfirmItems()
-            : (confirming
-                ? (_recorder.lastFinishFailed()
-                    ? confirmItemsAfterFailure()
-                    : confirmItems())
-                : menuItems(_recorder.state()));
-        var selected = _exitConfirmOpen
-            ? _exitIndex
-            : (confirming ? _confirmIndex : _menuIndex);
+        var items = confirming
+            ? (_recorder.lastFinishFailed()
+                ? confirmItemsAfterFailure()
+                : confirmItems())
+            : menuItems(_recorder.state());
+        var selected = confirming ? _confirmIndex : _menuIndex;
         for (var i = 0; i < items.size(); i += 1) {
             var itemY = layout[5] + i * layout[6];
             if (i == selected) {
