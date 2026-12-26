@@ -11,7 +11,7 @@ import Toybox.Time;
 // The route stream (up to 4800 ints, see RouteReceiver) is too
 // large for one Storage value: the SDK documents an 8 KB limit
 // per key/value (Core Topics: Persisting Data), so the stream
-// is split into 400-int chunks under separate keys. Two slots
+// is split into 100-int chunks under separate keys. Two slots
 // alternate: a save writes the chunks of the inactive slot
 // first and flips the meta value last, so an exit or a
 // StorageFullException mid-save leaves the previous route
@@ -68,13 +68,16 @@ class StoredRecording {
 }
 
 class RouteStore {
-    // Ints per Storage value. 400 ints stay well under the
-    // documented 8 KB per-value limit however the device
-    // serializes numbers, keep each setValue serialization
-    // allocation small, and 12 chunks cover the 4800-int
-    // receiver cap.
-    const CHUNK_INTS = 400;
-    const MAX_CHUNKS = 12;
+    // Ints per Storage value. 100 ints keep each setValue
+    // serialization allocation small: with a 400-int chunk
+    // the injected off-route scenario OOM-crashed in
+    // saveRoute on the ~94 KB heap (issue #155), because the
+    // slice copy plus Storage serialization landed on top of
+    // an already-full heap. 48 chunks cover the 4800-int
+    // receiver cap and stay well under the documented 8 KB
+    // per-value limit.
+    const CHUNK_INTS = 100;
+    const MAX_CHUNKS = 48;
 
     static function nowEpochSec() as Number {
         return Time.now().value();
@@ -93,14 +96,14 @@ class RouteStore {
     }
 
     static function chunkCountFor(totalInts as Number) as Number {
-        return (totalInts + 399) / 400;
+        return (totalInts + 99) / 100;
     }
 
     static function splitChunk(stream as Array<Number>,
                                chunkIndex as Number)
             as Array<Number> {
-        var from = chunkIndex * 400;
-        var to = from + 400;
+        var from = chunkIndex * 100;
+        var to = from + 100;
         if (to > stream.size()) {
             to = stream.size();
         }
@@ -120,8 +123,8 @@ class RouteStore {
         for (var c = 0; c < chunks.size(); c += 1) {
             var chunk = chunks[c];
             var expected = totalInts - offset;
-            if (expected > 400) {
-                expected = 400;
+            if (expected > 100) {
+                expected = 100;
             }
             if (chunk.size() != expected) {
                 return null;
@@ -265,7 +268,12 @@ class RouteStore {
                 return null;
             }
             var fields = meta as Array<Number>;
-            var chunks = new Array<Array<Number> >[fields[3]];
+            // Fill the stream chunk by chunk instead of holding
+            // every chunk plus a joined copy: on the ~94 KB
+            // heap that duplication is the same OOM risk as
+            // saveRoute had (issue #155).
+            var stream = new Array<Number>[fields[2]];
+            var offset = 0;
             for (var c = 0; c < fields[3]; c += 1) {
                 var value = Application.Storage.getValue(
                     RouteStore.chunkKey(fields[1], c));
@@ -273,23 +281,28 @@ class RouteStore {
                     return null;
                 }
                 var array = value as Array;
-                var chunk = new Array<Number>[array.size()];
+                var expected = fields[2] - offset;
+                if (expected > 100) {
+                    expected = 100;
+                }
+                if (array.size() != expected) {
+                    return null;
+                }
                 for (var i = 0; i < array.size(); i += 1) {
                     if (!(array[i] instanceof Number)) {
                         return null;
                     }
-                    chunk[i] = (array[i] as Number).toNumber();
+                    stream[offset + i] =
+                        (array[i] as Number).toNumber();
                 }
-                chunks[c] = chunk;
+                offset += array.size();
             }
-            var stream = RouteStore.joinChunks(chunks, fields[2]);
-            if (stream == null
-                    || RouteStore.checksum(
-                           stream as Array<Number>) != fields[10]) {
+            if (offset != fields[2]
+                    || RouteStore.checksum(stream) != fields[10]) {
                 return null;
             }
             var data = RouteData.fromStreamVersioned(
-                stream as Array<Number>, fields[4]);
+                stream, fields[4]);
             if (data == null) {
                 return null;
             }
@@ -308,7 +321,7 @@ class RouteStore {
         try {
             Application.Storage.deleteValue("routeMeta");
             for (var slot = 0; slot < 2; slot += 1) {
-                for (var c = 0; c < 12; c += 1) {
+                for (var c = 0; c < 48; c += 1) {
                     Application.Storage.deleteValue(
                         RouteStore.chunkKey(slot, c));
                 }
