@@ -237,3 +237,55 @@ function testRecoverPausedRecording(
     logger.debug("recover paused recording ok = " + ok);
     return ok;
 }
+
+(:test)
+function testStaleAndUnknownRoutesDoNotAutoRecord(
+        logger as Test.Logger) as Boolean {
+    // Issue #64: only a fresh sent time auto-starts. A
+    // route sent two hours ago and one with no sent time
+    // (old phone app) both display as OLD ROUTE, stay idle,
+    // and wait for the manual menu Start.
+    RouteStore.clearAll();
+    var now = RouteStore.nowEpochSec();
+    var ok = RouteView.shouldAutoStartRecording(1, now, now)
+        && RouteView.shouldAutoStartRecording(1, now - 1800, now)
+        && !RouteView.shouldAutoStartRecording(1, now - 1801, now)
+        && !RouteView.shouldAutoStartRecording(1, 0, now)
+        && !RouteView.shouldAutoStartRecording(0, now, now);
+
+    var stale = RouteData.sample();
+    stale.activityCode = 1;
+    stale.sentAtEpochSec = now - 7200;
+    stale.transferId = 51;
+    var staleView = new RouteView();
+    staleView.setRouteData(stale);
+    ok = ok && staleView.hasRoute()
+        && staleView.isStaleRoute()
+        && !staleView.isRecordingActive()
+        && staleView.pendingActivityCode() == 1;
+
+    var unknown = RouteData.sample();
+    unknown.activityCode = 1;
+    unknown.transferId = 52;
+    var unknownView = new RouteView();
+    unknownView.setRouteData(unknown);
+    ok = ok && unknownView.isStaleRoute()
+        && !unknownView.isRecordingActive()
+        && unknownView.pendingActivityCode() == 1;
+
+    // A late sent time proving the route fresh clears the
+    // banner and auto-starts; finish by discarding so the
+    // simulator session and snapshot do not leak.
+    unknownView.onSentAtReceived(52, RouteStore.nowEpochSec());
+    ok = ok && !unknownView.isStaleRoute()
+        && unknownView.isRecordingActive();
+    if (unknownView.isRecordingActive()) {
+        unknownView.onBackButton();
+        unknownView.overlayMove(1);
+        unknownView.overlaySelect();
+    }
+    ok = ok && !unknownView.isRecordingActive();
+    RouteStore.clearAll();
+    logger.debug("stale/unknown no auto-record ok = " + ok);
+    return ok;
+}

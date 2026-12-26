@@ -1163,6 +1163,57 @@ class GarminRouteSenderTest {
     }
 
     @Test
+    fun sentAtMessagePrecedesChunks() {
+        // Issue #64: the share time, bound to the transfer,
+        // is queued ahead of the chunks so the watch can
+        // refuse to auto-record a stale queued route.
+        val harness = SenderHarness(
+            wallClockEpochSec = 1_700_000_000L,
+        )
+        harness.send(pointCount = 10) // single chunk
+        harness.driveToFirstChunk()
+        val gateway = harness.gateway
+        assertEquals(2, gateway.sentMessages.size)
+        assertEquals(
+            listOf(5, 1, FIRST_TRANSFER_ID, 1_700_000_000),
+            gateway.sentMessages[0].message,
+        )
+        assertEquals(
+            listOf(3, FIRST_TRANSFER_ID, 0),
+            gateway.sentMessages[1].message.subList(0, 3),
+        )
+        harness.respondSend(1)
+        harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
+        assertTrue(
+            harness.results.last(),
+            harness.results.last().startsWith("Route sent to watch:"),
+        )
+    }
+
+    @Test
+    fun sentAtSendFailureDoesNotFailTransfer() {
+        val harness = SenderHarness(
+            wallClockEpochSec = 1_700_000_000L,
+        )
+        harness.configureGateway = { gateway ->
+            // First sendMessage (the sent time) throws; the
+            // route still arrives as unknown-age.
+            gateway.sendErrors +=
+                ConnectIqServiceUnavailableException("down")
+        }
+        harness.send(pointCount = 10)
+        harness.driveToFirstChunk()
+        val gateway = harness.gateway
+        assertEquals(2, gateway.sentMessages.size)
+        harness.respondSend(1)
+        harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
+        assertTrue(
+            harness.results.last(),
+            harness.results.last().startsWith("Route sent to watch:"),
+        )
+    }
+
+    @Test
     fun surroundingMapSendsNoRerouteKey() {
         val harness = SenderHarness(
             rerouteApiKey = "DUMMY-REROUTE-KEY-0123456789",
@@ -1440,6 +1491,10 @@ private class FakeConnectIqGateway : ConnectIqGateway {
  */
 private class SenderHarness(
     rerouteApiKey: String = "",
+    // 0 encodes to no sent-time message, keeping the older
+    // tests' message sequences unchanged; issue #64 tests
+    // pass a fixed epoch.
+    wallClockEpochSec: Long = 0L,
 ) {
 
     val time = FakeTime(START_MS)
@@ -1461,6 +1516,7 @@ private class SenderHarness(
             clock = { time.nowMs },
             transferIdProvider = { nextTransferId++ },
             rerouteApiKey = rerouteApiKey,
+            wallClockEpochSec = { wallClockEpochSec },
         ),
     )
 

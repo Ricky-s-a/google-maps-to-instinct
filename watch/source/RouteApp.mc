@@ -26,6 +26,8 @@ class RouteApp extends Application.AppBase {
         _receiver = new RouteReceiver(method(:sendAck),
                                       method(:onRouteReceived),
                                       method(:onRerouteKey));
+        _receiver.setSentAtMethod(
+            _view.method(:onSentAtReceived));
         _courseImporter = new CourseImporter(method(:onCourseStatus));
         _view.setCourseStartMethod(method(:onCourseStart));
         _view.restorePersistedState();
@@ -67,6 +69,7 @@ class RouteApp extends Application.AppBase {
     function onRouteReceived(data as RouteData) as Void {
         _view.setRouteData(data);
     }
+
 
     // Dedicated auto-reroute API key provisioned by the phone
     // for the current route, or an empty string to clear it

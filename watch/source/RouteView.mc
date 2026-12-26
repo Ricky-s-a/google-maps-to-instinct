@@ -170,9 +170,9 @@ class RouteView extends WatchUi.View {
 
     // Route freshness (issues #70, #64): 0 fresh, 1 stale,
     // 2 unknown basis. A route counts as fresh for 30
-    // minutes from when the phone sent it (or, until the
-    // phone sends that time, from when the watch received
-    // it): long enough to share a route and get ready, short
+    // minutes from when the phone sent it (issue #64; a
+    // restored route without a sent time uses its receive
+    // time): long enough to share a route and get ready, short
     // enough that a route queued in the mailbox overnight or
     // restored the next day is visibly old and never
     // auto-starts a recording. A basis more than 5 minutes
@@ -191,6 +191,21 @@ class RouteView extends WatchUi.View {
             return 1;
         }
         return 0;
+    }
+
+    // Whether a live route arrival may auto-start its
+    // recording (issue #64): only a fresh sent time counts.
+    // Stale (queued too long, or a clock offset too large to
+    // trust) and unknown (old phone app, lost sent-time
+    // message) both wait for the manual menu Start, so
+    // opening the app never silently begins recording an
+    // old route.
+    static function shouldAutoStartRecording(
+            activityCode as Number,
+            sentAtEpochSec as Number,
+            nowEpochSec as Number) as Boolean {
+        return activityCode != 0
+            && routeFreshness(sentAtEpochSec, nowEpochSec) == 0;
     }
 
     function isStaleRoute() as Boolean {
@@ -238,11 +253,45 @@ class RouteView extends WatchUi.View {
                            + data.mapRadiusMeters() + " m");
         }
         persistRoute();
-        if (!_recorder.startForRoute(data.activityCode)
+        if (data.hasRoute() && data.activityCode != 0
+                && !shouldAutoStartRecording(
+                       data.activityCode, data.sentAtEpochSec,
+                       nowEpochSec)) {
+            // Old or unknown-age route (issue #64): show it
+            // with the OLD ROUTE banner and wait for the
+            // manual menu Start instead of recording.
+        } else if (!_recorder.startForRoute(data.activityCode)
                 && _recorder.isActive() && data.activityCode != 0) {
             System.println("Recording already active; keeping "
                            + ActivityRecorder.labelForCode(
                                _recorder.code()));
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Sent time arriving after its route completed
+    // (issue #64): re-judge the held route's freshness,
+    // persist the time, and auto-start only when the route
+    // turns out fresh and was a live arrival (a restored
+    // route never auto-starts, issue #70). A stale verdict
+    // just raises the OLD ROUTE banner; a recording already
+    // active is never touched either way.
+    function onSentAtReceived(transferId as Number,
+                              sentAtEpochSec as Number) as Void {
+        if (!_hasData || _data.transferId != transferId
+                || _data.sentAtEpochSec != 0) {
+            return;
+        }
+        _data.sentAtEpochSec = sentAtEpochSec;
+        var nowEpochSec = RouteStore.nowEpochSec();
+        _staleRoute = _data.hasRoute()
+            && routeFreshness(sentAtEpochSec, nowEpochSec) != 0;
+        persistRoute();
+        if (!_restoredRoute
+                && shouldAutoStartRecording(
+                       _data.activityCode, sentAtEpochSec,
+                       nowEpochSec)) {
+            _recorder.startForRoute(_data.activityCode);
         }
         WatchUi.requestUpdate();
     }
@@ -268,10 +317,14 @@ class RouteView extends WatchUi.View {
         var ageMs = (nowEpochSec - receivedAtEpochSec) * 1000;
         _dataReceivedAtMs = System.getTimer()
             - (ageMs > 0 ? ageMs : 0);
-        // Staleness is judged from the phone's send time when
-        // known, else from the receive time (issue #64).
+        // Staleness is judged from the phone's send time
+        // (issue #64). A restored route without one falls
+        // back to its receive time; a live arrival without
+        // one is unknown-age and counts as old, because how
+        // long it sat queued cannot be known.
         var basis = data.sentAtEpochSec > 0
-            ? data.sentAtEpochSec : receivedAtEpochSec;
+            ? data.sentAtEpochSec
+            : (restored ? receivedAtEpochSec : 0);
         _staleRoute = data.hasRoute()
             && routeFreshness(basis, nowEpochSec) != 0;
         _turnDetector = new TurnDetector(data);
