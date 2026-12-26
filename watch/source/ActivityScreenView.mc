@@ -438,8 +438,8 @@ class ActivityScreenView extends WatchUi.View {
         var centerX = (box.x as Number) + box.width / 2;
         var centerY = (box.y as Number) + box.height / 2;
         var gpsInfo = Position.getInfo();
-        var accuracy = gpsInfo == null
-            ? 0 : gpsInfo.accuracy as Number;
+        var accuracy = (gpsInfo == null
+            ? 0 : gpsInfo.accuracy) as Number;
         dc.drawCircle(centerX, centerY, box.width / 2);
         dc.drawText(centerX, centerY - 24, Graphics.FONT_XTINY,
                     "GPS", Graphics.TEXT_JUSTIFY_CENTER);
