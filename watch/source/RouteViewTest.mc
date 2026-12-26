@@ -191,26 +191,34 @@ function testRecordingMenuItemsAndActions(logger as Test.Logger)
         as Boolean {
     // Recorder states: 0 idle, 1 recording, 2 paused,
     // 3 confirming. Actions: 0 none, 1 pan, 2 pause/resume,
-    // 3 lap, 4 finish. Pan stays reachable while recording.
+    // 3 lap, 4 finish, 5 data screen. "Data" is first and
+    // preselected (issue #102); pan stays reachable while
+    // recording.
     var recording = RouteView.menuItems(1);
     var paused = RouteView.menuItems(2);
-    var ok = recording.size() == 4
-        && recording[0].equals("Pan")
-        && recording[1].equals("Pause")
-        && recording[2].equals("Lap")
-        && recording[3].equals("Finish")
-        && RouteView.menuAction(1, 0) == 1
-        && RouteView.menuAction(1, 1) == 2
-        && RouteView.menuAction(1, 2) == 3
-        && RouteView.menuAction(1, 3) == 4
-        && RouteView.menuAction(1, 4) == 0
-        && paused.size() == 3
-        && paused[1].equals("Resume")
-        && RouteView.menuAction(2, 0) == 1
-        && RouteView.menuAction(2, 1) == 2
-        && RouteView.menuAction(2, 2) == 4
-        && RouteView.menuAction(2, 3) == 0
-        // No menu while idle or confirming: Menu pans / is ignored.
+    var ok = recording.size() == 5
+        && recording[0].equals("Data")
+        && recording[1].equals("Pan")
+        && recording[2].equals("Pause")
+        && recording[3].equals("Lap")
+        && recording[4].equals("Finish")
+        && RouteView.menuAction(1, 0) == 5
+        && RouteView.menuAction(1, 1) == 1
+        && RouteView.menuAction(1, 2) == 2
+        && RouteView.menuAction(1, 3) == 3
+        && RouteView.menuAction(1, 4) == 4
+        && RouteView.menuAction(1, 5) == 0
+        && paused.size() == 4
+        && paused[0].equals("Data")
+        && paused[2].equals("Resume")
+        && RouteView.menuAction(2, 0) == 5
+        && RouteView.menuAction(2, 1) == 1
+        && RouteView.menuAction(2, 2) == 2
+        && RouteView.menuAction(2, 3) == 4
+        && RouteView.menuAction(2, 4) == 0
+        // No menu while idle or confirming: Menu pans / is
+        // ignored, and the data screen is unreachable with
+        // No recording.
         && RouteView.menuItems(0).size() == 0
         && RouteView.menuItems(3).size() == 0
         && RouteView.confirmItems().size() == 3
@@ -222,26 +230,19 @@ function testRecordingMenuItemsAndActions(logger as Test.Logger)
 }
 
 (:test)
-function testRecordingIndicatorAndOverlayLayout(
-        logger as Test.Logger) as Boolean {
-    // Indicator box sits below the north badge (bottom edge
-    // y=51) and clear of the top-left chamfer and subdisplay.
-    var rec = RouteView.recIndicatorLayout();
-    var recOk = rec[0] >= 24 && rec[1] > 51
-        && rec[0] + rec[2] <= 110
-        && rec[1] + rec[3] <= 90
-        && rec[4] > rec[0] && rec[6] > rec[4];
+function testOverlayLayout(logger as Test.Logger) as Boolean {
     // Overlay box on the 176x176 display: edges inside the
-    // chamfered corners, four items fit above the box bottom.
+    // chamfered corners, five items fit above the box
+    // bottom. (The map has no REC indicator layout any
+    // more, issue #102.)
     var overlay = RouteView.overlayLayout(176, 176);
-    var lastItemBottom = overlay[5] + 3 * overlay[6] + overlay[6];
+    var lastItemBottom = overlay[5] + 4 * overlay[6] + overlay[6];
     var overlayOk = overlay[0] >= 32
         && overlay[0] + overlay[2] <= 144
-        && overlay[1] >= 26
-        && overlay[1] + overlay[3] <= 150
+        && overlay[1] + overlay[3] <= 156
         && lastItemBottom <= overlay[1] + overlay[3];
-    logger.debug("rec layout = " + rec + " overlay = " + overlay);
-    return recOk && overlayOk;
+    logger.debug("overlay = " + overlay);
+    return overlayOk;
 }
 
 (:test)

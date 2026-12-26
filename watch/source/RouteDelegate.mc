@@ -18,8 +18,15 @@ import Toybox.WatchUi;
 //   Menu (hold Up)
 //           enter pan mode  leave pan mode  (ignored)
 //           (recording active: open the recording menu instead;
-//            pan is its first item, and pan still auto-returns
-//            after 20s idle)
+//            "Data" is its first item and opens the activity
+//            data screen (issue #102), pan is second and still
+//            auto-returns after 20s idle)
+//
+// The activity data screen (ActivityScreenView, issue #102)
+// has its own delegate with the native data-page allocation:
+// Up/Down switch pages, Enter pauses / resumes, Back returns
+// to the map, Menu returns to the map with the recording
+// menu open. No map button changed meaning to add it.
 //
 // Recording starts automatically when a route with an activity
 // type arrives (issue #23). Back in normal mode never exits at
@@ -27,7 +34,9 @@ import Toybox.WatchUi;
 // confirmation, so a stray press cannot lose the activity, and
 // while idle it opens the exit confirmation page defaulting
 // to Cancel (ExitConfirmView, issue #96). Pause, resume, lap,
-// and finish live in the Menu overlay.
+// and finish live in the Menu overlay; elapsed time and the
+// paused state are shown on the activity data screen, not on
+// the map (issue #102).
 class RouteDelegate extends WatchUi.BehaviorDelegate {
     private var _view as RouteView;
 
