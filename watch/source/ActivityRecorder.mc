@@ -40,6 +40,7 @@ class ActivityRecorder {
     const CODE_HIKE = 4;
     const CODE_MOUNTAINEERING = 5;
     const CODE_CYCLING = 6;
+    const CODE_MOTORBIKE = 7;
 
     const STATE_IDLE = 0;
     const STATE_RECORDING = 1;
@@ -73,12 +74,13 @@ class ActivityRecorder {
     // Static functions cannot read the class consts above (see
     // RouteData.fromStream), so the helpers below use literals
     // mirroring them: codes 0 none, 1 walk, 2 run, 3 trail run,
-    // 4 hike, 5 mountaineering, 6 cycling; states 0 idle,
+    // 4 hike, 5 mountaineering, 6 cycling, 7 motorbike (issue
+    // #105); states 0 idle,
     // 1 recording, 2 paused, 3 confirming; events 0 start, 1 pause,
     // 2 resume, 3 finish request, 4 save, 5 discard,
     // 6 cancel finish, 7 lap.
     static function isValidCode(code as Number) as Boolean {
-        return code >= 0 && code <= 6;
+        return code >= 0 && code <= 7;
     }
 
     // Short label for the menu / indicator; also the FIT session
@@ -90,6 +92,7 @@ class ActivityRecorder {
         if (code == 4) { return "Hike"; }
         if (code == 5) { return "Mountaineering"; }
         if (code == 6) { return "Cycling"; }
+        if (code == 7) { return "Motorbike"; }
         return "None";
     }
 
@@ -102,6 +105,7 @@ class ActivityRecorder {
             return Activity.SPORT_MOUNTAINEERING;
         }
         if (code == 6) { return Activity.SPORT_CYCLING; }
+        if (code == 7) { return Activity.SPORT_MOTORCYCLING; }
         return Activity.SPORT_WALKING;
     }
 

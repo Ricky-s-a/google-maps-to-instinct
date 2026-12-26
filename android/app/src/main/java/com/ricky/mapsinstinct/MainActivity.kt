@@ -19,7 +19,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.net.HttpURLConnection
@@ -27,12 +29,14 @@ import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
+    private lateinit var searchInput: EditText
     // Created in onCreate: the activity is not attached yet during
     // field initialization, so applicationContext is unavailable.
     private lateinit var sender: GarminRouteSender
@@ -68,6 +72,9 @@ class MainActivity : Activity() {
     /** Permission explanation dialog currently shown, if any (issue #57). */
     private var permissionDialog: AlertDialog? = null
 
+    /** Place candidate / confirmation dialog, if any (issue #105). */
+    private var searchDialog: AlertDialog? = null
+
     /** True while the system permission dialog result is still pending. */
     private var locationPermissionRequestInFlight = false
 
@@ -78,11 +85,37 @@ class MainActivity : Activity() {
             textSize = 18f
             text = "Maps to Instinct ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})"
             setPadding(BASE_PADDING_PX, BASE_PADDING_PX, BASE_PADDING_PX, 0)
-            // targetSdk 35 enforces edge-to-edge on Android 15+: the content
-            // view is laid out from the top of the screen, behind the status
-            // bar and the framework ActionBar. Without insets padding the
-            // status text is drawn underneath the opaque action bar and the
-            // screen looks blank (seen on a real Pixel 9a, issue #17).
+        }
+        // Minimal in-app place search entry (issue #105): a query
+        // field plus button under the status text. The full entry
+        // redesign is a separate issue; this only adds the search
+        // path next to Google Maps sharing.
+        searchInput = EditText(this).apply {
+            hint = "Search a place (station, shop, address)"
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSingleLine(true)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    startPlaceSearch()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        val searchButton = Button(this).apply {
+            text = "Search"
+            setOnClickListener { startPlaceSearch() }
+        }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                searchInput,
+                LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                ),
+            )
+            addView(searchButton)
         }
         // Surrounding-map entry point (issue #107): like the
         // competitor's companion app, the map around the current
@@ -91,19 +124,22 @@ class MainActivity : Activity() {
             text = "Send surrounding map to watch"
             setOnClickListener { requestSurroundingMap() }
         }
+        fun entryParams() = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            setMargins(
+                BASE_PADDING_PX, BASE_PADDING_PX,
+                BASE_PADDING_PX, BASE_PADDING_PX,
+            )
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(status)
-            addView(
-                surroundingMapButton,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    setMargins(BASE_PADDING_PX, BASE_PADDING_PX,
-                        BASE_PADDING_PX, BASE_PADDING_PX)
-                },
-            )
+            // targetSdk 35 enforces edge-to-edge on Android 15+: the content
+            // view is laid out from the top of the screen, behind the status
+            // bar and the framework ActionBar. Without insets padding the
+            // status text is drawn underneath the opaque action bar and the
+            // screen looks blank (seen on a real Pixel 9a, issue #17).
             setOnApplyWindowInsetsListener { view, insets ->
                 val (insetTop, insetBottom) = systemBarInsets(insets)
                 view.setPadding(
@@ -119,6 +155,9 @@ class MainActivity : Activity() {
                 )
                 insets
             }
+            addView(status)
+            addView(searchRow, entryParams())
+            addView(surroundingMapButton, entryParams())
         }
         setContentView(layout)
         if (savedInstanceState == null) {
@@ -199,16 +238,35 @@ class MainActivity : Activity() {
         // builds always get null here and take the path below
         // unchanged.
         mockInjection = DebugMockSeam.fromIntent(intent)
+        searchDialog?.dismiss()
+        searchDialog = null
         if (shared.isNullOrBlank()) {
-            mockInjection = null
+            // A debug mock without a share still drives the search
+            // entry (recorded Places response, issue #105); a plain
+            // launch has no mock and clears any previous one.
+            if (mockInjection?.placesResponseJson == null &&
+                mockInjection?.origin == null
+            ) {
+                mockInjection = null
+            }
             pendingSharedText = null
             status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
                 "(${BuildConfig.GIT_COMMIT})\n" +
                 "Share a destination from Google Maps to this app, " +
-                "or send the surrounding map below.\n" +
+                "search a place below, or send the surrounding map.\n" +
                 "Map data (c) OpenStreetMap contributors."
             return
         }
+        handleSharedText(shared)
+    }
+
+    /**
+     * Entry shared by Google Maps shares and a confirmed place
+     * search candidate (issue #105, passed as a coordinate pair):
+     * permission gate, then the activity picker. Nothing is routed
+     * or sent before the picker choice.
+     */
+    private fun handleSharedText(shared: String) {
         if (mockInjection?.origin != null) {
             // An injected origin needs no location permission.
             showActivityPicker(shared)
@@ -396,8 +454,153 @@ class MainActivity : Activity() {
         activityPicker = null
         permissionDialog?.dismiss()
         permissionDialog = null
+        searchDialog?.dismiss()
+        searchDialog = null
         if (::sender.isInitialized) sender.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * In-app place search (issue #105). Candidates are always shown
+     * for confirmation first; a same-named place is never sent
+     * without the user picking and confirming it.
+     */
+    private fun startPlaceSearch() {
+        val query = searchInput.text?.toString()?.trim().orEmpty()
+        if (query.isEmpty()) {
+            status.text = "Type a station, shop or address to search."
+            return
+        }
+        stopPreviousShare()
+        activityPicker?.dismiss()
+        activityPicker = null
+        searchDialog?.dismiss()
+        searchDialog = null
+        val generation = shareGate.next()
+        val mock = mockInjection
+        status.text = "Searching places..."
+        thread {
+            try {
+                val bias = mock?.origin ?: lastKnownLocation()
+                val candidates = if (mock?.placesResponseJson != null) {
+                    GooglePlaceSearch.parseResponse(mock.placesResponseJson)
+                } else {
+                    GooglePlaceSearch(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                        .search(query, bias)
+                }
+                runOnUiThread {
+                    if (!shareGate.isCurrent(generation)) return@runOnUiThread
+                    if (candidates.isEmpty()) {
+                        status.text =
+                            "No places found for \"$query\". " +
+                                "Nothing was sent to the watch."
+                    } else {
+                        showPlaceCandidates(candidates, bias)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Error: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showPlaceCandidates(
+        candidates: List<PlaceCandidate>,
+        from: GeoPoint?,
+    ) {
+        status.text = "Choose the destination place."
+        searchDialog = AlertDialog.Builder(this)
+            .setTitle("Search results")
+            .setItems(
+                candidates.map {
+                    it.confirmationText(from) as CharSequence
+                }.toTypedArray(),
+            ) { _, which ->
+                searchDialog = null
+                showPlaceConfirmation(candidates[which], from)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                searchDialog = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .setOnCancelListener {
+                searchDialog = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .show()
+    }
+
+    private fun showPlaceConfirmation(
+        candidate: PlaceCandidate,
+        from: GeoPoint?,
+    ) {
+        status.text = "Confirm the destination place."
+        searchDialog = AlertDialog.Builder(this)
+            .setTitle("Send route to this place?")
+            .setMessage(candidate.confirmationText(from))
+            .setPositiveButton("Use this place") { _, _ ->
+                searchDialog = null
+                // Reuse the share pipeline with the confirmed
+                // coordinate: permission gate, activity picker
+                // (walk / cycling / motorbike / ...), then routing.
+                handleSharedText(
+                    String.format(
+                        Locale.US, "%.6f,%.6f",
+                        candidate.point.lat, candidate.point.lon,
+                    ),
+                )
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                searchDialog = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .setOnCancelListener {
+                searchDialog = null
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .show()
+    }
+
+    /**
+     * Freshest last-known location for search bias / candidate
+     * distance only. Unlike the route origin this never blocks on a
+     * fresh fix and tolerates a somewhat stale point; null when
+     * precise permission is missing or nothing recent is known.
+     */
+    private fun lastKnownLocation(): GeoPoint? {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        val manager = getSystemService(LocationManager::class.java)
+            ?: return null
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
+        val best = providers
+            .mapNotNull { provider ->
+                runCatching { manager.getLastKnownLocation(provider) }
+                    .getOrNull()
+            }
+            .maxByOrNull { it.elapsedRealtimeNanos }
+            ?: return null
+        val ageNanos = SystemClock.elapsedRealtimeNanos() -
+            best.elapsedRealtimeNanos
+        if (best.elapsedRealtimeNanos > 0L &&
+            ageNanos !in 0..SEARCH_BIAS_MAX_AGE_NANOS
+        ) {
+            return null
+        }
+        return GeoPoint(best.latitude, best.longitude)
     }
 
     /**
@@ -909,5 +1112,8 @@ class MainActivity : Activity() {
         const val ALREADY_ARRIVED_MAX_METERS = 25.0
         const val FRESH_LOCATION_MAX_AGE_NANOS = 2 * 60 * 1_000_000_000L
         const val FRESH_LOCATION_TIMEOUT_SECONDS = 15L
+
+        /** Last-known location older than this does not bias search. */
+        const val SEARCH_BIAS_MAX_AGE_NANOS = 30 * 60 * 1_000_000_000L
     }
 }

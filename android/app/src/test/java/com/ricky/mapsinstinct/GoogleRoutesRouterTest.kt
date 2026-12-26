@@ -119,4 +119,13 @@ class GoogleRoutesRouterTest {
         )
         assertTrue(!body.has("intermediates"))
     }
+
+    @Test fun requestBodyCarriesDriveModeForMotorbike() {
+        val body = JSONObject(
+            GoogleRoutesRouter.buildRequestBody(
+                GeoPoint(35.0, 139.0), GeoPoint(35.1, 139.1), "DRIVE",
+            ),
+        )
+        assertEquals("DRIVE", body.getString("travelMode"))
+    }
 }
