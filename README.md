@@ -17,6 +17,13 @@ leaving the fetched area is marked OUT OF MAP instead of
 presenting stale roads as current (issue #107). Sends are manual
 only; there is no continuous re-fetch.
 
+"Map layers" in the Android app selects detailed-map layers
+(contours, railway, rivers, forest/water outlines, peaks, huts,
+drinking water, cliffs, lifts) generated on the phone from
+OpenStreetMap and elevation tiles and drawn under the route in
+distinct line styles; see [docs/map-layers.md](docs/map-layers.md)
+(issue #112).
+
 ## Components
 
 - `android/` — Android companion app (share intent receiver, Google Routes API routing, Connect IQ communication). Distributed as a direct APK install.
@@ -27,7 +34,8 @@ only; there is no continuous re-fetch.
 Personal prototype. Watch route display, turn vibration, road
 underlay, activity recording, and the Android share -> Google
 Routes API -> Overpass pipeline are implemented. The Android ->
-watch send uses Connect IQ Mobile SDK protocol version 3 chunks
+watch send uses Connect IQ Mobile SDK protocol version 3 chunks (version 4 when a
+detailed-map layer is selected)
 with pacing; watch acknowledgements are a bonus signal only
 (issue #24), so the phone distinguishes watch-confirmed delivery
 from unconfirmed delivery. See issues for the roadmap and the
@@ -44,7 +52,10 @@ are recorded as ADRs in [docs/adr/](docs/adr/README.md).
   OpenStreetMap Overpass and the watch draws them as thin vector lines
   under the thick route line (no map tiles). Road data:
   © OpenStreetMap contributors, available under the Open Database
-  License (ODbL).
+  License (ODbL). Contours are processed from Geospatial
+  Information Authority of Japan (GSI) elevation tiles in Japan
+  and Terrain Tiles on AWS elsewhere; full attribution is in
+  [docs/map-layers.md](docs/map-layers.md).
 - API key safety: restrict the Google Cloud key to the Routes API,
   set a daily quota cap, and monitor usage. A key embedded in a
   distributed APK can be extracted, so do not distribute an APK

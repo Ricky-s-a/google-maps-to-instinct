@@ -155,7 +155,7 @@ internal class FileRouteSender(
                 )
                 File(outDir, SUMMARY_FILE_NAME).writeText(
                     """
-                    version=${RoutePayload.VERSION}
+                    version=${encoded.version}
                     transferId=$transferId
                     activity=${encoded.activityType.name} (${encoded.activityType.code})
                     chunks=${encoded.chunks.size}

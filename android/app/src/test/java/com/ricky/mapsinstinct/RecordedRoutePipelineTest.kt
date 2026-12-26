@@ -64,7 +64,7 @@ class RecordedRoutePipelineTest {
         encoded.chunks.forEachIndexed { index, chunk ->
             assertEquals(
                 listOf(
-                    RoutePayload.VERSION,
+                    RoutePayload.ROAD_ONLY_VERSION,
                     TRANSFER_ID,
                     index,
                     encoded.chunks.size,
@@ -105,7 +105,7 @@ class RecordedRoutePipelineTest {
         )
         File(outDir, "route-payload-summary.txt").writeText(
             """
-            version=${RoutePayload.VERSION}
+            version=${RoutePayload.ROAD_ONLY_VERSION}
             transferId=$TRANSFER_ID
             activity=${encoded.activityType.name} (${encoded.activityType.code})
             chunks=${encoded.chunks.size}

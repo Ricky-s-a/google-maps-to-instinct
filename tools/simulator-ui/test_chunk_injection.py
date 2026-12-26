@@ -35,6 +35,15 @@ class TestChunkInjection(unittest.TestCase):
         self.assertEqual(len(loaded), 2)
         self.assertEqual(loaded[0][1], 42)
 
+    def test_load_accepts_layer_protocol_v4(self):
+        # Detailed-map layers (issue #112); v5 is still rejected.
+        v4 = [4, 42, 0, 1, 2, 0, 10, 20]
+        loaded = driver.load_chunks_file(self.write_chunks([v4]))
+        self.assertEqual(loaded[0][0], 4)
+        v5 = [5, 42, 0, 1, 2, 0, 10, 20]
+        with self.assertRaises(driver.Failure):
+            driver.load_chunks_file(self.write_chunks([v5]))
+
     def test_load_rejects_truncated_file(self):
         path = self.write_chunks([chunk(42, 0, 2, 5, [10, 20, 30])])
         with self.assertRaises(driver.Failure):

@@ -365,3 +365,28 @@ function testSurroundingMapViewState(logger as Test.Logger) as Boolean {
     logger.debug("map view hasRoute=" + view.hasRoute());
     return view.hasData() && !view.hasRoute() && !view.isOffRoute();
 }
+
+(:test)
+function testLayerDrawOrderAndStyles(logger as Test.Logger) as Boolean {
+    // Stacking (issue #112): contours bottom, then outlines,
+    // waterways, roads, rail/lift/cliff, markers on top.
+    var orderOk = RouteView.layerDrawOrder(1) == 0
+        && RouteView.layerDrawOrder(2) == 1
+        && RouteView.layerDrawOrder(3) == 2
+        && RouteView.layerDrawOrder(0) == 3
+        && RouteView.layerDrawOrder(4) == 4
+        && RouteView.layerDrawOrder(5) == 4
+        && RouteView.layerDrawOrder(6) == 4
+        && RouteView.layerDrawOrder(7) == 5
+        && RouteView.layerDrawOrder(9) == 5;
+    // Styles differ by dash/width, never colour: contour
+    // dotted, road solid, railway thick solid.
+    var contour = RouteView.layerStyle(1);
+    var road = RouteView.layerStyle(0);
+    var rail = RouteView.layerStyle(4);
+    var styleOk = contour[1] > 0 && contour[2] > 0
+        && road[0] == 1 && road[1] == 0
+        && rail[0] == 2 && rail[1] == 0;
+    logger.debug("layer order/style ok");
+    return orderOk && styleOk;
+}
