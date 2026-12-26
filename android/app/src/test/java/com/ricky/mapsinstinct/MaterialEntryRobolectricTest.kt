@@ -95,6 +95,7 @@ class MaterialEntryRobolectricTest {
                     .map { it.tag }
                 assertEquals(
                     listOf(
+                        "entry-trip-status",
                         "entry-status",
                         "entry-place-search",
                         "entry-surrounding-map",
@@ -158,6 +159,74 @@ class MaterialEntryRobolectricTest {
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     started.action,
                 )
+            }
+        }
+    }
+
+    @Test
+    fun tripStatusCardShowsSentTripAndScreenshot() {
+        // Seed a completed surrounding-map trip (issue #140):
+        // synthetic grid roads, no real location data.
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val centerLat = 35.775
+        val centerLon = 139.915
+        val roads = mutableListOf<RoadWay>()
+        for (i in -3..3) {
+            roads.add(
+                RoadWay(
+                    "residential",
+                    listOf(
+                        GeoPoint(centerLat + i * 0.002, centerLon - 0.008),
+                        GeoPoint(centerLat + i * 0.002, centerLon + 0.008),
+                    ),
+                ),
+            )
+            roads.add(
+                RoadWay(
+                    "residential",
+                    listOf(
+                        GeoPoint(centerLat - 0.006, centerLon + i * 0.0025),
+                        GeoPoint(centerLat + 0.006, centerLon + i * 0.0025),
+                    ),
+                ),
+            )
+        }
+        val trip = TripSnapshot(
+            kind = TripKind.SURROUNDING_MAP,
+            sentAtMs = System.currentTimeMillis(),
+            state = TripTransferState.COMPLETE,
+            routePoints = emptyList(),
+            roads = roads,
+            distanceMeters = 0.0,
+            radiusMeters = 800,
+        )
+        context.getSharedPreferences("maps_instinct", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString(MainActivity.PREF_TRIP, trip.encode())
+            .commit()
+        launch().use { scenario ->
+            scenario.onActivity { activity ->
+                val views = viewsIn(activity.window.decorView)
+                val texts = views.filterIsInstance<TextView>()
+                    .map { it.text?.toString().orEmpty() }
+                for (expected in listOf(
+                    "直近の送信",
+                    "いまいる場所のまわり",
+                    "ルートなし",
+                    "時計に入りました",
+                    "地図レイヤー",
+                    "現在地で更新",
+                    "広い地図を送る",
+                )) {
+                    assertTrue(
+                        "$expected missing from $texts",
+                        texts.any { it.contains(expected) },
+                    )
+                }
+                assertTrue(
+                    views.any { it is TripMapPreviewView },
+                )
+                renderToPng(activity, "entry-trip-status.png")
             }
         }
     }
