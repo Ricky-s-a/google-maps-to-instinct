@@ -68,9 +68,13 @@ class SimulatorUiTestApp extends Application.AppBase {
     // the course prompt at 178 s (issue #96; late enough
     // that the driver's button sequence is done, the driver
     // waits for its marker at the end); for Android chunk
-    // files, the optional second transfer at 18 s. The
-    // driver waits for the console markers and screenshots
-    // each state.
+    // files, the optional second transfer at 33 s. That is
+    // late enough for the driver to wait out the first
+    // route's completion toast (button presses do not reach
+    // the app while it is up, issue #158), zoom out and
+    // screenshot the first route before the second share
+    // replaces it. The driver waits for the console markers
+    // and screenshots each state.
     function runStep() as Void {
         var synthetic = InjectedChunks.first().size() == 0;
         if (_step == 0) {
@@ -79,7 +83,7 @@ class SimulatorUiTestApp extends Application.AppBase {
             if (synthetic) {
                 scheduleStep(6000);
             } else if (InjectedChunks.second().size() > 0) {
-                scheduleStep(15000);
+                scheduleStep(30000);
             }
         } else if (_step == 1 && synthetic) {
             injectOffRoute();

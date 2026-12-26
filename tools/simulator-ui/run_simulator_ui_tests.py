@@ -70,13 +70,184 @@ class Failure(Exception):
     pass
 
 
+def _chunk_header_ints(version):
+    # Version 1 chunks have a 5-int header (no activity code);
+    # version 2+ carry activityCode as the 6th header int.
+    return 5 if version == 1 else 6
+
+
+def _chunk_payload_ints(version):
+    # Payload ints per chunk: 240 in versions 1-2, doubled to
+    # 480 from version 3 (issue #47), v5 included.
+    return 240 if version <= 2 else 480
+
+
+def _validate_stream(path, version, stream):
+    """Mirrors RouteData.fromStreamVersioned on the watch.
+
+    A stream the watch would reject must fail here with a clear
+    message instead of as a blank watch screen.  Keep the caps
+    in sync with watch/source/RouteData.mc.
+    """
+    if len(stream) < 6:
+        raise Failure("bad stream in %s: %r" % (path, stream))
+    route_points, roads, road_points = stream[0], stream[1], stream[2]
+    distance, origin_lat, origin_lon = stream[3], stream[4], stream[5]
+    # 0 route points is a surrounding map (issue #107); 1 point
+    # is never valid.
+    if (route_points == 1 or route_points < 0 or route_points > 500
+            or roads < 0 or roads > 750
+            or road_points < 0 or road_points > 1500
+            or distance < 0
+            or origin_lat < -90000000 or origin_lat > 90000000
+            or origin_lon < -180000000 or origin_lon > 180000000):
+        raise Failure(
+            "bad stream header in %s: %r" % (path, stream[:6]))
+    expected = (6 + roads + (roads if version >= 4 else 0)
+                + (route_points + road_points) * 2)
+    if len(stream) != expected:
+        raise Failure(
+            "%s stream is %d ints, its header counts say %d"
+            % (path, len(stream), expected))
+    length_sum = 0
+    for road in range(roads):
+        length = stream[6 + road]
+        kind = stream[6 + roads + road] if version >= 4 else 0
+        if kind < 0 or kind > 9:
+            raise Failure(
+                "bad layer kind %d in %s" % (kind, path))
+        # Kinds 7-9 are 1-point markers; other lines need 2+.
+        if length < (1 if kind >= 7 else 2) or length > 1500:
+            raise Failure(
+                "bad road length %d in %s" % (length, path))
+        length_sum += length
+    if length_sum != road_points:
+        raise Failure(
+            "%s road lengths sum to %d, header says %d points"
+            % (path, length_sum, road_points))
+    coords = stream[6 + roads + (roads if version >= 4 else 0):]
+    if any(value < -1000000 or value > 1000000 for value in coords):
+        raise Failure("coordinate out of range in %s" % path)
+
+
+def _route_identity(version, stream):
+    """The route a v5 underlay must match (RouteData.sameRouteAs)."""
+    route_points, roads = stream[0], stream[1]
+    route_offset = 6 + roads + (roads if version >= 4 else 0)
+    return (route_points, stream[3], stream[4], stream[5],
+            tuple(stream[route_offset:
+                         route_offset + route_points * 2]))
+
+
+def _split_transfers(path, chunks):
+    """Validates chunk lines and groups them by transfer.
+
+    A chunk file holds one transfer (route or surrounding map,
+    versions 1-4), optionally followed by its protocol version 5
+    road-underlay follow-up (issue #65): the route is sent first
+    and the same route plus the underlay follows as a second
+    transfer with its own transfer id and no recording request,
+    exactly as the Android file sender appends it.  Returns a
+    list of (version, transfer_id, activity_code, stream).
+    """
+    transfers = []
+    pos = 0
+    while pos < len(chunks):
+        header = chunks[pos]
+        version, transfer_id, index, total, total_ints = header[:5]
+        # v4 = detailed-map layers (issue #112); v5 = road
+        # underlay follow-up for the preceding route (issue #65).
+        if version not in (1, 2, 3, 4, 5) or transfer_id <= 0:
+            raise Failure(
+                "bad chunk header in %s: %r" % (path, header[:6]))
+        header_ints = _chunk_header_ints(version)
+        activity = header[5] if version >= 2 else 0
+        chunk_ints = _chunk_payload_ints(version)
+        # Bounds mirror RouteReceiver (MAX_TOTAL_CHUNKS /
+        # MAX_TOTAL_INTS); the watch drops anything larger.
+        if (index != 0 or total < 1 or total > 32
+                or total_ints < 1 or total_ints > 4800
+                or total != (total_ints + chunk_ints - 1)
+                // chunk_ints):
+            raise Failure(
+                "bad chunk header in %s: %r" % (path, header[:6]))
+        if pos + total > len(chunks):
+            raise Failure(
+                "%s transfer %d declares %d chunks but only %d "
+                "lines remain" % (path, transfer_id, total,
+                                  len(chunks) - pos))
+        stream = []
+        for offset in range(total):
+            chunk = chunks[pos + offset]
+            if (chunk[0] != version or chunk[1] != transfer_id
+                    or chunk[2] != offset or chunk[3] != total
+                    or chunk[4] != total_ints
+                    or (version >= 2 and chunk[5] != activity)):
+                raise Failure(
+                    "chunk %d header mismatch in %s: %r"
+                    % (offset, path, chunk[:6]))
+            payload = chunk[header_ints:]
+            expected = min(chunk_ints,
+                           total_ints - offset * chunk_ints)
+            if len(payload) != expected:
+                raise Failure(
+                    "chunk %d in %s carries %d payload ints, "
+                    "expected %d"
+                    % (offset, path, len(payload), expected))
+            stream.extend(payload)
+        _validate_stream(path, version, stream)
+        transfers.append((version, transfer_id, activity, stream))
+        pos += total
+    if len(transfers) > 2:
+        raise Failure(
+            "%s holds %d transfers; expected a route transfer "
+            "plus at most one v5 underlay follow-up"
+            % (path, len(transfers)))
+    if transfers[0][0] == 5:
+        raise Failure(
+            "%s starts with a v5 underlay follow-up but no "
+            "preceding route transfer to merge it into" % path)
+    if len(transfers) == 2:
+        route_version, route_id, _route_activity, route_stream = \
+            transfers[0]
+        version, transfer_id, activity, stream = transfers[1]
+        if version != 5:
+            raise Failure(
+                "%s second transfer is version %d; only a v5 "
+                "underlay follow-up may follow the route"
+                % (path, version))
+        if transfer_id == route_id:
+            raise Failure(
+                "%s underlay follow-up reuses the route "
+                "transfer id %d" % (path, transfer_id))
+        if activity != 0:
+            raise Failure(
+                "%s v5 underlay follow-up carries activity "
+                "code %d; it must not request recording"
+                % (path, activity))
+        # The watch merges the underlay only into the identical
+        # route and silently drops it otherwise; fail here so a
+        # dropped underlay cannot pass as a successful replay.
+        if (_route_identity(route_version, route_stream)
+                != _route_identity(version, stream)
+                or stream[0] < 2):
+            raise Failure(
+                "%s v5 underlay follow-up does not carry the "
+                "preceding route; the watch would drop it" % path)
+    return transfers
+
+
 def load_chunks_file(path):
-    """Reads Android-generated chunk messages (issue #100).
+    """Reads Android-generated chunk messages (issues #100, #65).
 
     One JSON array per chunk in send order, as written by the
-    debug file sender / recorded pipeline tests.  Validates the
-    chunk headers so a truncated or stale file fails here with a
-    clear message instead of as a blank watch screen.
+    debug file sender / recorded pipeline tests: a route
+    transfer (versions 1-4) and, when the road fetch succeeded,
+    its version 5 underlay follow-up appended after it.
+    Validates every transfer's chunk headers and stream so a
+    truncated or stale file fails here with a clear message
+    instead of as a blank watch screen.  Returns the flat chunk
+    list in send order, ready to replay through RouteReceiver.
     """
     chunks = []
     with open(path) as handle:
@@ -85,34 +256,67 @@ def load_chunks_file(path):
             if not line:
                 continue
             chunk = json.loads(line)
-            if (not isinstance(chunk, list) or len(chunk) < 7
-                    or not all(isinstance(v, int) for v in chunk)):
-                raise Failure("bad chunk line in %s: %r" % (path, line[:80]))
+            if (not isinstance(chunk, list) or len(chunk) < 6
+                    or not all(isinstance(v, int)
+                               and not isinstance(v, bool)
+                               for v in chunk)):
+                raise Failure(
+                    "bad chunk line in %s: %r" % (path, line[:80]))
             chunks.append(chunk)
     if not chunks:
         raise Failure("no chunks in %s" % path)
-    version, transfer_id, _index, total, total_ints, _activity = \
-        chunks[0][:6]
-    # v4 = detailed-map layers (issue #112); v3 = road-only.
-    if version not in (1, 2, 3, 4) or transfer_id <= 0:
-        raise Failure("bad chunk header in %s: %r" % (path, chunks[0][:6]))
-    if total != len(chunks):
-        raise Failure(
-            "%s declares %d chunks but has %d lines"
-            % (path, total, len(chunks)))
-    payload_ints = 0
-    for index, chunk in enumerate(chunks):
-        if chunk[1] != transfer_id or chunk[2] != index \
-                or chunk[3] != total or chunk[4] != total_ints:
-            raise Failure(
-                "chunk %d header mismatch in %s: %r"
-                % (index, path, chunk[:6]))
-        payload_ints += len(chunk) - 6
-    if payload_ints != total_ints:
-        raise Failure(
-            "%s payload is %d ints, header says %d"
-            % (path, payload_ints, total_ints))
+    _split_transfers(path, chunks)
     return chunks
+
+
+def summarize_chunk_transfers(chunks):
+    """Per-transfer summary of a validated chunk list.
+
+    Lets the driver record which protocol versions it replayed
+    and assert that a v5 underlay actually merged on the watch
+    (the "Underlay applied" console marker), instead of only
+    knowing a flat chunk count.
+    """
+    summary = []
+    pos = 0
+    while pos < len(chunks):
+        version, transfer_id, _index, total, _total_ints = \
+            chunks[pos][:5]
+        header_ints = _chunk_header_ints(version)
+        stream = []
+        for chunk in chunks[pos:pos + total]:
+            stream.extend(chunk[header_ints:])
+        summary.append({
+            "version": version,
+            "transfer_id": transfer_id,
+            "chunks": total,
+            "activity_code": chunks[pos][5] if version >= 2 else 0,
+            "route_points": stream[0],
+            "road_count": stream[1],
+            "road_points": stream[2],
+        })
+        pos += total
+    return summary
+
+
+def validate_consecutive_chunk_files(first, second):
+    """Rejects transfer ids reused across the two chunk files.
+
+    The second share is replayed into the same watch session;
+    the receiver remembers completed/abandoned transfer ids, so
+    a reused id would be dropped as a duplicate instead of
+    replacing the first route.
+    """
+    first_ids = {entry["transfer_id"]
+                 for entry in summarize_chunk_transfers(first)}
+    second_ids = {entry["transfer_id"]
+                  for entry in summarize_chunk_transfers(second)}
+    reused = sorted(first_ids & second_ids)
+    if reused:
+        raise Failure(
+            "second chunk file reuses transfer id(s) %s from "
+            "the first; the watch would drop it as a duplicate"
+            % reused)
 
 
 def _mc_chunk_array(chunks):
@@ -166,6 +370,11 @@ class Runner:
         self.steps = []
         self.captures = {}
         self.procs = []
+        # Per-transfer summaries of the chunk files, filled by
+        # prepare_inject_jungle; used to assert that a v5
+        # underlay follow-up merged on the watch (issue #158).
+        self.first_transfers = []
+        self.second_transfers = []
         self.display = None
         self.window_id = None
         self.env = dict(os.environ)
@@ -223,12 +432,19 @@ class Runner:
         if not ok:
             raise Failure(name)
 
-    def capture(self, name):
+    def capture_frame(self):
         width, height, rgb = xc.capture_root(self.display)
         box = xc.content_bbox(width, height, rgb)
         if box is None:
-            self.record(name, False, {"error": "blank frame"})
+            return None
         cw, ch, crgb = xc.crop(width, height, rgb, box)
+        return cw, ch, crgb, box
+
+    def capture(self, name):
+        frame = self.capture_frame()
+        if frame is None:
+            self.record(name, False, {"error": "blank frame"})
+        cw, ch, crgb, box = frame
         path = os.path.join(self.out_dir, name + ".png")
         xc.write_png(path, cw, ch, crgb)
         stats = xc.image_stats(cw, ch, crgb)
@@ -365,6 +581,11 @@ class Runner:
         first = load_chunks_file(self.args.chunks_file)
         second = (load_chunks_file(self.args.chunks_file_2)
                   if self.args.chunks_file_2 else [])
+        if second:
+            validate_consecutive_chunk_files(first, second)
+        self.first_transfers = summarize_chunk_transfers(first)
+        self.second_transfers = (
+            summarize_chunk_transfers(second) if second else [])
         gen = os.path.join(self.out_dir, "inject-gen")
         source_dir = os.path.join(gen, "source")
         os.makedirs(source_dir, exist_ok=True)
@@ -390,6 +611,8 @@ class Runner:
             "first_chunks": len(first),
             "second_chunks": len(second),
             "first_transfer_id": first[0][1],
+            "first_transfers": self.first_transfers,
+            "second_transfers": self.second_transfers,
         })
         return jungle
 
@@ -494,18 +717,50 @@ class Runner:
             time.sleep(2)
         raise Failure("app never became visible in the simulator")
 
-    def wait_for_log(self, log_name, marker, timeout=60):
+    def wait_for_log(self, log_name, marker, timeout=60,
+                     count=1):
+        # count > 1 waits for that many occurrences, for
+        # markers that fire once per transfer (e.g. the v5
+        # "Underlay applied" of both chunk files, issue #158).
         path = os.path.join(self.out_dir, log_name)
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
                 with open(path, "r", errors="replace") as handle:
-                    if marker in handle.read():
+                    if handle.read().count(marker) >= count:
                         return True
             except FileNotFoundError:
                 pass
             time.sleep(0.5)
         return False
+
+    def wait_for_toast_dismissal(self, toast_capture,
+                                 timeout=30):
+        # The native completion toast (issue #96) is a system
+        # view on top of the app: while it is up, button
+        # presses do not reach RouteDelegate (observed in the
+        # chunk-file E2E, issue #158: zoom Downs after the
+        # first "Received" toast and the Back after the second
+        # share's toast were swallowed, so the finish
+        # confirmation never opened).  Wait until the screen
+        # changes away from the toast capture -- the toast
+        # area is ~3% of the window, far above map jitter --
+        # before sending keys again.  Returns the diff, or
+        # None on timeout.
+        deadline = time.time() + timeout
+        started = time.time()
+        while time.time() < deadline:
+            frame = self.capture_frame()
+            if frame is not None:
+                diff = xc.compare(
+                    *self.captures[toast_capture],
+                    frame[0], frame[1], frame[2])
+                if diff["changed_fraction"] >= 0.01:
+                    diff["waited_seconds"] = round(
+                        time.time() - started, 1)
+                    return diff
+            time.sleep(0.5)
+        return None
 
     # -- scenarios -------------------------------------------------------
     def production_scenario(self):
@@ -617,7 +872,37 @@ class Runner:
         self.capture("11b-route-received-toast")
         self.record("route received toast fired", toast,
                     {"log": "monkeydo-injection.log"})
+        # Protocol v5 (issues #65, #158): when the chunk file
+        # carries an underlay follow-up, the watch must merge
+        # it into the route just received, not silently drop
+        # it.  The merge prints "Underlay applied" from
+        # RouteView.applyUnderlayUpdate, in the same injection
+        # burst as the route, so it is already in the log.
+        if self.args.chunks_file:
+            if any(entry["version"] == 5
+                   for entry in self.first_transfers):
+                applied = self.wait_for_log(
+                    "monkeydo-injection.log", "Underlay applied",
+                    timeout=10)
+                self.record(
+                    "road underlay follow-up applied "
+                    "(protocol v5)", applied,
+                    {"log": "monkeydo-injection.log",
+                     "transfers": self.first_transfers})
+            else:
+                self.record(
+                    "road underlay follow-up applied "
+                    "(protocol v5)", True,
+                    {"skipped": "chunk file has no v5 underlay "
+                                "follow-up"})
         time.sleep(2)
+        if (self.args.chunks_file and self.first_transfers
+                and self.first_transfers[0]["route_points"] >= 2):
+            dismissed = self.wait_for_toast_dismissal(
+                "11b-route-received-toast")
+            self.record("route received toast dismissed itself",
+                        dismissed is not None,
+                        dismissed or {"timeout_seconds": 30})
         self.focus_simulator()
         self.warm_up_keys()
         # Off-route excursion (issue #109) and automatic
@@ -684,12 +969,46 @@ class Runner:
                 timeout=90)
             self.record("second chunk injection reassembled",
                         injected2, {"log": "monkeydo-injection.log"})
-            time.sleep(2)
+            # Same v5 merge assertion for the re-share: count
+            # occurrences so the first file's "Underlay
+            # applied" cannot satisfy this check (issue #158).
+            if any(entry["version"] == 5
+                   for entry in self.second_transfers):
+                expected = sum(
+                    1 for entry in (self.first_transfers
+                                    + self.second_transfers)
+                    if entry["version"] == 5)
+                applied2 = self.wait_for_log(
+                    "monkeydo-injection.log", "Underlay applied",
+                    timeout=10, count=expected)
+                self.record(
+                    "second road underlay follow-up applied "
+                    "(protocol v5)", applied2,
+                    {"log": "monkeydo-injection.log",
+                     "expected_applied": expected,
+                     "transfers": self.second_transfers})
+            else:
+                self.record(
+                    "second road underlay follow-up applied "
+                    "(protocol v5)", True,
+                    {"skipped": "second chunk file has no v5 "
+                                "underlay follow-up"})
             self.capture("12b-second-route")
             self.assert_changed(
                 "second route replaces first route",
                 baseline, "12b-second-route")
             baseline = "12b-second-route"
+            if (self.second_transfers
+                    and self.second_transfers[0]
+                    ["route_points"] >= 2):
+                dismissed = self.wait_for_toast_dismissal(
+                    "12b-second-route")
+                self.record(
+                    "second route toast dismissed itself",
+                    dismissed is not None,
+                    dismissed or {"timeout_seconds": 30})
+                self.capture("12c-second-route-settled")
+                baseline = "12c-second-route-settled"
         # Back while recording opens the Finish confirmation.
         self.key("Escape")
         self.capture("13-finish-confirm")
