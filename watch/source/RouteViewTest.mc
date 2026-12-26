@@ -1,6 +1,7 @@
 import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Test;
+import Toybox.WatchUi;
 
 // Run No Evil tests for the heading-up rotation and pan offset
 // (issues #22, #28). Excluded from normal builds.
@@ -245,42 +246,26 @@ function testRecordingIndicatorAndOverlayLayout(
 }
 
 (:test)
-function testBackOpensExitConfirmationWhenIdle(
+function testExitConfirmationResponseMapping(
         logger as Test.Logger) as Boolean {
     var view = new RouteView();
-    // No session: Back opens the exit confirmation instead of
-    // exiting at once, defaulting to Cancel so Enter (SET)
-    // right after a stray Back stays in the app.
-    var opened = !view.isRecordingActive()
+    // Idle: Back opens the system exit confirmation (pushed by
+    // RouteDelegate) instead of exiting at once, and the view
+    // itself does not handle Back in that state.
+    var idleOpens = !view.isRecordingActive()
         && !view.isOverlayOpen()
-        && view.onBackButton()
-        && view.isExitConfirmOpen()
-        && view.isOverlayOpen()
-        && RouteView.exitConfirmItems().size() == 2
-        && RouteView.exitConfirmItems()[0].equals("Exit")
-        && RouteView.exitConfirmItems()[1].equals("Cancel")
-        && view.exitConfirmIndex()
-            == RouteView.exitConfirmDefaultIndex()
-        && RouteView.exitConfirmItems()[view.exitConfirmIndex()]
-            .equals("Cancel");
-    // Selecting the default (Cancel) closes it and stays.
-    view.overlaySelect();
-    var cancelledBySelect = !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    // Reopen, move to Exit and back to Cancel (wrapping), then
-    // Back itself cancels the confirmation. Exit is never
-    // selected here: it would terminate the test runner.
-    view.onBackButton();
-    view.overlayMove(1);
-    var wrappedToExit = view.exitConfirmIndex() == 0;
-    view.overlayMove(-1);
-    var backToCancel = view.exitConfirmIndex()
-        == RouteView.exitConfirmDefaultIndex();
-    var cancelledByBack = view.onBackButton()
-        && !view.isExitConfirmOpen()
-        && !view.isOverlayOpen();
-    var ok = opened && cancelledBySelect && wrappedToExit
-        && backToCancel && cancelledByBack;
+        && view.shouldOpenExitConfirmation()
+        && !view.onBackButton();
+    // The prompt is inverted ("Stay") because Enter
+    // confirms and Down rejects with no configurable default:
+    // Enter (CONFIRM_YES) right after a stray Back stays, and
+    // only a deliberate Down (CONFIRM_NO) exits. Exit itself
+    // is never triggered here: it would terminate the runner.
+    var enterStays = !RouteView.exitConfirmationShouldExit(
+        WatchUi.CONFIRM_YES);
+    var downExits = RouteView.exitConfirmationShouldExit(
+        WatchUi.CONFIRM_NO);
+    var ok = idleOpens && enterStays && downExits;
     logger.debug("exit confirmation ok = " + ok);
     return ok;
 }
