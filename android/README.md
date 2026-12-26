@@ -38,6 +38,17 @@ the activity while navigating.
   file shows the reason and sends nothing, so an old route is
   never restarted by a bad file. Waypoints in the file are
   counted but not drawn as separate markers yet.
+- Go to start (issue #114): after a GPX file parses, choose
+  "Go to start, then follow GPX" or "Send GPX route only".
+  Go-to-start routes from the current position to the GPX
+  start with Google Routes and combines approach + GPX into
+  one route line in one transfer, so guidance/remaining
+  distance run continuously over the junction and recording
+  starts exactly once. Within 50 m of the start the approach
+  (and the Routes call) is omitted. A failed approach route
+  sends nothing instead of silently dropping the guidance.
+  This path needs precise-location permission and the API
+  key, like a Google share.
 - In-app place search (issue #105): type a station, shop or
   address, pick a candidate (name, address, distance from here)
   and confirm it before the activity picker; a same-named place
