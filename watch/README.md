@@ -100,15 +100,39 @@ past the last turn the next-turn line reads "--". Values are rounded
 to the nearest 10m below 1km, then shown as km with one decimal
 (whole km from 10km).
 
-Turn vibration (issue #4): route vertices where the bearing changes
-by at least 30 degrees (with both adjacent segments at least 20m
-long) count as turns. Coming within 50m of a turn vibrates once:
-two short pulses for a left turn, one long pulse for a right turn.
-The same turn does not vibrate again until you have moved more
-than 100m away from it and come back. Detection lives in
-`source/TurnDetector.mc`; alert firing also prints
-`Turn alert: left/right` to the console, which is how firing is
-confirmed in the simulator (vibration cannot be felt there).
+Turn vibration (issues #4, #63): route vertices where the bearing
+changes by at least 30 degrees (with both adjacent segments at
+least 20m long) count as turns. A corner within 20m of the route
+start also counts when it is at least 8m along the route with a
+long outgoing segment, since its incoming segment is short only
+because the route just began. Only the next unpassed turn is an
+alert candidate: it vibrates once when it comes within 50m ahead
+along the route (two short pulses for a left turn, one long pulse
+for a right turn), and passing it (progress more than 2m beyond
+the corner) moves the candidate to the following turn, so close
+consecutive corners vibrate in route order, once each. A corner
+jumped over between GPS fixes is passed silently instead of
+vibrating late. The same turn does not vibrate again until you
+have backtracked more than 100m before it along the route and
+come back; while you are more than 50m from the route line, turn
+alert state is frozen until you are back near the route.
+Detection lives in `source/TurnDetector.mc`; alert firing also
+prints `Turn alert: left/right` to the console, which is how
+firing is confirmed in the simulator (vibration cannot be felt
+there).
+
+Using the Routes API maneuver data instead of geometry was
+evaluated for issue #63 and deferred: Compute Routes can return
+per-step `navigationInstruction.maneuver` values, but both call
+sites (phone `GoogleRoutesRouter`, watch reroute) currently
+request only distance/duration/polyline in the field mask, so
+adopting maneuvers means a field-mask change, a phone-to-watch
+protocol addition to carry the turn list, and watch memory for
+it, while GPX/imported and watch-rerouted routes would still need
+the geometry detector as a fallback. The geometry detector with
+next-turn sequencing covers the observed failures; revisit
+maneuvers if real walks show missed or phantom turns that
+geometry cannot distinguish.
 
 
 Note: if GPS puts you far from the sample route (more than twice the
