@@ -20,8 +20,8 @@ import java.io.File
  * `build/payload-fixture/route-payload-chunks.jsonl` (one JSON array
  * per chunk message, in send order) so the watch side can replay
  * the exact phone output in the Connect IQ simulator without a
- * phone. That file is the phone->watch injection point until a
- * debug-only TETHERED transport exists; see
+ * phone. The activity-level equivalent is the debug mock seam
+ * (issue #100, MockInjectionRobolectricTest); see
  * docs/android-simulator-tests.md.
  */
 class RecordedRoutePipelineTest {

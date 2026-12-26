@@ -33,7 +33,17 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     // Created in onCreate: the activity is not attached yet during
     // field initialization, so applicationContext is unavailable.
-    private lateinit var sender: ConnectIqGarminRouteSender
+    private lateinit var sender: GarminRouteSender
+
+    /**
+     * Debug-only mock injection for this share, if any (#100).
+     * Always null in release builds: the release DebugMockSeam
+     * stub never returns one.
+     */
+    private var mockInjection: MockInjection? = null
+
+    /** True while [sender] is a debug mock sender. */
+    private var senderIsMock = false
 
     /** Latest-share gate so stale background work cannot send (#59). */
     private val shareGate = ShareGenerationGate()
@@ -158,11 +168,22 @@ class MainActivity : Activity() {
         activityPicker = null
         permissionDialog?.dismiss()
         permissionDialog = null
+        // Debug builds may inject recorded responses / location /
+        // transport for simulator E2E tests (#100); release
+        // builds always get null here and take the path below
+        // unchanged.
+        mockInjection = DebugMockSeam.fromIntent(intent)
         if (shared.isNullOrBlank()) {
+            mockInjection = null
             pendingSharedText = null
             status.text = "Maps to Instinct ${BuildConfig.VERSION_NAME} " +
                 "(${BuildConfig.GIT_COMMIT})\n" +
                 "Share a destination from Google Maps to this app."
+            return
+        }
+        if (mockInjection?.origin != null) {
+            // An injected origin needs no location permission.
+            showActivityPicker(shared)
             return
         }
         when (locationPermissionState()) {
@@ -377,6 +398,18 @@ class MainActivity : Activity() {
     }
 
     private fun startProcessing(shared: String, activityType: ActivityType) {
+        val mock = mockInjection
+        if (mock != null) {
+            sender.cancel()
+            sender = DebugMockSeam.createSender(this, mock)
+            senderIsMock = true
+        } else if (senderIsMock) {
+            // A normal share after a mock share goes back to the
+            // production WIRELESS sender.
+            sender.cancel()
+            sender = ConnectIqGarminRouteSender(this)
+            senderIsMock = false
+        }
         processingInFlight = true
         val generation = shareGate.next()
         val shareStartedAtMs = SystemClock.elapsedRealtime()
@@ -392,7 +425,7 @@ class MainActivity : Activity() {
                 val originError = AtomicReference<Exception?>(null)
                 val originThread = thread {
                     try {
-                        originRef.set(currentLocation())
+                        originRef.set(mock?.origin ?: currentLocation())
                     } catch (e: Exception) {
                         originError.set(e)
                     }
@@ -421,12 +454,16 @@ class MainActivity : Activity() {
                     SystemClock.elapsedRealtime() - resolveStartedAtMs
 
                 val routeStartedAtMs = SystemClock.elapsedRealtime()
-                val route = GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
-                    .fetchRoute(
-                        origin,
-                        resolvedDestination,
-                        activityType.routesTravelMode,
-                    )
+                val route = if (mock?.routesResponseJson != null) {
+                    GoogleRoutesRouter.parseResponse(mock.routesResponseJson)
+                } else {
+                    GoogleRoutesRouter(BuildConfig.GOOGLE_ROUTES_API_KEY)
+                        .fetchRoute(
+                            origin,
+                            resolvedDestination,
+                            activityType.routesTravelMode,
+                        )
+                }
                 if (route.points.size < 2 ||
                     route.distanceMeters <= ALREADY_ARRIVED_MAX_METERS
                 ) {
@@ -453,7 +490,16 @@ class MainActivity : Activity() {
                 // request must not lose the route itself. The failure
                 // reason travels with the send so the final status can
                 // say why there is no underlay (issue #21).
-                val roadResult = OverpassRoads().fetchRoadsResult(simplified)
+                val roadResult = if (mock?.overpassResponseJson != null) {
+                    OverpassRoads(
+                        endpoints = listOf(
+                            "https://overpass.example.invalid/api/interpreter",
+                        ),
+                        queryPoster = { _, _, _ -> mock.overpassResponseJson },
+                    ).fetchRoadsResult(simplified)
+                } else {
+                    OverpassRoads().fetchRoadsResult(simplified)
+                }
                 val roadsLabel = if (roadResult.attempts.size > 1) {
                     "roads [" + roadResult.attempts.joinToString(", ") {
                         "${it.endpointHost} ${formatSeconds(it.elapsedMs)} ${it.outcome}"
