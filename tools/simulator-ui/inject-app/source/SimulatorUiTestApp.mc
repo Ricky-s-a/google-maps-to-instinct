@@ -32,6 +32,8 @@ class SimulatorUiTestApp extends Application.AppBase {
     private var _receiver as RouteReceiver;
     private var _timer as Timer.Timer?;
     private var _timer2 as Timer.Timer?;
+    private var _timerOffRoute as Timer.Timer?;
+    private var _timerBackOnRoute as Timer.Timer?;
 
     function initialize() {
         AppBase.initialize();
@@ -44,6 +46,18 @@ class SimulatorUiTestApp extends Application.AppBase {
         _timer = new Timer.Timer();
         (_timer as Timer.Timer).start(method(:injectChunks),
                                       3000, false);
+        if (InjectedChunks.first().size() == 0) {
+            // Off-route excursion (issue #109), synthetic route
+            // only: the Android chunk route's geometry is not
+            // known here. The driver waits for the "Off route"
+            // and "Back on route" console markers.
+            _timerOffRoute = new Timer.Timer();
+            (_timerOffRoute as Timer.Timer).start(
+                method(:injectOffRoute), 9000, false);
+            _timerBackOnRoute = new Timer.Timer();
+            (_timerBackOnRoute as Timer.Timer).start(
+                method(:injectBackOnRoute), 35000, false);
+        }
         if (InjectedChunks.second().size() > 0) {
             // Consecutive re-share: the second Android transfer
             // replaces the first route while recording continues.
@@ -81,6 +95,24 @@ class SimulatorUiTestApp extends Application.AppBase {
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 0));
         System.println("SIMUI injection done");
+    }
+
+    // Sustained position about 100m south of the synthetic
+    // route start, with synthetic timestamps spanning the 10s
+    // confirmation window, through the production position
+    // pipeline (RouteView.onGpsMeters).
+    function injectOffRoute() as Void {
+        var nowMs = System.getTimer();
+        _view.onGpsMeters(0.0, -100.0, nowMs);
+        _view.onGpsMeters(0.0, -100.0, nowMs + 11000);
+        System.println("SIMUI off-route injected");
+    }
+
+    // Back on the first synthetic segment (midpoint of
+    // (0, 0) -> (70, 380)), which clears the banner.
+    function injectBackOnRoute() as Void {
+        _view.onGpsMeters(35.0, 190.0, System.getTimer() + 12000);
+        System.println("SIMUI back-on-route injected");
     }
 
     function injectSecondChunks() as Void {

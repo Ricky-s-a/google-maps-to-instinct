@@ -83,6 +83,23 @@ class TurnDetector {
     // position in meters from the route origin (projection onto
     // the nearest segment, clamped to the segment ends).
     function progressMeters(xMeters as Float, yMeters as Float) as Float {
+        return nearestProjection(xMeters, yMeters)[0];
+    }
+
+    // Shortest distance from the position to the route polyline
+    // (issue #109, off-route detection). Same nearest-segment
+    // projection as progressMeters, so the two never disagree
+    // about which leg of a self-crossing route is nearest.
+    function nearestDistanceMeters(xMeters as Float,
+                                   yMeters as Float) as Float {
+        return nearestProjection(xMeters, yMeters)[1];
+    }
+
+    // [progress along route, distance to route] for the nearest
+    // point on the polyline.
+    private function nearestProjection(xMeters as Float,
+                                       yMeters as Float)
+            as Array<Float> {
         var bestDistanceSquared = -1.0;
         var bestProgress = 0.0;
         for (var i = 1; i < _data.routePointCount; i += 1) {
@@ -113,7 +130,9 @@ class TurnDetector {
                     + fraction * (_cumulativeMeters[i] - _cumulativeMeters[i - 1]);
             }
         }
-        return bestProgress.toFloat();
+        var bestDistance = bestDistanceSquared > 0.0
+            ? Math.sqrt(bestDistanceSquared).toFloat() : 0.0;
+        return [bestProgress.toFloat(), bestDistance];
     }
 
     // Distance along the route from the position to the destination.

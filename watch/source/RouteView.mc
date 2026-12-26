@@ -53,6 +53,13 @@ class RouteView extends WatchUi.View {
     // existing pan entry point is preserved when not recording
     // and stays one menu item away while recording.
     private var _recorder as ActivityRecorder = new ActivityRecorder();
+    // Off-route detection (issue #109) and the last position in
+    // route meters, fed by onPosition (real GPS) or directly by
+    // the simulator injection app through onGpsMeters. The map
+    // and subdisplay read this instead of converting the GPS
+    // fix on every redraw, so both paths behave identically.
+    private var _offRoute as OffRouteDetector = new OffRouteDetector();
+    private var _lastGpsMeters as Array<Float>?;
     private var _menuOpen as Boolean = false;
     private var _menuIndex as Number = 0;
     private var _confirmIndex as Number = 0;
@@ -77,6 +84,10 @@ class RouteView extends WatchUi.View {
         _menuOpen = false;
         _data = data;
         _turnDetector = new TurnDetector(data);
+        // The old route's excursion state and last position are
+        // meaningless in the new route's coordinates.
+        _offRoute.reset();
+        _lastGpsMeters = null;
         System.println("Route received: " + data.routePointCount
                        + " points, " + data.distanceMeters + " m, "
                        + data.roadCount + " roads, activity code "
@@ -414,12 +425,44 @@ class RouteView extends WatchUi.View {
         }
         if (_position != null) {
             var gps = gpsMeters();
-            var direction = _turnDetector.checkPosition(gps[0], gps[1]);
-            if (direction != 0) {
-                vibrateForTurn(direction);
-            }
+            onGpsMeters(gps[0], gps[1], nowMs);
         }
         WatchUi.requestUpdate();
+    }
+
+    // Position pipeline shared by real GPS fixes and the
+    // simulator injection app (issue #109): turn alerts and
+    // off-route detection both run here, so an injected
+    // position exercises exactly the production path. nowMs is
+    // a millisecond timestamp (System.getTimer for real fixes;
+    // synthetic values let the injection app confirm an
+    // excursion without waiting out the 10s window).
+    function onGpsMeters(xMeters as Float, yMeters as Float,
+                         nowMs as Number) as Void {
+        _lastGpsMeters = [xMeters, yMeters];
+        var direction = _turnDetector.checkPosition(xMeters, yMeters);
+        if (direction != 0) {
+            vibrateForTurn(direction);
+        }
+        var distance = _turnDetector.nearestDistanceMeters(
+            xMeters, yMeters);
+        var transition = _offRoute.update(distance, nowMs);
+        if (transition == 1) {
+            vibrateOffRoute();
+        } else if (transition == -1) {
+            System.println("Back on route");
+        }
+        WatchUi.requestUpdate();
+    }
+
+    function isOffRoute() as Boolean {
+        return _offRoute.isOffRoute();
+    }
+
+    // Last known position in route meters, or null before the
+    // first fix (and right after a new route arrives).
+    function lastGpsMeters() as Array<Float>? {
+        return _lastGpsMeters;
     }
 
     // Current GPS position in meters east/north of the route origin.
@@ -441,6 +484,23 @@ class RouteView extends WatchUi.View {
     // distinguishable without looking at the screen. The println
     // makes alert firing visible in the simulator console, where
     // vibration itself cannot be felt.
+    // Off-route alert (issue #109): three long pulses, distinct
+    // from both turn patterns (two short / one long), fired
+    // once when the excursion is confirmed. The println is the
+    // simulator-visible marker, as with turn alerts.
+    private function vibrateOffRoute() as Void {
+        System.println("Off route");
+        if (Attention has :vibrate) {
+            Attention.vibrate([
+                new Attention.VibeProfile(100, 300),
+                new Attention.VibeProfile(0, 150),
+                new Attention.VibeProfile(100, 300),
+                new Attention.VibeProfile(0, 150),
+                new Attention.VibeProfile(100, 300)
+            ]);
+        }
+    }
+
     private function vibrateForTurn(direction as Number) as Void {
         System.println("Turn alert: " + (direction < 0 ? "left" : "right"));
         if (Attention has :vibrate) {
@@ -668,9 +728,9 @@ class RouteView extends WatchUi.View {
         var centerY = _data.centerY;
         var gpsX = 0.0;
         var gpsY = 0.0;
-        var hasGps = _position != null;
+        var hasGps = _lastGpsMeters != null;
         if (hasGps) {
-            var gps = gpsMeters();
+            var gps = _lastGpsMeters as Array<Float>;
             gpsX = gps[0];
             gpsY = gps[1];
             var dxMeters = gpsX - _data.centerX;
@@ -880,6 +940,10 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
+        if (_offRoute.isOffRoute()) {
+            drawOffRouteBanner(dc, width, height);
+        }
+
         // No REC / PAUSE / elapsed indicator on the map
         // (issue #102): it gets in the way while navigating.
         // Elapsed time and the paused state live on the
@@ -888,6 +952,34 @@ class RouteView extends WatchUi.View {
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
         }
+    }
+
+    // Off-route banner layout: [x, y, width, height], centered
+    // below the map center and above the version label and
+    // bottom labels (simulator screenshot: at height-58 the
+    // banner covered the version/commit text), clear of the
+    // subdisplay and the north badge.
+    static function offRouteBannerLayout(width as Number,
+                                         height as Number)
+            as Array<Number> {
+        return [(width - 104) / 2, height - 80, 104, 22];
+    }
+
+    // Inverted banner while off route (issue #109), drawn over
+    // the map so it is visible at any zoom; it disappears as
+    // soon as the position is back within the return threshold.
+    private function drawOffRouteBanner(dc as Graphics.Dc,
+                                        width as Number,
+                                        height as Number) as Void {
+        var layout = offRouteBannerLayout(width, height);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(width / 2, layout[1] + layout[3] / 2,
+                    Graphics.FONT_XTINY, "OFF ROUTE",
+                    Graphics.TEXT_JUSTIFY_CENTER
+                    | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
     }
 
     // Recording menu / finish confirmation overlay
@@ -975,8 +1067,8 @@ class RouteView extends WatchUi.View {
         var nextTurnText = "--";
         var remainingText = "--";
         var nextDirection = 0;
-        if (_position != null) {
-            var gps = gpsMeters();
+        if (_lastGpsMeters != null) {
+            var gps = _lastGpsMeters as Array<Float>;
             var nextTurn = _turnDetector.nextTurnMeters(gps[0], gps[1]);
             if (nextTurn != null) {
                 nextTurnText = formatDistance(nextTurn);
