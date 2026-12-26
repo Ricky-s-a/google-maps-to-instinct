@@ -53,6 +53,10 @@ internal object DebugMockSeam {
         "com.ricky.mapsinstinct.mock.OVERPASS_JSON"
     const val EXTRA_TRANSPORT = "com.ricky.mapsinstinct.mock.TRANSPORT"
     const val EXTRA_PLACES_JSON = "com.ricky.mapsinstinct.mock.PLACES_JSON"
+    const val EXTRA_ROUTES_JSON_BICYCLE =
+        "com.ricky.mapsinstinct.mock.ROUTES_JSON_BICYCLE"
+    const val EXTRA_ROUTES_JSON_DRIVE =
+        "com.ricky.mapsinstinct.mock.ROUTES_JSON_DRIVE"
 
     fun fromIntent(intent: Intent?): MockInjection? {
         if (intent == null || !intent.getBooleanExtra(EXTRA_ENABLED, false)) {
@@ -79,6 +83,14 @@ internal object DebugMockSeam {
                 ?.takeIf { it.isNotBlank() },
             placesResponseJson = intent.getStringExtra(EXTRA_PLACES_JSON)
                 ?.takeIf { it.isNotBlank() },
+            routesResponseJsonByMode = buildMap {
+                intent.getStringExtra(EXTRA_ROUTES_JSON_BICYCLE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { put("BICYCLE", it) }
+                intent.getStringExtra(EXTRA_ROUTES_JSON_DRIVE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { put("DRIVE", it) }
+            },
             transport = when (
                 intent.getStringExtra(EXTRA_TRANSPORT)?.lowercase()
             ) {
