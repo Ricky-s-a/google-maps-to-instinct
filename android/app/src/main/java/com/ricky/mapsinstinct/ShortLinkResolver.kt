@@ -22,12 +22,19 @@ object ShortLinkResolver {
 
     const val MAX_REDIRECTS = 5
 
-    fun resolve(startUrl: String, fetchRedirect: (String) -> String?): GeoPoint? {
+    fun resolve(startUrl: String, fetchRedirect: (String) -> String?): GeoPoint? =
+        resolveRoute(startUrl, fetchRedirect)?.destination
+
+    /** Like [resolve], keeping ordered multi-stop intermediates (#110). */
+    fun resolveRoute(
+        startUrl: String,
+        fetchRedirect: (String) -> String?,
+    ): SharedRoute? {
         var current = startUrl
         val visited = mutableSetOf<String>()
         var redirectsFollowed = 0
         while (true) {
-            DestinationExtractor.extract(current)?.let { return it }
+            DestinationExtractor.extractRoute(current)?.let { return it }
             if (!visited.add(current)) return null
             if (redirectsFollowed >= MAX_REDIRECTS) return null
             val location = fetchRedirect(current) ?: return null

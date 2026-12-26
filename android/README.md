@@ -17,7 +17,13 @@ the activity while navigating.
   app rejects version 3 chunks, so update the watch app before
   this app; a version 3 watch still accepts version 1/2 chunks
   from an old phone app (version 1 = no recording).
-- Destination extraction from shared text / resolved short links: implemented, unit-tested
+- Destination extraction from shared text / resolved short links: implemented, unit-tested.
+  Multi-stop directions shares (issue #110) keep their ordered
+  intermediate stops: coordinate stops go to the Routes API
+  `intermediates` field and the watch shows one route line through
+  them (no waypoint markers / arrival detection, no protocol
+  change). A name-only stop fails closed instead of being dropped
+  or guessed; confirmed name resolution is issue #58.
 - Google Routes API routing (WALK, or BICYCLE for Cycling) +
   Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
