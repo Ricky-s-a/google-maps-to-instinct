@@ -7,9 +7,11 @@
 #    Routes/Overpass -> payload) and write the chunk files to
 #    android/app/build/e2e-fixture/.
 # 2. The simulator UI harness replays those exact chunks into
-#    the Connect IQ simulator through RouteReceiver, including
-#    a consecutive second transfer replacing the first route,
-#    and asserts on screenshots.
+#    the Connect IQ simulator through RouteReceiver -- route
+#    transfer first, then its protocol v5 road-underlay
+#    follow-up (issue #65), whose merge on the watch is
+#    asserted -- including a consecutive second share
+#    replacing the first route, and asserts on screenshots.
 #
 # The direct TETHERED transport (Android emulator -> watch
 # simulator over adb forward tcp:7381) needs a PC emulator with

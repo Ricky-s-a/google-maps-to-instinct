@@ -108,11 +108,21 @@ tools/simulator-ui/run-e2e-alternative.sh
 
 The chunk file is one JSON array per chunk message in send
 order, as written by the Android debug mock seam's file sender
-(or the recorded-pipeline tests). The driver validates the
-chunk headers, generates a copy of the inject app carrying the
-exact arrays, and feeds them through `RouteReceiver`; with
-`--chunks-file-2` a second transfer follows 18 s in and must
-visibly replace the first route (consecutive re-share).
+(or the recorded-pipeline tests). Since issue #65 that is a
+route transfer (protocol v3, or v4 with detailed-map layers)
+followed by its road-underlay follow-up as a second, protocol
+v5 transfer appended after the route chunks (own transfer id,
+no recording request, same route points). The driver validates
+each transfer's chunk headers and stream, including that the
+v5 underlay carries the preceding route (the watch silently
+drops one that does not), generates a copy of the inject app
+carrying the exact arrays, and feeds them through
+`RouteReceiver` in send order; the scenario asserts the
+watch's `Underlay applied` marker so a dropped underlay cannot
+pass unnoticed (issue #158). With `--chunks-file-2` a second
+share (route plus its own v5 follow-up) follows 33 s in and
+must visibly replace the first route (consecutive re-share);
+its transfer ids must differ from the first file's.
 
 The official end-to-end alternative is Garmin's ADB simulator
 connection: the Android debug build's mock seam has a TETHERED
@@ -144,4 +154,5 @@ GitHub Actions has no Connect IQ SDK, no device definition
 (download requires a Garmin login) and no signing key, so the
 simulator run itself is PC-local only, like the watch unit tests.
 CI shellchecks the wrapper, byte-compiles the driver and runs the
-image-helper unit tests (`test_x11_capture.py`).
+image-helper and chunk-injection unit tests
+(`test_x11_capture.py`, `test_chunk_injection.py`).
