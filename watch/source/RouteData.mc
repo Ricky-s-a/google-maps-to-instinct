@@ -1,9 +1,19 @@
 import Toybox.Lang;
 import Toybox.Math;
 
-// A route plus road underlay in the phone -> watch wire format
-// (protocol version 2, see RoutePayload.kt on the Android side;
-// version 1 chunks are still accepted, with no recording).
+// A route plus road underlay, or a route-less surrounding map
+// (issue #107), in the phone -> watch wire format (protocol
+// version 3, see RoutePayload.kt on the Android side; version 1
+// chunks are still accepted, with no recording).
+//
+// routePointCount == 0 means surrounding-map mode: there is no
+// route, no next turn and no remaining distance. The origin is
+// the map center (the phone's location when it fetched the
+// roads) and distanceMeters carries the coverage radius in
+// meters instead of a route distance, so the view can tell when
+// the current position has left the fetched area. An older watch
+// app rejects route-less streams (its routePointCount >= 2 check
+// fails) and acknowledges -1, so update the watch app first.
 //
 // Everything lives in one flat Array<Number> stream to keep memory
 // and allocation low on the 96 KB watch-app budget:
@@ -53,13 +63,25 @@ class RouteData {
         routeOffset = RouteData.STREAM_HEADER_INTS + roadCount;
         roadsOffset = routeOffset + routePointCount * 2;
 
-        var minX = routeX(0);
+        // Bounding box over the route points, or over the road
+        // points in surrounding-map mode, or empty (0, 0).
+        var pointCount = routePointCount > 0
+            ? routePointCount : roadPointCount;
+        var pointOffset = routePointCount > 0
+            ? routeOffset : roadsOffset;
+        if (pointCount == 0) {
+            centerX = 0.0;
+            centerY = 0.0;
+            radiusMeters = 0.0;
+            return;
+        }
+        var minX = stream[pointOffset];
         var maxX = minX;
-        var minY = routeY(0);
+        var minY = stream[pointOffset + 1];
         var maxY = minY;
-        for (var i = 1; i < routePointCount; i += 1) {
-            var x = routeX(i);
-            var y = routeY(i);
+        for (var i = 1; i < pointCount; i += 1) {
+            var x = stream[pointOffset + i * 2];
+            var y = stream[pointOffset + i * 2 + 1];
             if (x < minX) { minX = x; }
             if (x > maxX) { maxX = x; }
             if (y < minY) { minY = y; }
@@ -71,6 +93,19 @@ class RouteData {
         var halfHeight = (maxY - minY) / 2.0;
         radiusMeters = Math.sqrt(halfWidth * halfWidth
                                  + halfHeight * halfHeight).toFloat();
+    }
+
+    // True when this payload carries a route to navigate;
+    // false for a surrounding map (issue #107) and for the
+    // empty initial state.
+    function hasRoute() as Boolean {
+        return routePointCount >= 2;
+    }
+
+    // Coverage radius of a surrounding map in meters (the
+    // distanceMeters field, reused in route-less mode).
+    function mapRadiusMeters() as Number {
+        return hasRoute() ? 0 : distanceMeters;
     }
 
     function routeX(index as Number) as Number {
@@ -92,7 +127,7 @@ class RouteData {
     // header 6 ints, at most 500 route points, 750 roads, 1500
     // road points, coordinates within 1000000 m of the origin.
     static function fromStream(streamIn as Array<Number>) as RouteData? {
-        if (streamIn.size() < 6 + 4) {
+        if (streamIn.size() < 6) {
             return null;
         }
         var routePoints = streamIn[0];
@@ -101,7 +136,9 @@ class RouteData {
         var distance = streamIn[3];
         var originLat = streamIn[4];
         var originLon = streamIn[5];
-        if (routePoints < 2 || routePoints > 500
+        // 0 route points is surrounding-map mode (issue #107);
+        // 1 point is never valid.
+        if (routePoints == 1 || routePoints < 0 || routePoints > 500
                 || roads < 0 || roads > 750
                 || roadPoints < 0 || roadPoints > 1500
                 || distance < 0
@@ -135,8 +172,18 @@ class RouteData {
         return new RouteData(streamIn);
     }
 
-    // Built-in sample near Kanamachi, Tokyo, shown until the first
-    // real route arrives from the phone. Same geometry as the
+    // Empty initial state (issue #107): no route and no map yet.
+    // The view shows a "no route" prompt instead of a sample
+    // route that could be mistaken for a real one. Origin 0, 0
+    // is not a real place here; the view must not convert GPS
+    // fixes against it until hasData is true.
+    static function empty() as RouteData {
+        return new RouteData([0, 0, 0, 0, 0, 0]);
+    }
+
+    // Built-in sample near Kanamachi, Tokyo, kept as a test
+    // fixture only (issue #107 removed it from the display).
+    // Same geometry as the
     // original lat/lon prototype, converted to meters from the
     // route start (35.7638, 139.8698): 7 route points, 10 roads of
     // 3 points each, 984 m.

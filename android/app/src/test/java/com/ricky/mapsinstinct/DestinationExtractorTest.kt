@@ -8,6 +8,8 @@ class DestinationExtractorTest {
 
     private val tokyoStation = GeoPoint(35.681236, 139.767125)
     private val skytree = GeoPoint(35.710063, 139.810700)
+    private val ueno = GeoPoint(35.714167, 139.777222)
+    private val asakusa = GeoPoint(35.714722, 139.796667)
 
     @Test fun extractsPlaceDataSegment() {
         val text = "Tokyo Station https://www.google.com/maps/place/Tokyo/@35.68,139.76,17z/data=!3d35.681236!4d139.767125"
@@ -130,4 +132,102 @@ class DestinationExtractorTest {
         )
     }
 
+    // --- Multi-stop shares (issue #110) ---
+
+    @Test fun extractsOrderedIntermediatesFromDirectionsPath() {
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "35.714167,139.777222/35.714722,139.796667/" +
+            "35.710063,139.810700/@35.70,139.79,13z"
+        val route = DestinationExtractor.extractRoute(text)
+        assertEquals(skytree, route?.destination)
+        assertEquals(listOf(ueno, asakusa), route?.intermediates)
+        // extract() still reports the final destination, not a stop.
+        assertEquals(skytree, DestinationExtractor.extract(text))
+    }
+
+    @Test fun extractsIntermediatesWhenOriginIsOmitted() {
+        // Empty first segment: the next segment is a stop, not the
+        // origin, so it must not be dropped.
+        val text = "https://www.google.com/maps/dir//35.714167,139.777222/" +
+            "35.710063,139.810700/@35.70,139.79,13z"
+        val route = DestinationExtractor.extractRoute(text)
+        assertEquals(skytree, route?.destination)
+        assertEquals(listOf(ueno), route?.intermediates)
+    }
+
+    @Test fun namedOriginWithCoordinateStopsIsAccepted() {
+        val text = "https://www.google.com/maps/dir/Tokyo+Station/" +
+            "35.714167,139.777222/35.710063,139.810700/@35.70,139.79,13z"
+        val route = DestinationExtractor.extractRoute(text)
+        assertEquals(skytree, route?.destination)
+        assertEquals(listOf(ueno), route?.intermediates)
+    }
+
+    @Test fun nameOnlyIntermediateFailsClosed() {
+        // A named stop must not be dropped (routing straight to the
+        // destination) or guessed: the whole share fails (#58 owns
+        // confirmed name resolution).
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "Ueno+Station/35.710063,139.810700/@35.70,139.79,13z"
+        assertNull(DestinationExtractor.extractRoute(text))
+        assertNull(DestinationExtractor.extract(text))
+    }
+
+    @Test fun nameOnlyDestinationAfterCoordinateStopFailsClosed() {
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "35.714167,139.777222/Tokyo+Skytree/@35.70,139.79,13z"
+        assertNull(DestinationExtractor.extractRoute(text))
+    }
+
+    @Test fun extractsWaypointsQueryInOrder() {
+        val text = "https://www.google.com/maps/dir/?api=1" +
+            "&origin=35.681236,139.767125" +
+            "&waypoints=35.714167,139.777222%7C35.714722,139.796667" +
+            "&destination=35.710063,139.810700"
+        val route = DestinationExtractor.extractRoute(text)
+        assertEquals(skytree, route?.destination)
+        assertEquals(listOf(ueno, asakusa), route?.intermediates)
+    }
+
+    @Test fun nameOnlyWaypointQueryFailsClosed() {
+        val text = "https://www.google.com/maps/dir/?api=1" +
+            "&waypoints=Ueno+Station&destination=35.710063,139.810700"
+        assertNull(DestinationExtractor.extractRoute(text))
+    }
+
+    @Test fun waypointPlaceIdsOnlyFailsClosed() {
+        val text = "https://www.google.com/maps/dir/?api=1" +
+            "&waypoint_place_ids=ChIJexample&destination=35.710063,139.810700"
+        assertNull(DestinationExtractor.extractRoute(text))
+    }
+
+    @Test fun extractsLegacyDaddrStopChain() {
+        val text = "https://www.google.com/maps/dir/?saddr=35.681236,139.767125" +
+            "&daddr=35.714167,139.777222+to:35.710063,139.810700"
+        val route = DestinationExtractor.extractRoute(text)
+        assertEquals(skytree, route?.destination)
+        assertEquals(listOf(ueno), route?.intermediates)
+    }
+
+    @Test fun waypointsWithoutDestinationFailsClosed() {
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "35.710063,139.810700?waypoints=35.714167,139.777222"
+        assertNull(DestinationExtractor.extractRoute(text))
+    }
+
+    @Test fun tooManyIntermediatesFailsClosed() {
+        val stops = (1..26).joinToString("/") { "35.71$it,139.79$it" }
+        val text = "https://www.google.com/maps/dir/35.681236,139.767125/" +
+            "$stops/35.710063,139.810700/@35.70,139.79,13z"
+        assertNull(DestinationExtractor.extractRoute(text))
+    }
+
+    @Test fun singleDestinationHasNoIntermediates() {
+        val route = DestinationExtractor.extractRoute(
+            "https://www.google.com/maps/dir/35.681236,139.767125/" +
+                "35.710063,139.810700/@35.695,139.780,14z",
+        )
+        assertEquals(skytree, route?.destination)
+        assertEquals(emptyList<GeoPoint>(), route?.intermediates)
+    }
 }

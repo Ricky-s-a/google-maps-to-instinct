@@ -102,10 +102,27 @@ class OverpassRoads(
     private val hedgeDelayMs: Long = HEDGE_DELAY_MS,
 ) {
 
+    /**
+     * Surrounding-map fetch (issue #107): one box of
+     * [SURROUNDING_RADIUS_METERS] half-side around [center],
+     * including paths/tracks/steps (trails matter without a
+     * route to follow) but not service roads. Manual sends
+     * only; there is no continuous re-fetch, so transfer and
+     * battery cost stay bounded by the user's taps. Blocking;
+     * call from a background thread. Never throws.
+     */
+    fun fetchSurroundingRoadsResult(center: GeoPoint): RoadFetchResult =
+        fetchRoadsResult(
+            listOf(center),
+            paddingMeters = SURROUNDING_RADIUS_METERS,
+            highwayClasses = SURROUNDING_HIGHWAY_CLASSES,
+        )
+
     /** Blocking; call from a background thread. Never throws. */
     fun fetchRoadsResult(
         routePoints: List<GeoPoint>,
         paddingMeters: Double = DEFAULT_PADDING_METERS,
+        highwayClasses: List<String>? = null,
     ): RoadFetchResult {
         val startedMs = nowMs()
         val deadlineMs = startedMs + totalBudgetMs
@@ -128,7 +145,10 @@ class OverpassRoads(
             val attemptBudgetMs = minOf(MAX_ATTEMPT_BUDGET_MS, remainingMs)
             val serverTimeoutSeconds =
                 maxOf(1L, (attemptBudgetMs + 999) / 1_000).toInt()
-            val query = buildQuery(routePoints, paddingMeters, serverTimeoutSeconds)
+            val query = buildQuery(
+                routePoints, paddingMeters, serverTimeoutSeconds,
+                highwayClasses,
+            )
             val attemptStartedMs = nowMs()
             lastStartMs = attemptStartedMs
             val thread = Thread {
@@ -325,6 +345,15 @@ class OverpassRoads(
 
         const val DEFAULT_PADDING_METERS = 250.0
 
+        /**
+         * Surrounding-map half-side (issue #107): an 800 m box
+         * matches the watch's 800 m zoom level. Measured in
+         * issue #111: a dense urban box fills the 600-point
+         * budget (3 chunks); a larger box would mostly be cut
+         * by the budget instead of showing more detail.
+         */
+        const val SURROUNDING_RADIUS_METERS = 400.0
+
         /** Route chunk length for the corridor segment boxes. */
         const val SEGMENT_LENGTH_METERS = 1_000.0
 
@@ -350,8 +379,12 @@ class OverpassRoads(
         private val HIGHWAY_PRIORITY = listOf(
             "motorway", "trunk", "primary", "secondary", "tertiary",
             "unclassified", "residential", "living_street", "pedestrian",
-            "cycleway", "footway", "path", "service",
+            "cycleway", "footway", "path", "track", "steps", "service",
         )
+
+        /** Surrounding-map classes: trails in, service roads out. */
+        val SURROUNDING_HIGHWAY_CLASSES: List<String> =
+            HIGHWAY_PRIORITY - setOf("service")
 
         /** Route bounding box expanded by [paddingMeters] on every side. */
         fun boundingBox(points: List<GeoPoint>, paddingMeters: Double): BoundingBox {
@@ -453,8 +486,10 @@ class OverpassRoads(
             routePoints: List<GeoPoint>,
             paddingMeters: Double = DEFAULT_PADDING_METERS,
             serverTimeoutSeconds: Int = 15,
+            highwayClasses: List<String>? = null,
         ): String {
-            val classes = highwayClassesForRouteLength(routeLengthMeters(routePoints))
+            val classes = (highwayClasses
+                ?: highwayClassesForRouteLength(routeLengthMeters(routePoints)))
                 .joinToString("|")
             fun coord(value: Double) = String.format(Locale.US, "%.6f", value)
             val terms = segmentBoxes(routePoints, paddingMeters).joinToString("") { box ->

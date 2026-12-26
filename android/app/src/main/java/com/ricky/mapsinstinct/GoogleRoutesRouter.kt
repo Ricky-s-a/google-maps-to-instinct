@@ -20,8 +20,17 @@ class GoogleRoutesRouter(
     private val apiKey: String,
     private val endpoint: String = "https://routes.googleapis.com/directions/v2:computeRoutes",
 ) {
-    /** Blocking; call from a background thread. */
-    fun fetchRoute(from: GeoPoint, to: GeoPoint, travelMode: String = "WALK"): Route {
+    /**
+     * Blocking; call from a background thread. [intermediates] are
+     * ordered multi-stop waypoints (issue #110) the route must pass
+     * through; the result is still one route line to [to].
+     */
+    fun fetchRoute(
+        from: GeoPoint,
+        to: GeoPoint,
+        travelMode: String = "WALK",
+        intermediates: List<GeoPoint> = emptyList(),
+    ): Route {
         check(apiKey.isNotBlank()) {
             "Google Routes API key is not set. Copy android/secrets.properties.example " +
                 "to android/secrets.properties and fill in GOOGLE_ROUTES_API_KEY."
@@ -39,7 +48,7 @@ class GoogleRoutesRouter(
         )
         try {
             conn.outputStream.use {
-                it.write(buildRequestBody(from, to, travelMode).toByteArray())
+                it.write(buildRequestBody(from, to, travelMode, intermediates).toByteArray())
             }
             val code = conn.responseCode
             if (code != 200) {
@@ -65,9 +74,13 @@ class GoogleRoutesRouter(
             from: GeoPoint,
             to: GeoPoint,
             travelMode: String = "WALK",
+            intermediates: List<GeoPoint> = emptyList(),
         ): String {
             require(travelMode in setOf("WALK", "BICYCLE")) {
                 "Unsupported Routes travel mode: $travelMode"
+            }
+            require(intermediates.size <= DestinationExtractor.MAX_INTERMEDIATES) {
+                "Too many intermediate stops: ${intermediates.size}"
             }
             fun waypoint(point: GeoPoint) = JSONObject().put(
                 "location",
@@ -78,9 +91,18 @@ class GoogleRoutesRouter(
                         .put("longitude", point.lon),
                 ),
             )
-            return JSONObject()
+            val body = JSONObject()
                 .put("origin", waypoint(from))
                 .put("destination", waypoint(to))
+            if (intermediates.isNotEmpty()) {
+                // Ordered stops (issue #110): the Routes API keeps
+                // this order (no waypoint optimization), so the
+                // shared stop sequence is preserved.
+                val stops = org.json.JSONArray()
+                intermediates.forEach { stops.put(waypoint(it)) }
+                body.put("intermediates", stops)
+            }
+            return body
                 .put("travelMode", travelMode)
                 .put("polylineQuality", "HIGH_QUALITY")
                 .put("units", "METRIC")

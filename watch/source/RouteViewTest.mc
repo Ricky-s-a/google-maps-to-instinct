@@ -318,3 +318,39 @@ function testGpsHeadingFreshness(logger as Test.Logger) as Boolean {
                  + " stale=" + stale);
     return walking && stale && missing;
 }
+
+(:test)
+function testInitialStateHasNoRoute(logger as Test.Logger) as Boolean {
+    // Issue #107: no sample route at startup.
+    var view = new RouteView();
+    logger.debug("hasData=" + view.hasData());
+    return !view.hasData() && !view.hasRoute();
+}
+
+(:test)
+function testMapStatus(logger as Test.Logger) as Boolean {
+    var noData = RouteView.mapStatus(false, false, null, 400, 0) == 3;
+    var route = RouteView.mapStatus(true, true, 9999.0, 400, 9999999) == 0;
+    var fresh = RouteView.mapStatus(true, false, 100.0, 400, 60000) == 0;
+    var out = RouteView.mapStatus(true, false, 401.0, 400, 60000) == 1;
+    var old = RouteView.mapStatus(true, false, 100.0, 400, 900001) == 2;
+    // Out-of-coverage wins over age: it is the actionable state.
+    var outOld = RouteView.mapStatus(true, false, 900.0, 400, 9999999) == 1;
+    logger.debug("map status ok");
+    return noData && route && fresh && out && old && outOld;
+}
+
+(:test)
+function testSurroundingMapViewState(logger as Test.Logger) as Boolean {
+    var view = new RouteView();
+    var data = RouteData.fromStream(
+        [0, 1, 2, 400, 35763800, 139869800, 2, -100, 0, 100, 0]);
+    if (data == null) {
+        return false;
+    }
+    view.setRouteData(data as RouteData);
+    // GPS in map mode must not trigger turn/off-route state.
+    view.onGpsMeters(500.0, 500.0, 1000);
+    logger.debug("map view hasRoute=" + view.hasRoute());
+    return view.hasData() && !view.hasRoute() && !view.isOffRoute();
+}

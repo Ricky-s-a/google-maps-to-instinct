@@ -85,4 +85,38 @@ class GoogleRoutesRouterTest {
             assertTrue(e.message!!.contains("no route"))
         }
     }
+
+    @Test fun requestBodyCarriesOrderedIntermediates() {
+        val body = JSONObject(
+            GoogleRoutesRouter.buildRequestBody(
+                GeoPoint(35.0, 139.0),
+                GeoPoint(35.3, 139.3),
+                "WALK",
+                listOf(GeoPoint(35.1, 139.1), GeoPoint(35.2, 139.2)),
+            ),
+        )
+        val stops = body.getJSONArray("intermediates")
+        assertEquals(2, stops.length())
+        val first = stops.getJSONObject(0)
+            .getJSONObject("location").getJSONObject("latLng")
+        assertEquals(35.1, first.getDouble("latitude"), 0.0)
+        assertEquals(139.1, first.getDouble("longitude"), 0.0)
+        val second = stops.getJSONObject(1)
+            .getJSONObject("location").getJSONObject("latLng")
+        assertEquals(35.2, second.getDouble("latitude"), 0.0)
+        assertEquals(139.2, second.getDouble("longitude"), 0.0)
+        // Destination stays the final stop, not an intermediate.
+        val destination = body.getJSONObject("destination")
+            .getJSONObject("location").getJSONObject("latLng")
+        assertEquals(35.3, destination.getDouble("latitude"), 0.0)
+    }
+
+    @Test fun requestBodyOmitsIntermediatesWhenNone() {
+        val body = JSONObject(
+            GoogleRoutesRouter.buildRequestBody(
+                GeoPoint(35.0, 139.0), GeoPoint(35.1, 139.1),
+            ),
+        )
+        assertTrue(!body.has("intermediates"))
+    }
 }

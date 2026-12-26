@@ -179,6 +179,50 @@ internal class FileRouteSender(
         }
     }
 
+    override fun sendSurroundingMap(
+        center: GeoPoint,
+        roads: List<RoadWay>,
+        radiusMeters: Int,
+        underlayFailure: String?,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
+        onResult: (String) -> Unit,
+    ) {
+        cancelled = false
+        val transferId = nextTransferId()
+        thread {
+            val message = try {
+                val encoded = RoutePayload.encodeSurroundingMap(
+                    center, roads, radiusMeters, transferId,
+                )
+                val outDir = File(
+                    activity.getExternalFilesDir(null), "payload",
+                ).apply { mkdirs() }
+                File(outDir, CHUNKS_FILE_NAME).writeText(
+                    encoded.chunks.joinToString(
+                        separator = "\n", postfix = "\n",
+                    ) { chunk ->
+                        chunk.joinToString(
+                            prefix = "[", postfix = "]", separator = ",",
+                        )
+                    },
+                )
+                "Surrounding map sent to watch (mock file): " +
+                    "${encoded.chunks.size} chunks, " +
+                    underlayStatus(
+                        encoded.roadCount,
+                        encoded.roadPointCount,
+                        underlayFailure,
+                    ) + ", no route, no recording"
+            } catch (e: Exception) {
+                "Error: could not write mock payload (${e.message})"
+            }
+            if (!cancelled) {
+                Handler(Looper.getMainLooper()).post { onResult(message) }
+            }
+        }
+    }
+
     companion object {
         const val CHUNKS_FILE_NAME = "route-payload-chunks.jsonl"
         const val SUMMARY_FILE_NAME = "route-payload-summary.txt"
