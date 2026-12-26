@@ -1,7 +1,7 @@
 package com.ricky.mapsinstinct
 
 import android.Manifest
-import android.app.AlertDialog
+import androidx.appcompat.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -116,7 +116,7 @@ class MainActivityRobolectricTest {
                 assertTrue(status, status.contains("Maps to Instinct"))
                 assertTrue(
                     status,
-                    status.contains("Share a destination from Google Maps"),
+                    status.contains("Googleマップから目的地を共有"),
                 )
             }
         }
@@ -319,7 +319,7 @@ class MainActivityRobolectricTest {
             assertTrue(
                 statusText(controller.get()),
                 statusText(controller.get())
-                    .contains("Share a destination from Google Maps"),
+                    .contains("Googleマップから目的地を共有"),
             )
         } finally {
             controller.close()
@@ -419,7 +419,7 @@ class MainActivityRobolectricTest {
                 assertNotNull("search input not found", input)
                 input!!.setText("Example Station")
                 val search = findView(decor, Button::class.java) {
-                    it.text?.toString() == "Search"
+                    it.text?.toString() == "探す"
                 }
                 assertNotNull("search button not found", search)
                 search!!.performClick()
@@ -457,9 +457,15 @@ class MainActivityRobolectricTest {
                 clickDialogButton(confirm, "Use this place")
                 val picker = latestDialog()
                 assertNotNull("activity picker not shown", picker)
-                val pickerTexts = dialogTexts(picker!!).joinToString("\n")
-                assertTrue(pickerTexts, pickerTexts.contains("Motorbike"))
-                assertTrue(pickerTexts, pickerTexts.contains("Cycling"))
+                // The Material dialog list scrolls, so only the first
+                // rows are rendered; assert on the adapter contents
+                // (same as the share picker test above).
+                val pickerList = picker!!.listView
+                val pickerLabels = (0 until pickerList.adapter.count).map {
+                    pickerList.adapter.getItem(it).toString()
+                }
+                assertTrue(pickerLabels.toString(), pickerLabels.contains("Motorbike"))
+                assertTrue(pickerLabels.toString(), pickerLabels.contains("Cycling"))
                 clickDialogButton(picker, "Cancel")
                 assertTrue(
                     statusText(activity),
@@ -510,11 +516,11 @@ class MainActivityRobolectricTest {
             scenario.onActivity { activity ->
                 assertTrue(
                     statusText(activity),
-                    statusText(activity).contains("Open GPX file"),
+                    statusText(activity).contains("GPXファイルを開く"),
                 )
                 assertTrue(
                     statusText(activity),
-                    statusText(activity).contains("open a GPX file"),
+                    statusText(activity).contains("GPXを追う"),
                 )
             }
         }
