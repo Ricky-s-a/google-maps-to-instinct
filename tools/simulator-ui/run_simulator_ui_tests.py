@@ -20,9 +20,11 @@ and asserts on pixel differences between screens:
 
 Representative screens: map with the version/commit label, zoom,
 heading-up toggle, pan mode, Exit confirmation (production app);
-injected route with REC indicator, Finish confirmation and the
-recording menu (injection app, route fed through the real
-RouteReceiver chunk path, recording started by its activity code).
+injected route (no REC/elapsed indicator on the map, issue
+#102), Finish confirmation, the recording menu and the
+activity data screen (injection app, route fed through the
+real RouteReceiver chunk path, recording started by its
+activity code).
 
 What this cannot verify: BLE transfer/ACKs, the Android companion
 (see the ADB_SIMULATOR/TETHERED route in README.md), real compass
@@ -589,10 +591,10 @@ class Runner:
         # view only shows the first segment of a km-scale route).
         for _ in range(4):
             self.key("Down", settle=0.5)
-        self.capture("12-injected-route-rec")
+        self.capture("12-injected-route")
         self.assert_changed("injected route replaces sample map",
-                            "01-map-version", "12-injected-route-rec")
-        baseline = "12-injected-route-rec"
+                            "01-map-version", "12-injected-route")
+        baseline = "12-injected-route"
         if self.args.chunks_file_2:
             # Consecutive re-share (issue #100): the second
             # Android transfer must replace the first route.
@@ -602,11 +604,11 @@ class Runner:
             self.record("second chunk injection reassembled",
                         injected2, {"log": "monkeydo-injection.log"})
             time.sleep(2)
-            self.capture("12b-second-route-rec")
+            self.capture("12b-second-route")
             self.assert_changed(
                 "second route replaces first route",
-                baseline, "12b-second-route-rec")
-            baseline = "12b-second-route-rec"
+                baseline, "12b-second-route")
+            baseline = "12b-second-route"
         # Back while recording opens the Finish confirmation.
         self.key("Escape")
         self.capture("13-finish-confirm")
@@ -643,6 +645,63 @@ class Runner:
                         {"skipped": "Menu key did not open the "
                                     "recording menu in the "
                                     "simulator", **menu})
+            return
+        # Activity data screen (issue #102): Menu opens the
+        # recording menu with "Data" preselected, Enter opens
+        # the data page.  The map baseline above carries no
+        # REC/elapsed indicator any more; the elapsed timer
+        # and paused state live on this page.
+        self.key("m")
+        self.capture("19-recording-menu-data")
+        self.key("Return")          # Data (preselected)
+        opened = self.wait_for_log("monkeydo-injection.log",
+                                   "ActivityScreen: open",
+                                   timeout=10)
+        self.record("data screen opens from menu", opened,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(2)               # let the timer tick
+        self.capture("20-activity-data-page1")
+        self.assert_changed("data screen replaces map",
+                            "19-recording-menu-data",
+                            "20-activity-data-page1")
+        self.key("Down")            # page 2 (HR/ascent/calories)
+        self.capture("21-activity-data-page2")
+        self.assert_changed("Down switches data page",
+                            "20-activity-data-page1",
+                            "21-activity-data-page2")
+        self.key("Up")              # back to page 1
+        self.capture("22-activity-data-page1-back")
+        self.assert_returned("Up returns to data page 1",
+                             "20-activity-data-page1",
+                             "22-activity-data-page1-back")
+        self.key("Return")          # pause (native start/stop)
+        paused = self.wait_for_log("monkeydo-injection.log",
+                                   "Recording paused",
+                                   timeout=10)
+        self.record("Enter pauses from data screen", paused,
+                    {"log": "monkeydo-injection.log"})
+        self.capture("23-activity-data-paused")
+        self.assert_changed("paused banner redraws data screen",
+                            "22-activity-data-page1-back",
+                            "23-activity-data-paused")
+        self.key("Return")          # resume
+        resumed = self.wait_for_log("monkeydo-injection.log",
+                                    "Recording resumed",
+                                    timeout=10)
+        self.record("Enter resumes from data screen", resumed,
+                    {"log": "monkeydo-injection.log"})
+        # Menu from the data screen returns to the map with
+        # the recording menu open (lap/finish reachable).
+        self.key("m")
+        self.capture("24-recording-menu-from-data")
+        self.assert_changed("Menu reaches recording menu",
+                            "23-activity-data-paused",
+                            "24-recording-menu-from-data")
+        self.key("Escape")          # close menu, back on map
+        self.capture("25-map-after-data")
+        self.assert_returned("map returns after data screen",
+                             "15-finish-cancelled",
+                             "25-map-after-data")
 
     def main(self):
         os.makedirs(self.out_dir, exist_ok=True)

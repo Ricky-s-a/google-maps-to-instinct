@@ -39,9 +39,10 @@ issue #61), with activity code 1 so recording starts. Then:
 
 | Screen | How it is reached | Assertion |
 |---|---|---|
-| Injected route + REC indicator | chunk injection | console marker `SIMUI injected`, screen differs from the sample map |
+| Injected route (no REC/elapsed on the map, issue #102) | chunk injection | console marker `SIMUI injected`, screen differs from the sample map |
 | Finish confirmation | Back, Down, Back | overlay opens, selection move redraws, Back cancels |
 | Recording menu | `m` (Menu), Down, Back | opens / redraws / closes; skipped-with-note if Menu is not delivered |
+| Activity data screen | `m`, Enter (Data preselected), Down/Up pages, Enter pause/resume, `m`, Back | console markers `ActivityScreen: open`, `Recording paused/resumed`; page switch and paused banner redraw; Menu reaches the recording menu; map returns |
 
 Assertions are pixel statistics, not golden images: each capture
 must be non-blank (size, non-background fraction, sampled unique

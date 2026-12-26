@@ -98,6 +98,45 @@ class RouteView extends WatchUi.View {
         return _recorder.isActive();
     }
 
+    // Accessors for the activity data screen (issue #102),
+    // which reads the recorder through this view so the
+    // session stays owned here.
+    function recorderCode() as Number {
+        return _recorder.code();
+    }
+
+    function recorderElapsedMs() as Number {
+        return _recorder.elapsedMs();
+    }
+
+    function togglePauseRecording() as Void {
+        _recorder.togglePause();
+    }
+
+    // Opens the recording menu overlay; used when the data
+    // screen hands back to the map with Menu, so lap and
+    // finish stay reachable from there.
+    function openRecordingMenu() as Void {
+        if (_recorder.isActive()) {
+            _menuOpen = true;
+            _menuIndex = 0;
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Pushes the activity data screen (issue #102). Only
+    // reachable from the recording menu, which only exists
+    // while a session is active, so No recording never
+    // shows it.
+    function openDataScreen() as Void {
+        System.println("ActivityScreen: open");
+        var screenView = new ActivityScreenView(self);
+        WatchUi.pushView(
+            screenView,
+            new ActivityScreenDelegate(screenView, self),
+            WatchUi.SLIDE_IMMEDIATE);
+    }
+
     function isOverlayOpen() as Boolean {
         return _menuOpen || _recorder.isConfirming();
     }
@@ -115,31 +154,36 @@ class RouteView extends WatchUi.View {
     // 1 recording, 2 paused; literals because static functions
     // cannot read another class's consts either). Empty when no
     // session is active, because Menu then enters pan directly.
+    // "Data" (the activity data screen, issue #102) is
+    // first and preselected, so Menu then Enter opens it
+    // without disturbing any existing map button.
     static function menuItems(state as Number) as Array<String> {
         if (state == 1) {
-            return ["Pan", "Pause", "Lap", "Finish"];
+            return ["Data", "Pan", "Pause", "Lap", "Finish"];
         }
         if (state == 2) {
-            return ["Pan", "Resume", "Finish"];
+            return ["Data", "Pan", "Resume", "Finish"];
         }
         return [] as Array<String>;
     }
 
     // Menu action for an item index: 0 none, 1 pan,
-    // 2 pause/resume, 3 lap, 4 finish.
+    // 2 pause/resume, 3 lap, 4 finish, 5 data screen.
     static function menuAction(state as Number, index as Number)
             as Number {
         if (state == 1) {
-            if (index == 0) { return 1; }
-            if (index == 1) { return 2; }
-            if (index == 2) { return 3; }
-            if (index == 3) { return 4; }
+            if (index == 0) { return 5; }
+            if (index == 1) { return 1; }
+            if (index == 2) { return 2; }
+            if (index == 3) { return 3; }
+            if (index == 4) { return 4; }
             return 0;
         }
         if (state == 2) {
-            if (index == 0) { return 1; }
-            if (index == 1) { return 2; }
-            if (index == 2) { return 4; }
+            if (index == 0) { return 5; }
+            if (index == 1) { return 1; }
+            if (index == 2) { return 2; }
+            if (index == 3) { return 4; }
             return 0;
         }
         return 0;
@@ -153,24 +197,16 @@ class RouteView extends WatchUi.View {
         return ["Retry Save", "Discard", "Cancel"];
     }
 
-    // Recording indicator layout: [boxX, boxY, boxWidth,
-    // boxHeight, circleX, circleY, textX, textY]. Top-left,
-    // below the north badge (center 38,38, radius 13), clear of
-    // the cut-off corner and of the top-right subdisplay. The
-    // white backing box knocks out route lines behind the text.
-    static function recIndicatorLayout() as Array<Number> {
-        return [24, 54, 78, 24, 34, 66, 44, 54];
-    }
-
     // Menu / confirmation overlay layout for a width x height
     // display: [boxX, boxY, boxWidth, boxHeight, titleY,
     // firstItemY, itemStep]. The 112px box is centered, so on
     // the 176px display its edges sit at x=32 and x=144, inside
-    // the chamfered corners; four 23px items plus the title fit
-    // the 124px height.
+    // the chamfered corners. Five menu items (Data first,
+    // issue #102) plus the title fit the 136px height at a
+    // 20px step.
     static function overlayLayout(width as Number, height as Number)
             as Array<Number> {
-        return [(width - 112) / 2, 26, 112, 124, 30, 56, 23];
+        return [(width - 112) / 2, 20, 112, 136, 24, 50, 20];
     }
 
     // Menu button (hold Up): leave pan, open the recording menu,
@@ -252,6 +288,10 @@ class RouteView extends WatchUi.View {
         }
         var action = menuAction(_recorder.state(), _menuIndex);
         _menuOpen = false;
+        if (action == 5) {
+            openDataScreen();
+            return;
+        }
         if (action == 1) {
             togglePanMode();
             return;
@@ -840,35 +880,13 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
-        drawRecordingIndicator(dc);
+        // No REC / PAUSE / elapsed indicator on the map
+        // (issue #102): it gets in the way while navigating.
+        // Elapsed time and the paused state live on the
+        // activity data screen and in the menu title.
         drawSubdisplay(dc);
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
-        }
-    }
-
-    // Small recording indicator (issue #23), top-left below the
-    // north badge: filled circle + "REC" while recording, hollow
-    // circle + "PAUSE" while paused or confirming finish. Nothing
-    // is drawn when no session is active, so the navigation-only
-    // display is unchanged.
-    private function drawRecordingIndicator(dc as Graphics.Dc) as Void {
-        if (!_recorder.isActive()) {
-            return;
-        }
-        var layout = recIndicatorLayout();
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
-        dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-        dc.drawRectangle(layout[0], layout[1], layout[2], layout[3]);
-        if (_recorder.isRecording()) {
-            dc.fillCircle(layout[4], layout[5], 5);
-            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
-                        "REC", Graphics.TEXT_JUSTIFY_LEFT);
-        } else {
-            dc.drawCircle(layout[4], layout[5], 5);
-            dc.drawText(layout[6], layout[7], Graphics.FONT_XTINY,
-                        "PAUSE", Graphics.TEXT_JUSTIFY_LEFT);
         }
     }
 
@@ -898,9 +916,15 @@ class RouteView extends WatchUi.View {
             ? (_recorder.lastFinishFailed()
                 ? "Save failed"
                 : "Finish? " + elapsed)
-            : (_recorder.isRecording() ? "REC " : "PAUSE ")
+            : (_recorder.isRecording()
+                ? ActivityRecorder.labelForCode(_recorder.code())
+                    + " "
+                : "PAUSED ")
                 + elapsed;
-        dc.drawText(width / 2, layout[4], Graphics.FONT_XTINY, title,
+        // Title centered left of the subwindow, which would
+        // otherwise cover its right end ("Walk 0:15").
+        dc.drawText(width / 2 - 12, layout[4], Graphics.FONT_XTINY,
+                    title,
                     Graphics.TEXT_JUSTIFY_CENTER);
 
         var items = confirming
