@@ -60,7 +60,7 @@ function testActivityDistanceFieldFormat(logger as Test.Logger)
         && ActivityScreenView.formatWhole(null).equals("--")
         && ActivityScreenView.formatWhole(72).equals("72")
         && ActivityScreenView.formatMeters(null).equals("--")
-        && ActivityScreenView.formatMeters(123).equals("123m");
+        && ActivityScreenView.formatMeters(123.4).equals("123m");
     logger.debug("distance field format ok = " + ok);
     return ok;
 }

@@ -249,9 +249,11 @@ class ActivityScreenView extends WatchUi.View {
         return value == null ? "--" : value.toString();
     }
 
-    static function formatMeters(value as Number?) as String {
+    // totalAscent is a Float in ActivityInfo; show whole
+    // meters like the native field, not "123.000000m".
+    static function formatMeters(value as Float?) as String {
         return value == null
-            ? "--" : value.toString() + "m";
+            ? "--" : value.toNumber().toString() + "m";
     }
 
     function onShow() as Void {
@@ -291,7 +293,7 @@ class ActivityScreenView extends WatchUi.View {
         var heartRate = info == null
             ? null : info.currentHeartRate as Number?;
         var totalAscent = info == null
-            ? null : info.totalAscent as Number?;
+            ? null : info.totalAscent as Float?;
         var calories = info == null
             ? null : info.calories as Number?;
         var paused = _routeView.recorderState() == 2;
