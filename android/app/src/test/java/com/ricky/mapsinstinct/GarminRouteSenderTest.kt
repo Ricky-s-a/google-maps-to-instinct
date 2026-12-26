@@ -300,6 +300,29 @@ class GarminRouteSenderTest {
     }
 
     @Test
+    fun surroundingMapSendsRouteLessPayload() {
+        val harness = SenderHarness()
+        harness.sendSurroundingMap()
+        harness.driveToFirstChunk()
+        // Chunk header activity code 0; stream starts with
+        // routePointCount 0 and the 400 m coverage radius.
+        val message = harness.gateway.sentMessages[0].message
+        assertEquals(0, message[5])
+        assertEquals(0, message[6])
+        assertEquals(400, message[9])
+        assertEquals("Sending map to watch... 1/1", harness.results.last())
+        harness.respondSend(0)
+        harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
+        assertTrue(
+            harness.results.last(),
+            harness.results.last().startsWith(
+                "Surrounding map sent to watch:",
+            ),
+        )
+        assertTrue(harness.results.last().contains("no route, no recording"))
+    }
+
+    @Test
     fun retryableSendStatusRetriesSameChunkAfterDelay() {
         val harness = SenderHarness()
         harness.send(pointCount = 250) // 2 chunks
@@ -1389,6 +1412,26 @@ private class SenderHarness {
             priorTimings,
             time.nowMs,
         ) { message -> target += message }
+        scheduler.pump()
+    }
+
+    fun sendSurroundingMap() {
+        sender.sendSurroundingMap(
+            GeoPoint(35.7638, 139.8698),
+            listOf(
+                RoadWay(
+                    "residential",
+                    listOf(
+                        GeoPoint(35.7625, 139.8690),
+                        GeoPoint(35.7660, 139.8693),
+                    ),
+                ),
+            ),
+            radiusMeters = 400,
+            underlayFailure = null,
+            priorTimings = emptyList(),
+            shareStartedAtMs = time.nowMs,
+        ) { message -> results += message }
         scheduler.pump()
     }
 

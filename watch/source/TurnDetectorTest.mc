@@ -166,6 +166,7 @@ function testOnPositionFiresTurnAlert(logger as Test.Logger) as Boolean {
     // is visible as "Turn alert: left" in the simulator console;
     // vibration cannot be felt in the simulator.
     var view = new RouteView();
+    view.setRouteData(RouteData.sample());
     var info = new Position.Info();
     info.position = new Position.Location({
         :latitude => 35.7645,

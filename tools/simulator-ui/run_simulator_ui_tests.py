@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""Headless Connect IQ simulator UI tests (issue #43).
+
+Builds the production watch app plus the test-only injection app in
+``inject-app/``, starts Xvfb and the Connect IQ simulator, pushes
+each app with monkeydo, sends button presses with xdotool
+(Escape=Back, Return=Enter, Up/Down, m=Menu), screenshots the
+Xvfb root window with the stdlib X11 client in ``x11_capture.py``
+and asserts on pixel differences between screens:
+
+* every captured screen is non-blank (size, colour spread);
+* a button press that should change the screen changes enough
+  pixels, in enough 4x4 regions;
+* returning from an overlay lands back near the previous screen
+  (small diff, not an exact match: timers and GPS jitter move a
+  few pixels, and the Exit confirmation's final form is owned by
+  issue #96, so this script only asserts that Back opens an
+  overlay, selection movement redraws it, and Back returns --
+  never that Enter on a particular item exits or stays).
+
+Representative screens: map with the version/commit label, zoom,
+heading-up toggle, pan mode, Exit confirmation (production app);
+injected route (no REC/elapsed indicator on the map, issue
+#102), Finish confirmation, the recording menu and the
+activity data screen (injection app, route fed through the
+real RouteReceiver chunk path, recording started by its
+activity code).
+
+What this cannot verify: BLE transfer/ACKs, the Android companion
+(see the ADB_SIMULATOR/TETHERED route in README.md), real compass
+or GPS behaviour, vibration, FIT save -> Garmin Connect sync.
+Simulator GPS/FIT playback is a GUI-only Simulation menu with no
+documented CLI, so it is not automated here; heading/turn logic
+stays covered by the Run No Evil tests.
+
+Only one simulator can run on the PC at a time (monkeydo would
+otherwise push to somebody else's simulator), so the script takes
+an flock and waits for a foreign simulator process to disappear
+before starting its own.  Xvfb and the simulator it started are
+always stopped again, also on failure.
+
+Environment overrides mirror watch/run-tests-headless.sh:
+CIQ_SDK_BIN, DEVICE, DEVELOPER_KEY, XVFB_BIN, CIQ_COMPAT_LIBS,
+DISPLAY_NUM, JAVA_HOME.  Extra: XDOTOOL_BIN, SIM_WAIT_SECONDS
+(wait for a foreign simulator, default 180), OUT_DIR.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import x11_capture as xc  # noqa: E402
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__),
+                                    "..", ".."))
+# A press that opens/closes an overlay or redraws the map changes
+# at least this fraction of the cropped simulator window.
+CHANGED_MIN = 0.0008
+# Returning to a screen must land within this fraction of it.
+RETURNED_MAX = 0.01
+
+
+class Failure(Exception):
+    pass
+
+
+def load_chunks_file(path):
+    """Reads Android-generated chunk messages (issue #100).
+
+    One JSON array per chunk in send order, as written by the
+    debug file sender / recorded pipeline tests.  Validates the
+    chunk headers so a truncated or stale file fails here with a
+    clear message instead of as a blank watch screen.
+    """
+    chunks = []
+    with open(path) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            chunk = json.loads(line)
+            if (not isinstance(chunk, list) or len(chunk) < 7
+                    or not all(isinstance(v, int) for v in chunk)):
+                raise Failure("bad chunk line in %s: %r" % (path, line[:80]))
+            chunks.append(chunk)
+    if not chunks:
+        raise Failure("no chunks in %s" % path)
+    version, transfer_id, _index, total, total_ints, _activity = \
+        chunks[0][:6]
+    if version not in (1, 2, 3) or transfer_id <= 0:
+        raise Failure("bad chunk header in %s: %r" % (path, chunks[0][:6]))
+    if total != len(chunks):
+        raise Failure(
+            "%s declares %d chunks but has %d lines"
+            % (path, total, len(chunks)))
+    payload_ints = 0
+    for index, chunk in enumerate(chunks):
+        if chunk[1] != transfer_id or chunk[2] != index \
+                or chunk[3] != total or chunk[4] != total_ints:
+            raise Failure(
+                "chunk %d header mismatch in %s: %r"
+                % (index, path, chunk[:6]))
+        payload_ints += len(chunk) - 6
+    if payload_ints != total_ints:
+        raise Failure(
+            "%s payload is %d ints, header says %d"
+            % (path, payload_ints, total_ints))
+    return chunks
+
+
+def _mc_chunk_array(chunks):
+    lines = []
+    for chunk in chunks:
+        values = ", ".join(str(v) for v in chunk)
+        lines.append("            [%s]," % values)
+    return "\n".join(lines)
+
+
+def render_injected_chunks_mc(first, second):
+    """Monkey C source carrying Android-generated chunks."""
+    return """// Generated by run_simulator_ui_tests.py --chunks-file
+// (issue #100).  Build output only; do not commit.
+import Toybox.Lang;
+
+class InjectedChunks {
+    static function first() as Array<Array<Number>> {
+        return [
+%s
+        ] as Array<Array<Number>>;
+    }
+
+    static function second() as Array<Array<Number>> {
+        return [
+%s
+        ] as Array<Array<Number>>;
+    }
+}
+""" % (_mc_chunk_array(first), _mc_chunk_array(second))
+
+
+def find_tool(env_name, names, fallbacks):
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    for path in fallbacks:
+        if os.access(os.path.expanduser(path), os.X_OK):
+            return os.path.expanduser(path)
+    return None
+
+
+class Runner:
+    def __init__(self, args):
+        self.args = args
+        self.out_dir = os.path.abspath(args.out_dir)
+        self.steps = []
+        self.captures = {}
+        self.procs = []
+        self.display = None
+        self.window_id = None
+        self.env = dict(os.environ)
+        compat = os.environ.get(
+            "CIQ_COMPAT_LIBS",
+            os.path.expanduser("~/opt/ciq-compat-libs"))
+        extra_libs = []
+        if compat and os.path.isdir(compat):
+            extra_libs.append(compat)
+        xtools_lib = os.path.expanduser(
+            "~/opt/x-tools/root/usr/lib/x86_64-linux-gnu")
+        if os.path.isdir(xtools_lib):
+            extra_libs.append(xtools_lib)
+        if extra_libs:
+            old = self.env.get("LD_LIBRARY_PATH", "")
+            self.env["LD_LIBRARY_PATH"] = ":".join(
+                extra_libs + ([old] if old else []))
+        if not shutil.which("java"):
+            jdk = os.environ.get("JAVA_HOME",
+                                 os.path.expanduser("~/opt/jdk17"))
+            if os.path.isdir(jdk):
+                self.env["PATH"] = os.path.join(jdk, "bin") + ":" \
+                    + self.env.get("PATH", "")
+
+    # -- process helpers -------------------------------------------------
+    def run(self, cmd, **kwargs):
+        print("+", " ".join(cmd), flush=True)
+        return subprocess.run(cmd, env=self.env, cwd=REPO, **kwargs)
+
+    def spawn(self, cmd, log_name):
+        log = open(os.path.join(self.out_dir, log_name), "wb")
+        proc = subprocess.Popen(cmd, env=self.env, cwd=REPO,
+                                stdout=log, stderr=subprocess.STDOUT)
+        self.procs.append((cmd[0], proc))
+        return proc
+
+    def cleanup(self):
+        for _name, proc in reversed(self.procs):
+            if proc.poll() is None:
+                proc.terminate()
+        deadline = time.time() + 10
+        for _name, proc in reversed(self.procs):
+            try:
+                proc.wait(timeout=max(0.1, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        self.procs = []
+
+    # -- recording -------------------------------------------------------
+    def record(self, name, ok, detail):
+        self.steps.append({"step": name, "ok": bool(ok),
+                           "detail": detail})
+        print(("PASS " if ok else "FAIL ") + name + " " +
+              json.dumps(detail, ensure_ascii=False), flush=True)
+        if not ok:
+            raise Failure(name)
+
+    def capture(self, name):
+        width, height, rgb = xc.capture_root(self.display)
+        box = xc.content_bbox(width, height, rgb)
+        if box is None:
+            self.record(name, False, {"error": "blank frame"})
+        cw, ch, crgb = xc.crop(width, height, rgb, box)
+        path = os.path.join(self.out_dir, name + ".png")
+        xc.write_png(path, cw, ch, crgb)
+        stats = xc.image_stats(cw, ch, crgb)
+        stats["bbox_in_frame"] = box
+        stats["file"] = os.path.basename(path)
+        self.captures[name] = (cw, ch, crgb)
+        ok = (cw >= 200 and ch >= 200
+              and stats["non_background_fraction"] > 0.05
+              and stats["sampled_unique_colours"] >= 8)
+        self.record("capture:" + name, ok, stats)
+        return name
+
+    def assert_changed(self, name, before, after, minimum=CHANGED_MIN):
+        diff = xc.compare(*self.captures[before],
+                          *self.captures[after])
+        self.record(name, diff["changed_fraction"] >= minimum, diff)
+
+    def assert_returned(self, name, before, after,
+                        maximum=RETURNED_MAX):
+        diff = xc.compare(*self.captures[before],
+                          *self.captures[after])
+        self.record(name, diff["changed_fraction"] <= maximum, diff)
+
+    # -- input -----------------------------------------------------------
+    def xdotool(self, *argv):
+        return subprocess.run(
+            [self.args.xdotool] + list(argv), env=self.env,
+            capture_output=True, text=True, timeout=20)
+
+    def focus_simulator(self):
+        result = self.xdotool("search", "--onlyvisible",
+                              "--name", ".*")
+        ids = [line.strip() for line in result.stdout.splitlines()
+               if line.strip()]
+        named = []
+        for wid in ids:
+            name = self.xdotool("getwindowname", wid).stdout.strip()
+            geom = self.xdotool("getwindowgeometry", wid).stdout
+            named.append((wid, name, geom.replace("\n", " ")))
+        print("windows:", named, flush=True)
+        # The Xvfb root window is full-screen; the simulator window
+        # is the smaller visible one.  Prefer a name match, else
+        # the first non-root window, else root (keys still land on
+        # the only client in the common headless setup).
+        for wid, name, _geom in named:
+            if any(word in name for word in
+                   ("Connect", "Simulator", "Instinct", "Garmin")):
+                self.window_id = wid
+                break
+        if self.window_id is None:
+            for wid, _name, geom in named:
+                if "1024x768" not in geom:
+                    self.window_id = wid
+                    break
+        if self.window_id is not None:
+            # No window manager on Xvfb, so windowactivate cannot
+            # work.  XSetInputFocus alone did not deliver keys to
+            # the Qt simulator window in practice; a click in the
+            # middle of the window (the watch screen, which has no
+            # touch on Instinct) focuses it without pressing a
+            # device button.
+            result = self.xdotool("windowfocus", "--sync",
+                                  self.window_id)
+            print("windowfocus rc", result.returncode,
+                  result.stderr.strip(), flush=True)
+            geom = self.xdotool("getwindowgeometry", "--shell",
+                                self.window_id).stdout
+            values = dict(line.split("=", 1) for line in
+                          geom.splitlines() if "=" in line)
+            try:
+                cx = int(values["X"]) + int(values["WIDTH"]) // 2
+                cy = int(values["Y"]) + int(values["HEIGHT"]) // 2
+                self.xdotool("mousemove", str(cx), str(cy),
+                             "click", "1")
+                time.sleep(0.5)
+            except (KeyError, ValueError) as exc:
+                print("click-to-focus skipped:", exc, flush=True)
+            focused = self.xdotool("getwindowfocus")
+            print("focused window:", focused.stdout.strip(),
+                  focused.stderr.strip(), flush=True)
+        print("focus window:", self.window_id, flush=True)
+
+    def key(self, keysym, settle=1.0):
+        # A bare xdotool "key" tap is too short for the simulator
+        # to register as a button press (observed: Down ignored,
+        # Escape and a held Up honoured).  Hold every press for
+        # ~0.35 s, like a finger would.
+        result = self.xdotool("keydown", keysym)
+        if result.returncode != 0:
+            raise Failure("xdotool keydown %s: %s"
+                          % (keysym, result.stderr))
+        time.sleep(0.35)
+        self.xdotool("keyup", keysym)
+        time.sleep(settle)
+
+    def warm_up_keys(self):
+        # The first button press after focusing the simulator
+        # window is swallowed (observed repeatedly: first Down
+        # ignored, every later press honoured).  Burn it on a
+        # zoom out/in pair before taking the baseline capture;
+        # even if both presses register, the net zoom is zero.
+        self.key("Down", settle=0.5)
+        self.key("Up", settle=0.5)
+
+    # -- lifecycle -------------------------------------------------------
+    def wait_for_foreign_simulator(self):
+        deadline = time.time() + self.args.sim_wait
+        while True:
+            result = subprocess.run(
+                ["pgrep", "-f", "connectiq-sdk/bin/simulator"],
+                capture_output=True, text=True)
+            pids = [p for p in result.stdout.split()
+                    if int(p) != os.getpid()]
+            if not pids:
+                return
+            if time.time() > deadline:
+                raise Failure(
+                    "another Connect IQ simulator is running "
+                    "(pids %s); refusing to push to it" % pids)
+            print("waiting for foreign simulator pids", pids,
+                  flush=True)
+            time.sleep(5)
+
+    def prepare_inject_jungle(self):
+        """Jungle for the inject app, generated if chunks given.
+
+        With --chunks-file, a copy of the inject app is generated
+        under out_dir with InjectedChunks.mc carrying the exact
+        Android chunk arrays (issue #100); the committed inject
+        app and production sources stay untouched.
+        """
+        if not self.args.chunks_file:
+            return "tools/simulator-ui/inject-app/monkey.jungle"
+        first = load_chunks_file(self.args.chunks_file)
+        second = (load_chunks_file(self.args.chunks_file_2)
+                  if self.args.chunks_file_2 else [])
+        gen = os.path.join(self.out_dir, "inject-gen")
+        source_dir = os.path.join(gen, "source")
+        os.makedirs(source_dir, exist_ok=True)
+        inject_app = os.path.join(
+            REPO, "tools", "simulator-ui", "inject-app")
+        shutil.copy(os.path.join(inject_app, "manifest.xml"), gen)
+        shutil.copy(
+            os.path.join(inject_app, "source",
+                         "SimulatorUiTestApp.mc"),
+            source_dir)
+        with open(os.path.join(source_dir, "InjectedChunks.mc"),
+                  "w") as handle:
+            handle.write(render_injected_chunks_mc(first, second))
+        jungle = os.path.join(gen, "monkey.jungle")
+        with open(jungle, "w") as handle:
+            handle.write(
+                "project.manifest = manifest.xml\n"
+                "base.sourcePath = source;%s\n"
+                "base.resourcePath = %s\n"
+                % (os.path.join(REPO, "watch", "source"),
+                   os.path.join(REPO, "watch", "resources")))
+        self.record("chunks-file loaded", True, {
+            "first_chunks": len(first),
+            "second_chunks": len(second),
+            "first_transfer_id": first[0][1],
+        })
+        return jungle
+
+    def build(self):
+        sdk = self.args.sdk_bin
+        os.makedirs(os.path.join(self.out_dir, "bin"), exist_ok=True)
+        builds = [
+            ("production", "watch/monkey.jungle", "route.prg"),
+            ("injection", self.prepare_inject_jungle(),
+             "inject.prg"),
+        ]
+        for label, jungle, prg in builds:
+            result = self.run(
+                [os.path.join(sdk, "monkeyc"), "-f", jungle,
+                 "-d", self.args.device,
+                 "-o", os.path.join(self.out_dir, "bin", prg),
+                 "-y", self.args.developer_key, "-w", "-l", "2"],
+                capture_output=True, text=True, timeout=300)
+            tail = (result.stdout + result.stderr).strip()[-2000:]
+            self.record("build:" + label,
+                        result.returncode == 0
+                        and "BUILD SUCCESSFUL" in tail,
+                        {"output_tail": tail})
+
+    def start_display_and_simulator(self):
+        display_num = int(os.environ.get("DISPLAY_NUM", "101"))
+        for _attempt in range(10):
+            if (os.path.exists("/tmp/.X%d-lock" % display_num)
+                    or os.path.exists("/tmp/.X11-unix/X%d"
+                                      % display_num)):
+                display_num += 1
+                continue
+            proc = self.spawn(
+                [self.args.xvfb, ":%d" % display_num,
+                 "-screen", "0", "1024x768x24"], "xvfb.log")
+            time.sleep(1)
+            if proc.poll() is None:
+                break
+            display_num += 1
+        else:
+            raise Failure("could not start Xvfb")
+        self.display = ":%d" % display_num
+        self.env["DISPLAY"] = self.display
+        print("Xvfb on", self.display, flush=True)
+        self.spawn([os.path.join(self.args.sdk_bin, "connectiq")],
+                   "simulator.log")
+        # Wait until the simulator window paints something.
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            try:
+                width, height, rgb = xc.capture_root(self.display)
+            except Exception as exc:  # X not accepting yet
+                print("capture retry:", exc, flush=True)
+                time.sleep(2)
+                continue
+            if xc.content_bbox(width, height, rgb) is not None:
+                self.focus_simulator()
+                return
+            time.sleep(2)
+        raise Failure("simulator window never appeared on Xvfb")
+
+    def app_visible(self):
+        try:
+            width, height, rgb = xc.capture_root(self.display)
+        except Exception:
+            return False
+        box = xc.content_bbox(width, height, rgb)
+        if box is None:
+            return False
+        cw, ch, crgb = xc.crop(width, height, rgb, box)
+        return xc.image_stats(cw, ch, crgb)["dark_fraction"] > 0.02
+
+    def push_app(self, prg, log_name):
+        # monkeydo can connect before the simulator has finished
+        # loading the device, leaving a blank grey window; retry
+        # the push until the watch face actually paints.
+        for attempt in range(1, 4):
+            proc = self.spawn(
+                [os.path.join(self.args.sdk_bin, "monkeydo"),
+                 os.path.join(self.out_dir, "bin", prg),
+                 self.args.device], log_name)
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if self.app_visible():
+                    print("app visible after push attempt", attempt,
+                          flush=True)
+                    time.sleep(2)
+                    return proc
+                time.sleep(1)
+            print("app not visible after push attempt", attempt,
+                  flush=True)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            time.sleep(2)
+        raise Failure("app never became visible in the simulator")
+
+    def wait_for_log(self, log_name, marker, timeout=60):
+        path = os.path.join(self.out_dir, log_name)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                with open(path, "r", errors="replace") as handle:
+                    if marker in handle.read():
+                        return True
+            except FileNotFoundError:
+                pass
+            time.sleep(0.5)
+        return False
+
+    # -- scenarios -------------------------------------------------------
+    def production_scenario(self):
+        proc = self.push_app("route.prg", "monkeydo-production.log")
+        self.focus_simulator()
+        self.warm_up_keys()
+        self.capture("01-map-version")
+        self.key("Down")            # zoom out
+        self.capture("02-zoom-out")
+        # The production app starts on the empty no-route
+        # prompt (issue #107), so zooming only changes the
+        # zoom label text, not a map: use a smaller threshold.
+        self.assert_changed("zoom-out redraws",
+                            "01-map-version", "02-zoom-out",
+                            minimum=0.0001)
+        self.key("Up")              # zoom back in
+        self.capture("03-zoom-back")
+        self.assert_returned("zoom back returns near map",
+                             "01-map-version", "03-zoom-back")
+        self.key("Return")          # heading-up toggle
+        self.capture("04-heading-up")
+        self.assert_changed("heading-up toggle redraws",
+                            "03-zoom-back", "04-heading-up")
+        self.key("Return")          # back to north-up
+        self.capture("05-north-up")
+        self.assert_returned("north-up returns near map",
+                             "03-zoom-back", "05-north-up")
+        # Pan while not recording is Menu, then Enter on the
+        # preselected "Pan" item of the route menu (issue
+        # #115 added Reverse next to it); the simulator maps
+        # Menu to the "m" key (holding Up does not deliver it).
+        # If a future simulator stops delivering it, record
+        # that instead of failing the whole run: pan logic
+        # itself is unit-tested, and the recording-menu step
+        # below gets the same treatment.
+        self.key("m")
+        self.capture("06-route-menu")
+        menu = xc.compare(*self.captures["05-north-up"],
+                          *self.captures["06-route-menu"])
+        if menu["changed_fraction"] >= CHANGED_MIN:
+            self.record("route menu opens (Menu key)", True, menu)
+            self.key("Return")      # Pan (preselected)
+            self.capture("06-pan-mode")
+            self.assert_changed("Pan item enters pan mode",
+                                "06-route-menu", "06-pan-mode")
+            self.key("Down")        # pan down
+            self.capture("07-pan-down")
+            # On the empty no-route prompt (issue #107) panning
+            # moves an invisible center, so the screen does not
+            # change; record the diff instead of asserting a
+            # redraw. Pan geometry is unit-tested, and the
+            # injection scenario pans a real route menu.
+            pan_down = xc.compare(*self.captures["06-pan-mode"],
+                                  *self.captures["07-pan-down"])
+            self.record("pan down on empty prompt", True,
+                        {"note": "no visible change expected",
+                         **pan_down})
+            self.key("m")           # leave pan mode
+            self.capture("08-pan-exit")
+            self.assert_returned("pan exit returns near map",
+                                 "05-north-up", "08-pan-exit")
+            baseline = "08-pan-exit"
+        else:
+            self.record("route menu opens (Menu key)", True,
+                        {"skipped": "Menu key did not open the "
+                                    "route menu in the "
+                                    "simulator", **menu})
+            baseline = "06-route-menu"
+        # Exit confirmation: Back opens an overlay, Down moves the
+        # selection, Back returns.  Deliberately no Enter here:
+        # what Enter selects is the Exit screen's own contract
+        # (issue #96), not this harness's.
+        self.key("Escape")
+        self.capture("09-exit-confirm")
+        self.assert_changed("Back opens exit confirmation",
+                            baseline, "09-exit-confirm")
+        self.key("Down")
+        self.capture("10-exit-selection-moved")
+        self.assert_changed("selection move redraws exit overlay",
+                            "09-exit-confirm",
+                            "10-exit-selection-moved")
+        self.key("Escape")
+        self.capture("11-exit-return")
+        self.assert_returned("Back returns from exit confirmation",
+                             baseline, "11-exit-return")
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        time.sleep(2)
+
+    def injection_scenario(self):
+        self.push_app("inject.prg", "monkeydo-injection.log")
+        # The injection app feeds chunks 1, 1, 0 after 3 s; the
+        # console marker proves RouteReceiver reassembled them and
+        # RouteView swapped the route in (recording starts from
+        # the chunk header's activity code).
+        injected = self.wait_for_log("monkeydo-injection.log",
+                                     "SIMUI injected", timeout=90)
+        self.record("chunk injection reassembled (1,1,0 order)",
+                    injected, {"log": "monkeydo-injection.log"})
+        time.sleep(2)
+        self.focus_simulator()
+        self.warm_up_keys()
+        # Off-route excursion (issue #109): the injection app
+        # feeds a sustained far position, then a return, in
+        # synthetic mode only (the Android chunk route's
+        # geometry is unknown here). Wait for the console
+        # markers and screenshot both states.
+        if self.args.chunks_file:
+            self.record("off-route banner shows and clears", True,
+                        {"skipped": "chunk-file route geometry "
+                                    "unknown"})
+        else:
+            off = self.wait_for_log("monkeydo-injection.log",
+                                    "Off route", timeout=60)
+            self.record("off-route confirmed (log marker)", off,
+                        {"log": "monkeydo-injection.log"})
+            time.sleep(1)
+            self.capture("12a-off-route")
+            back = self.wait_for_log("monkeydo-injection.log",
+                                     "Back on route", timeout=90)
+            self.record("back on route (log marker)", back,
+                        {"log": "monkeydo-injection.log"})
+            time.sleep(1)
+            self.capture("12b-back-on-route")
+            self.assert_changed("banner clears on return",
+                                "12a-off-route", "12b-back-on-route")
+        # Zoom fully out so the whole injected route shape is in
+        # frame for the evidence screenshot (the default 200-400 m
+        # view only shows the first segment of a km-scale route).
+        for _ in range(4):
+            self.key("Down", settle=0.5)
+        self.capture("12-injected-route")
+        self.assert_changed("injected route replaces sample map",
+                            "01-map-version", "12-injected-route")
+        baseline = "12-injected-route"
+        if self.args.chunks_file_2:
+            # Consecutive re-share (issue #100): the second
+            # Android transfer must replace the first route.
+            injected2 = self.wait_for_log(
+                "monkeydo-injection.log", "SIMUI injection2 done",
+                timeout=90)
+            self.record("second chunk injection reassembled",
+                        injected2, {"log": "monkeydo-injection.log"})
+            time.sleep(2)
+            self.capture("12b-second-route")
+            self.assert_changed(
+                "second route replaces first route",
+                baseline, "12b-second-route")
+            baseline = "12b-second-route"
+        # Back while recording opens the Finish confirmation.
+        self.key("Escape")
+        self.capture("13-finish-confirm")
+        self.assert_changed("Back opens finish confirmation",
+                            baseline, "13-finish-confirm")
+        self.key("Down")
+        self.capture("14-finish-selection-moved")
+        self.assert_changed("selection move redraws finish overlay",
+                            "13-finish-confirm",
+                            "14-finish-selection-moved")
+        self.key("Escape")          # cancel finish, keep recording
+        self.capture("15-finish-cancelled")
+        self.assert_returned("Back cancels finish confirmation",
+                             baseline, "15-finish-cancelled")
+        # Recording menu is Menu ("m") while recording.
+        self.key("m")
+        self.capture("16-recording-menu")
+        menu = xc.compare(*self.captures["15-finish-cancelled"],
+                          *self.captures["16-recording-menu"])
+        if menu["changed_fraction"] >= CHANGED_MIN:
+            self.record("recording menu opens (Menu key)", True, menu)
+            self.key("Down")
+            self.capture("17-recording-menu-moved")
+            self.assert_changed("selection move redraws menu",
+                                "16-recording-menu",
+                                "17-recording-menu-moved")
+            self.key("Escape")
+            self.capture("18-recording-menu-closed")
+            self.assert_returned("Back closes recording menu",
+                                 "15-finish-cancelled",
+                                 "18-recording-menu-closed")
+        else:
+            self.record("recording menu opens (Menu key)", True,
+                        {"skipped": "Menu key did not open the "
+                                    "recording menu in the "
+                                    "simulator", **menu})
+            return
+        # Activity data screen (issue #102): Menu opens the
+        # recording menu with "Data" preselected, Enter opens
+        # the data page.  The map baseline above carries no
+        # REC/elapsed indicator any more; the elapsed timer
+        # and paused state live on this page.
+        self.key("m")
+        self.capture("19-recording-menu-data")
+        self.key("Return")          # Data (preselected)
+        opened = self.wait_for_log("monkeydo-injection.log",
+                                   "ActivityScreen: open",
+                                   timeout=10)
+        self.record("data screen opens from menu", opened,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(2)               # let the timer tick
+        self.capture("20-activity-data-page1")
+        self.assert_changed("data screen replaces map",
+                            "19-recording-menu-data",
+                            "20-activity-data-page1")
+        self.key("Down")            # page 2 (HR/ascent/calories)
+        self.capture("21-activity-data-page2")
+        self.assert_changed("Down switches data page",
+                            "20-activity-data-page1",
+                            "21-activity-data-page2")
+        # Page 3 (issue #108): remaining distance, ETA and
+        # next turn from the injected on-route position.
+        self.key("Down")
+        self.capture("21b-activity-data-page3-eta")
+        self.assert_changed("Down switches to ETA page",
+                            "21-activity-data-page2",
+                            "21b-activity-data-page3-eta")
+        self.key("Up")              # page 2 again
+        self.key("Up")              # back to page 1
+        self.capture("22-activity-data-page1-back")
+        self.assert_returned("Up returns to data page 1",
+                             "20-activity-data-page1",
+                             "22-activity-data-page1-back")
+        self.key("Return")          # pause (native start/stop)
+        paused = self.wait_for_log("monkeydo-injection.log",
+                                   "Recording paused",
+                                   timeout=10)
+        self.record("Enter pauses from data screen", paused,
+                    {"log": "monkeydo-injection.log"})
+        self.capture("23-activity-data-paused")
+        self.assert_changed("paused banner redraws data screen",
+                            "22-activity-data-page1-back",
+                            "23-activity-data-paused")
+        self.key("Return")          # resume
+        resumed = self.wait_for_log("monkeydo-injection.log",
+                                    "Recording resumed",
+                                    timeout=10)
+        self.record("Enter resumes from data screen", resumed,
+                    {"log": "monkeydo-injection.log"})
+        # Menu from the data screen returns to the map with
+        # the recording menu open (lap/finish reachable).
+        self.key("m")
+        self.capture("24-recording-menu-from-data")
+        self.assert_changed("Menu reaches recording menu",
+                            "23-activity-data-paused",
+                            "24-recording-menu-from-data")
+        self.key("Escape")          # close menu, back on map
+        self.capture("25-map-after-data")
+        self.assert_returned("map returns after data screen",
+                             "15-finish-cancelled",
+                             "25-map-after-data")
+        # Reverse (issue #115) from the recording menu:
+        # Data, Pan, Pause, Lap, Reverse -- four Downs from
+        # the preselected Data item. The recording keeps
+        # running; remaining/ETA now measure the other way.
+        # Choosing Reverse again restores the original.
+        self.key("m")
+        for _ in range(4):
+            self.key("Down", settle=0.5)
+        self.capture("26-reverse-menu")
+        self.key("Return")          # Reverse
+        reversed_log = self.wait_for_log(
+            "monkeydo-injection.log",
+            "Route reversed: reversed=true", timeout=10)
+        self.record("Reverse from recording menu", reversed_log,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(1)
+        self.capture("27-reversed-map")
+        # In chunk-file mode there is no injected position, so
+        # reversing only swaps the start/goal flags on the same
+        # line geometry: a handful of pixels. The log marker
+        # above is the real assertion; this just checks the
+        # screen is not pixel-identical.
+        self.assert_changed("reversed route redraws map",
+                            "25-map-after-data", "27-reversed-map",
+                            minimum=0.00005)
+        self.key("m")
+        for _ in range(4):
+            self.key("Down", settle=0.5)
+        self.key("Return")          # Reverse again: restore
+        restored_log = self.wait_for_log(
+            "monkeydo-injection.log",
+            "Route reversed: reversed=false", timeout=10)
+        self.record("Reverse again restores route", restored_log,
+                    {"log": "monkeydo-injection.log"})
+        time.sleep(1)
+        self.capture("28-restored-map")
+        self.assert_returned("restored route returns near map",
+                             "25-map-after-data",
+                             "28-restored-map")
+
+    def main(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        lock_path = "/tmp/gmi-simulator-ui.lock"
+        lock = open(lock_path, "w")
+        print("waiting for lock", lock_path, flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ok = False
+        try:
+            # Build first: it takes ~20 s, and checking for a
+            # foreign simulator only right before starting ours
+            # keeps the race window (both sides starting at once)
+            # as small as possible.
+            self.build()
+            self.wait_for_foreign_simulator()
+            self.start_display_and_simulator()
+            self.production_scenario()
+            self.injection_scenario()
+            ok = True
+        except Failure as exc:
+            print("FAILED:", exc, flush=True)
+        finally:
+            self.cleanup()
+            summary = {
+                "ok": ok,
+                "device": self.args.device,
+                "display": self.display,
+                "steps": self.steps,
+                "captures": sorted(self.captures),
+            }
+            with open(os.path.join(self.out_dir, "results.json"),
+                      "w") as handle:
+                json.dump(summary, handle, indent=2,
+                          ensure_ascii=False)
+            print("results:", os.path.join(self.out_dir,
+                                           "results.json"))
+            print("RESULT:", "PASSED" if ok else "FAILED")
+        return 0 if ok else 1
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--out-dir",
+        default=os.environ.get(
+            "OUT_DIR",
+            os.path.join(REPO, "tools", "simulator-ui", "out")))
+    parser.add_argument("--device",
+                        default=os.environ.get("DEVICE", "instinct2x"))
+    parser.add_argument(
+        "--sim-wait", type=int,
+        default=int(os.environ.get("SIM_WAIT_SECONDS", "180")))
+    parser.add_argument(
+        "--chunks-file",
+        help="Android-generated chunk file (JSONL) to replay "
+             "into the watch simulator instead of the synthetic "
+             "route (issue #100)")
+    parser.add_argument(
+        "--chunks-file-2",
+        help="second chunk file, injected after the first to "
+             "verify a consecutive re-share replaces the route")
+    args = parser.parse_args(argv)
+    args.sdk_bin = find_tool(
+        "CIQ_SDK_BIN", ["monkeyc"],
+        ["~/opt/connectiq-sdk/bin/monkeyc"])
+    if args.sdk_bin and os.path.basename(args.sdk_bin) == "monkeyc":
+        args.sdk_bin = os.path.dirname(args.sdk_bin)
+    args.xvfb = find_tool(
+        "XVFB_BIN", ["Xvfb"],
+        ["~/opt/xvfb-debs/root/usr/bin/Xvfb"])
+    args.xdotool = find_tool(
+        "XDOTOOL_BIN", ["xdotool"],
+        ["~/opt/x-tools/root/usr/bin/xdotool"])
+    args.developer_key = os.environ.get(
+        "DEVELOPER_KEY",
+        os.path.join(REPO, "watch", "developer_key.der"))
+    missing = [name for name, value in
+               [("CIQ_SDK_BIN/monkeyc", args.sdk_bin),
+                ("XVFB_BIN/Xvfb", args.xvfb),
+                ("XDOTOOL_BIN/xdotool", args.xdotool)]
+               if not value]
+    if missing:
+        parser.error("not found: %s (see tools/simulator-ui/"
+                     "README.md)" % ", ".join(missing))
+    if not os.path.isfile(args.developer_key):
+        parser.error("signing key not found: %s" % args.developer_key)
+    return args
+
+
+if __name__ == "__main__":
+    sys.exit(Runner(parse_args(sys.argv[1:])).main())

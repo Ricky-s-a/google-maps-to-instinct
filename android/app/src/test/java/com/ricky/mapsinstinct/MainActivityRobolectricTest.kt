@@ -1,0 +1,648 @@
+package com.ricky.mapsinstinct
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.Uri
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ListView
+import android.widget.TextView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * JVM (Robolectric) coverage of the share-intent UI path (issue #43).
+ *
+ * These tests deliberately stop at the activity picker: route
+ * computation, Overpass and the Connect IQ send are covered by the
+ * recorded-response pipeline test and the fake-gateway sender tests,
+ * because [MainActivity] currently constructs its router, road
+ * fetcher and sender directly. Injecting fakes into the activity
+ * needs a small production seam, which is intentionally not part of
+ * this test-infrastructure change (see docs/android-simulator-tests.md).
+ *
+ * The same scenarios run on a real emulator from
+ * `src/androidTest` (MainActivityInstrumentedTest).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class MainActivityRobolectricTest {
+
+    private fun shareIntent(text: String = SHARED_TEXT): Intent =
+        Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java).apply {
+            action = Intent.ACTION_SEND
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+
+    private fun grantPreciseLocation() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+    }
+
+    private fun idle() {
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun textsIn(root: View): List<String> {
+        val texts = mutableListOf<String>()
+        fun walk(view: View) {
+            if (view is TextView) texts.add(view.text?.toString().orEmpty())
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) walk(view.getChildAt(i))
+            }
+        }
+        walk(root)
+        return texts
+    }
+
+    private fun statusText(activity: MainActivity): String =
+        textsIn(activity.window.decorView).joinToString("\n")
+
+    private fun latestDialog(): AlertDialog? =
+        ShadowDialog.getLatestDialog() as? AlertDialog
+
+    private fun dialogTexts(dialog: AlertDialog): List<String> =
+        textsIn(dialog.window!!.decorView)
+
+    private fun clickDialogButton(dialog: AlertDialog, label: String) {
+        fun find(view: View): Button? {
+            if (view is Button && view.text?.toString() == label) return view
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    find(view.getChildAt(i))?.let { return it }
+                }
+            }
+            return null
+        }
+        val button = find(dialog.window!!.decorView)
+        assertNotNull("dialog button '$label' not found in ${dialogTexts(dialog)}", button)
+        button!!.performClick()
+        idle()
+    }
+
+    @Test
+    fun launchWithoutShareShowsVersionAndSharePrompt() {
+        ActivityScenario.launch<MainActivity>(
+            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = statusText(activity)
+                assertTrue(status, status.contains("Maps to Instinct"))
+                assertTrue(
+                    status,
+                    status.contains("Share a destination from Google Maps"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun shareWithoutLocationPermissionRequestsFineAndCoarse() {
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Location permission is needed"),
+                )
+                val requested =
+                    shadowOf(activity).lastRequestedPermission?.requestedPermissions
+                assertNotNull("no permission request was recorded", requested)
+                assertTrue(
+                    requested!!.toList().toString(),
+                    Manifest.permission.ACCESS_FINE_LOCATION in requested,
+                )
+                assertTrue(
+                    requested.toList().toString(),
+                    Manifest.permission.ACCESS_COARSE_LOCATION in requested,
+                )
+                // No picker (and therefore no route/send) before permission.
+                assertTrue(latestDialog()?.isShowing != true)
+            }
+        }
+    }
+
+    @Test
+    fun shareWithApproximateLocationOnlyExplainsPreciseIsNeeded() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Approximate location only"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                assertTrue(
+                    dialogTexts(dialog).toString(),
+                    dialogTexts(dialog).any { it.contains("Precise location needed") },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun permissionGrantResumesKeptShareIntoPicker() {
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                grantPreciseLocation()
+                activity.onRequestPermissionsResult(
+                    1,
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                    ),
+                    intArrayOf(
+                        android.content.pm.PackageManager.PERMISSION_GRANTED,
+                        android.content.pm.PackageManager.PERMISSION_GRANTED,
+                    ),
+                )
+                idle()
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                assertTrue(
+                    dialogTexts(dialog).toString(),
+                    dialogTexts(dialog).any { it.contains("Record activity") },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun shareWithPreciseLocationShowsPickerAndCancelSendsNothing() {
+        grantPreciseLocation()
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                val texts = dialogTexts(dialog)
+                assertTrue(texts.toString(), texts.any { it == "Walk" })
+                // The picker list scrolls with 8 entries (Motorbike
+                // added in #105), so the last rows may not be
+                // rendered; assert on the adapter contents instead.
+                val list = dialog.listView
+                val labels = (0 until list.adapter.count).map {
+                    list.adapter.getItem(it).toString()
+                }
+                assertTrue(labels.toString(), labels.contains("Motorbike"))
+                assertTrue(labels.toString(), labels.contains("No recording"))
+                clickDialogButton(dialog, "Cancel")
+                assertFalse(dialog.isShowing)
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity)
+                        .contains("Cancelled; nothing was sent to the watch."),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun recreateWhilePickerOpenRestoresPickerOnce() {
+        grantPreciseLocation()
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity {
+                assertTrue(latestDialog()?.isShowing == true)
+            }
+            scenario.recreate()
+            idle()
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                assertTrue(
+                    dialogTexts(dialog).toString(),
+                    dialogTexts(dialog).any { it.contains("Record activity") },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun configurationChangeKeepsPickerAndActivity() {
+        grantPreciseLocation()
+        val controller = Robolectric.buildActivity(MainActivity::class.java, shareIntent())
+            .setup()
+        try {
+            val activity = controller.get()
+            assertTrue(latestDialog()?.isShowing == true)
+            val landscape = Configuration(activity.resources.configuration).apply {
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+                screenWidthDp = 800
+                screenHeightDp = 360
+            }
+            // The manifest declares configChanges for orientation, so
+            // rotation must not recreate the activity or drop the picker.
+            controller.configurationChange(landscape)
+            idle()
+            assertTrue(controller.get() === activity)
+            assertTrue(latestDialog()?.isShowing == true)
+            assertTrue(
+                statusText(activity),
+                statusText(activity).contains("Choose the activity"),
+            )
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun consecutiveSharesSupersedePickerViaOnNewIntent() {
+        grantPreciseLocation()
+        val controller = Robolectric.buildActivity(MainActivity::class.java, shareIntent())
+            .setup()
+        try {
+            val firstDialog = latestDialog()
+            assertNotNull(firstDialog)
+            assertTrue(firstDialog!!.isShowing)
+
+            // A second share delivered to the singleTop activity
+            // (onNewIntent) replaces the picker instead of stacking.
+            controller.newIntent(shareIntent(SECOND_SHARED_TEXT))
+            idle()
+            assertFalse(firstDialog.isShowing)
+            val secondDialog = latestDialog()
+            assertNotNull(secondDialog)
+            assertTrue(secondDialog!!.isShowing)
+            assertTrue(
+                statusText(controller.get()),
+                statusText(controller.get()).contains("Choose the activity"),
+            )
+
+            // A blank share supersedes the picker and returns to the
+            // idle prompt; nothing is processed or sent.
+            controller.newIntent(shareIntent(""))
+            idle()
+            assertFalse(secondDialog.isShowing)
+            assertTrue(
+                statusText(controller.get()),
+                statusText(controller.get())
+                    .contains("Share a destination from Google Maps"),
+            )
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun pickerScreenshotIsRenderedToPng() {
+        grantPreciseLocation()
+        ActivityScenario.launch<MainActivity>(shareIntent()).use { scenario ->
+            scenario.onActivity { activity ->
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                val decor = dialog.window!!.decorView
+                val width = 1080
+                val height = 1600
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+                )
+                decor.layout(0, 0, width, height)
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(bitmap))
+
+                // Native graphics must actually paint text/background,
+                // not a single blank colour.
+                val colours = HashSet<Int>()
+                var y = 0
+                while (y < height) {
+                    var x = 0
+                    while (x < width) {
+                        colours.add(bitmap.getPixel(x, y))
+                        x += 16
+                    }
+                    y += 16
+                }
+                assertTrue("screenshot looks blank: $colours", colours.size > 4)
+
+                val outDir = File("build/robolectric-screenshots").apply { mkdirs() }
+                val outFile = File(outDir, "main-activity-picker.png")
+                FileOutputStream(outFile).use { stream ->
+                    assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+                }
+                assertTrue(outFile.absolutePath, outFile.length() > 1_000)
+                assertEquals(width, bitmap.width)
+                assertEquals(height, bitmap.height)
+            }
+        }
+    }
+
+    @Test
+    fun placeSearchConfirmsCandidateBeforePicker() {
+        // Recorded Places fixture via the debug mock seam (#100,
+        // #105): synthetic names, no real key or account.
+        val placesJson = """
+            {"places": [
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "1 Example Town, Tokyo",
+               "location": {"latitude": 35.714167,
+                            "longitude": 139.777222}},
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "9 Other Town, Osaka",
+               "location": {"latitude": 34.702485,
+                            "longitude": 135.495951}}
+            ]}
+        """.trimIndent()
+        val intent = Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 35.681236)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", 139.767125)
+            putExtra("com.ricky.mapsinstinct.mock.PLACES_JSON", placesJson)
+        }
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            scenario.onActivity { activity ->
+                fun <T : View> findView(
+                    root: View,
+                    type: Class<T>,
+                    match: (T) -> Boolean,
+                ): T? {
+                    if (type.isInstance(root) && match(type.cast(root))) {
+                        return type.cast(root)
+                    }
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            findView(root.getChildAt(i), type, match)
+                                ?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                val decor = activity.window.decorView
+                val input = findView(decor, EditText::class.java) { true }
+                assertNotNull("search input not found", input)
+                input!!.setText("Example Station")
+                val search = findView(decor, Button::class.java) {
+                    it.text?.toString() == "Search"
+                }
+                assertNotNull("search button not found", search)
+                search!!.performClick()
+                // Search runs on a background thread; wait for the
+                // candidate dialog to appear on the main looper.
+                var dialog = latestDialog()
+                var waitedMs = 0
+                while ((dialog == null || !dialog.isShowing) &&
+                    waitedMs < 5_000
+                ) {
+                    Thread.sleep(50)
+                    idle()
+                    waitedMs += 50
+                    dialog = latestDialog()
+                }
+                assertNotNull("candidate dialog not shown", dialog)
+                val candidateTexts = dialogTexts(dialog!!).joinToString("\n")
+                assertTrue(candidateTexts, candidateTexts.contains("Example Town"))
+                assertTrue(candidateTexts, candidateTexts.contains("Other Town"))
+                // Picking a candidate only opens the confirmation;
+                // nothing is routed or sent yet.
+                val list = findView(
+                    dialog.window!!.decorView, ListView::class.java,
+                ) { true }
+                assertNotNull("candidate list not found", list)
+                list!!.performItemClick(
+                    list.getChildAt(0) ?: list, 0, list.getItemIdAtPosition(0),
+                )
+                idle()
+                val confirm = latestDialog()
+                assertNotNull("confirmation dialog not shown", confirm)
+                val confirmTexts = dialogTexts(confirm!!).joinToString("\n")
+                assertTrue(confirmTexts, confirmTexts.contains("Example Station"))
+                assertTrue(confirmTexts, confirmTexts.contains("Example Town"))
+                clickDialogButton(confirm, "Use this place")
+                val picker = latestDialog()
+                assertNotNull("activity picker not shown", picker)
+                val pickerTexts = dialogTexts(picker!!).joinToString("\n")
+                assertTrue(pickerTexts, pickerTexts.contains("Motorbike"))
+                assertTrue(pickerTexts, pickerTexts.contains("Cycling"))
+                clickDialogButton(picker, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+            }
+        }
+    }
+
+
+    private fun gpxIntent(gpx: String): Intent {
+        val uri = Uri.parse("content://synthetic/route.gpx")
+        org.robolectric.Shadows.shadowOf(
+            RuntimeEnvironment.getApplication().contentResolver,
+        ).registerInputStream(
+            uri,
+            java.io.ByteArrayInputStream(gpx.toByteArray(Charsets.UTF_8)),
+        )
+        return Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            action = Intent.ACTION_VIEW
+            setDataAndType(uri, "application/gpx+xml")
+        }
+    }
+
+    private fun waitForStatus(
+        activity: MainActivity,
+        needle: String,
+    ): String {
+        var waitedMs = 0
+        var status = statusText(activity)
+        while (!status.contains(needle) && waitedMs < 5_000) {
+            Thread.sleep(50)
+            idle()
+            waitedMs += 50
+            status = statusText(activity)
+        }
+        return status
+    }
+
+    @Test
+    fun launchShowsOpenGpxButton() {
+        ActivityScenario.launch<MainActivity>(
+            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Open GPX file"),
+                )
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("open a GPX file"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun validGpxViewIntentShowsSummaryAndPickerWithoutPermission() {
+        // No location permission granted: GPX import must not
+        // need it, the route start is in the file (#106).
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="35.0000" lon="139.0000"/>
+              <trkpt lat="35.0050" lon="139.0040"/>
+              <trkpt lat="35.0100" lon="139.0100"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        ActivityScenario.launch<MainActivity>(gpxIntent(gpx)).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "Synthetic Trail")
+                assertTrue(status, status.contains("3 points"))
+                // Send-mode choice first (#114): go to start or
+                // GPX only; nothing sent before choosing.
+                assertTrue(status, status.contains("Choose how to send"))
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                assertTrue(modeDialog!!.isShowing)
+                val modeTexts = dialogTexts(modeDialog).joinToString("\n")
+                assertTrue(modeTexts, modeTexts.contains("Go to start"))
+                assertTrue(modeTexts, modeTexts.contains("Send GPX route only"))
+                val modeList = modeDialog.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(1) ?: modeList,
+                    1,
+                    modeList.getItemIdAtPosition(1),
+                )
+                idle()
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
+                val dialog = latestDialog()
+                assertNotNull(dialog)
+                assertTrue(dialog!!.isShowing)
+                clickDialogButton(dialog, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun invalidGpxShowsReasonAndSendsNothing() {
+        ActivityScenario.launch<MainActivity>(
+            gpxIntent("<html>not a route</html>"),
+        ).use { scenario ->
+            scenario.onActivity { activity ->
+                val status = waitForStatus(activity, "not GPX")
+                assertTrue(status, status.contains("Nothing was sent"))
+                assertTrue(latestDialog()?.isShowing != true)
+            }
+        }
+    }
+
+
+    @Test
+    fun gpxGoToStartWithMockOriginSendsCombinedRoute() {
+        // Synthetic GPX far from the injected origin; recorded
+        // Routes/Overpass responses drive the approach leg
+        // through the real activity (#114). Extra keys are
+        // literals: they exist only in the debug source set.
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="38.5200" lon="-120.1850"/>
+              <trkpt lat="38.5250" lon="-120.1800"/>
+              <trkpt lat="38.5300" lon="-120.1750"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        val intent = gpxIntent(gpx).apply {
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 38.498)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", -120.202)
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON",
+                "{\"routes\": [{\"distanceMeters\": 2600," +
+                    "\"duration\": \"1800s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"_p~iF~ps|Ug^g^wj@g^_q@g^\"}}]}",
+            )
+            putExtra(
+                "com.ricky.mapsinstinct.mock.OVERPASS_JSON",
+                "{\"version\":0.6,\"elements\":[]}",
+            )
+        }
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            scenario.onActivity { activity ->
+                waitForStatus(activity, "Choose how to send")
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                val modeList = modeDialog!!.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(0) ?: modeList,
+                    0,
+                    modeList.getItemIdAtPosition(0),
+                )
+                idle()
+                val status = statusText(activity)
+                assertTrue(status, status.contains("Go to start, then"))
+                assertTrue(status, status.contains("Choose the activity"))
+                val picker = latestDialog()
+                assertNotNull(picker)
+                clickDialogButton(picker!!, "Send route")
+                val sent = waitForStatus(activity, "mock file")
+                assertTrue(sent, sent.contains("Go to start: 2.6 km"))
+                assertTrue(sent, sent.contains("Synthetic Trail"))
+            }
+        }
+    }
+
+    private companion object {
+        // Google Maps place share format (data segment carries the
+        // place coordinates; the @ segment is only the viewport).
+        const val SHARED_TEXT =
+            "Tokyo Station https://www.google.com/maps/place/Tokyo/" +
+                "@35.68,139.76,17z/data=!3d35.681236!4d139.767125"
+        const val SECOND_SHARED_TEXT =
+            "Tokyo Skytree https://www.google.com/maps/place/Skytree/" +
+                "@35.71,139.81,17z/data=!3d35.710063!4d139.810700"
+    }
+}

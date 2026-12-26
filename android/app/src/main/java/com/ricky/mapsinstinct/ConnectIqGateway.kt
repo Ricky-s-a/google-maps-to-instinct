@@ -185,10 +185,15 @@ internal class ConnectIqServiceUnavailableException(message: String?) :
 internal class SdkConnectIqGateway(
     private val appContext: Context,
     private val activityRef: WeakReference<Activity>,
+    // WIRELESS is the production transport (via Garmin Connect
+    // Mobile). TETHERED is only ever passed by the debug mock
+    // seam to talk to the Connect IQ simulator (issue #100).
+    connectType: ConnectIQ.IQConnectType =
+        ConnectIQ.IQConnectType.WIRELESS,
 ) : ConnectIqGateway {
 
     private val connectIQ: ConnectIQ =
-        ConnectIQ.getInstance(appContext, ConnectIQ.IQConnectType.WIRELESS)
+        ConnectIQ.getInstance(appContext, connectType)
 
     private class SdkDevice(val device: IQDevice) : ConnectIqDeviceHandle {
         override val friendlyName: String?

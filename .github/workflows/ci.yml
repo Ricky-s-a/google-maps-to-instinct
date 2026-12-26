@@ -28,8 +28,24 @@ jobs:
       - name: Check protocol golden fixture
         run: python3 protocol/generate_payload_golden.py --check
 
+      - name: Test map-layer probe (issue #111)
+        run: |
+          python3 -m py_compile tools/map-layer-probe/probe.py tools/map-layer-probe/test_probe.py
+          cd tools/map-layer-probe && python3 -m unittest test_probe -v
+
       - name: Lint shell scripts
-        run: shellcheck deploy-route.sh watch/deploy-route.sh watch/run-tests-headless.sh
+        run: shellcheck deploy-route.sh watch/deploy-route.sh watch/run-tests-headless.sh tools/dev-doctor.sh tools/android-emulator.sh tools/check-release-no-mock.sh tools/simulator-ui/run-simulator-ui-tests.sh tools/simulator-ui/run-e2e-alternative.sh
+
+      # The simulator UI tests themselves need the Connect IQ SDK,
+      # the instinct2x device definition (Garmin login to download)
+      # and a signing key, none of which exist on GitHub Actions,
+      # so CI only checks the driver's syntax and the pure image
+      # helpers.  The full run is a PC-local step; see
+      # tools/simulator-ui/README.md.
+      - name: Check simulator UI test driver
+        run: |
+          python3 -m py_compile tools/simulator-ui/run_simulator_ui_tests.py tools/simulator-ui/x11_capture.py tools/simulator-ui/test_x11_capture.py tools/simulator-ui/test_chunk_injection.py
+          cd tools/simulator-ui && python3 -m unittest test_x11_capture test_chunk_injection -v
 
   android:
     name: Android
@@ -57,3 +73,14 @@ jobs:
 
       - name: Test, lint, and build debug APK
         run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+
+      # The mock injection seam is debug-only (issue #100): the
+      # release source set stubs it out, and this scan proves no
+      # mock extra keys / file sender reached the release dex.
+      - name: Build release APK and verify no mock seam
+        working-directory: .
+        run: |
+          cd android
+          ./gradlew --no-daemon assembleRelease
+          cd ..
+          tools/check-release-no-mock.sh

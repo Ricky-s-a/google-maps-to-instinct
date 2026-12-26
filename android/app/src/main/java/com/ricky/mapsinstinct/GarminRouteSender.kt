@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.garmin.android.connectiq.ConnectIQ
 import java.lang.ref.WeakReference
 
 /**
@@ -26,6 +27,26 @@ interface GarminRouteSender {
         shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
         onResult: (String) -> Unit,
     )
+
+    /**
+     * Sends a route-less surrounding map (issue #107). Default
+     * implementations report an error; the real sender and the
+     * debug file sender override this.
+     */
+    fun sendSurroundingMap(
+        center: GeoPoint,
+        roads: List<RoadWay>,
+        radiusMeters: Int,
+        underlayFailure: String?,
+        priorTimings: List<PhaseTiming> = emptyList(),
+        shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
+        onResult: (String) -> Unit,
+    ) {
+        onResult("Error: surrounding map is not supported by this sender.")
+    }
+
+    /** Cancels any running transfer without a final callback. */
+    fun cancel() {}
 }
 
 /**
@@ -134,7 +155,11 @@ class ConnectIqGarminRouteSender internal constructor(
     dependencies: RouteSenderDependencies,
 ) : GarminRouteSender {
 
-    constructor(activity: Activity) : this(androidDependencies(activity))
+    constructor(
+        activity: Activity,
+        connectType: ConnectIQ.IQConnectType =
+            ConnectIQ.IQConnectType.WIRELESS,
+    ) : this(androidDependencies(activity, connectType))
 
     private val gatewayFactory = dependencies.gatewayFactory
     private val scheduler = dependencies.scheduler
@@ -146,7 +171,10 @@ class ConnectIqGarminRouteSender internal constructor(
     private var pending: Transfer? = null
 
     private class Transfer(
-        val route: Route,
+        /** Route distance for the status text; 0 for a map. */
+        val routeDistanceMeters: Double,
+        /** True for a route-less surrounding map (issue #107). */
+        val surroundingMap: Boolean,
         val encoded: RoutePayload.EncodedTransfer,
         val underlayFailure: String?,
         val priorTimings: List<PhaseTiming>,
@@ -187,23 +215,61 @@ class ConnectIqGarminRouteSender internal constructor(
         shareStartedAtMs: Long,
         onResult: (String) -> Unit,
     ) {
-        val transfer = try {
-            val encoded = RoutePayload.encode(
+        val encoded = try {
+            RoutePayload.encode(
                 route, simplified, roads, transferIdProvider(), activityType,
             )
+        } catch (e: Exception) {
+            postResult(onResult, "Error: could not encode route (${e.message})")
+            return
+        }
+        startTransfer(
             Transfer(
-                route,
+                route.distanceMeters,
+                false,
                 encoded,
                 underlayFailure,
                 priorTimings,
                 shareStartedAtMs,
                 clock(),
                 onResult,
+            ),
+        )
+    }
+
+    override fun sendSurroundingMap(
+        center: GeoPoint,
+        roads: List<RoadWay>,
+        radiusMeters: Int,
+        underlayFailure: String?,
+        priorTimings: List<PhaseTiming>,
+        shareStartedAtMs: Long,
+        onResult: (String) -> Unit,
+    ) {
+        val encoded = try {
+            RoutePayload.encodeSurroundingMap(
+                center, roads, radiusMeters, transferIdProvider(),
             )
         } catch (e: Exception) {
-            postResult(onResult, "Error: could not encode route (${e.message})")
+            postResult(onResult, "Error: could not encode map (${e.message})")
             return
         }
+        startTransfer(
+            Transfer(
+                0.0,
+                true,
+                encoded,
+                underlayFailure,
+                priorTimings,
+                shareStartedAtMs,
+                clock(),
+                onResult,
+            ),
+        )
+    }
+
+    private fun startTransfer(transfer: Transfer) {
+        val onResult = transfer.onResult
         synchronized(lock) {
             if (active == null) {
                 active = transfer
@@ -223,7 +289,7 @@ class ConnectIqGarminRouteSender internal constructor(
     }
 
     /** Cancels any running or pending transfer without a final callback. */
-    fun cancel() {
+    override fun cancel() {
         synchronized(lock) {
             pending = null
             val old = active
@@ -567,8 +633,13 @@ class ConnectIqGarminRouteSender internal constructor(
             // route shows when Maps Route is open on the watch.
             "watch display unconfirmed; if nothing appears, update the watch app first and share again"
         }
+        if (transfer.surroundingMap) {
+            return "Surrounding map sent to watch: $underlay, " +
+                "no route, no recording ($confirmation). " +
+                "Map data (c) OpenStreetMap contributors."
+        }
         return "Route sent to watch: ${encoded.routePointCount} points, " +
-            "${(transfer.route.distanceMeters / 1000).format(1)} km, " +
+            "${(transfer.routeDistanceMeters / 1000).format(1)} km, " +
             "$underlay, ${recordingStatus(encoded.activityType)} " +
             "($confirmation)."
     }
@@ -589,7 +660,11 @@ class ConnectIqGarminRouteSender internal constructor(
         }
         postResult(
             transfer.onResult,
-            "Sending route to watch... ${index + 1}/${chunks.size}",
+            if (transfer.surroundingMap) {
+                "Sending map to watch... ${index + 1}/${chunks.size}"
+            } else {
+                "Sending route to watch... ${index + 1}/${chunks.size}"
+            },
         )
         // If the send-status callback itself never arrives, treat it
         // as a retryable failure; the receiver deduplicates by index
@@ -820,12 +895,14 @@ class ConnectIqGarminRouteSender internal constructor(
          */
         fun androidDependencies(
             activity: Activity,
+            connectType: ConnectIQ.IQConnectType =
+                ConnectIQ.IQConnectType.WIRELESS,
         ): RouteSenderDependencies {
             val appContext = activity.applicationContext
             val activityRef = WeakReference(activity)
             return RouteSenderDependencies(
                 gatewayFactory = {
-                    SdkConnectIqGateway(appContext, activityRef)
+                    SdkConnectIqGateway(appContext, activityRef, connectType)
                 },
                 scheduler = HandlerTransferScheduler(
                     Handler(Looper.getMainLooper()),
