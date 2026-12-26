@@ -123,13 +123,16 @@ class OverpassRoads(
     fun fetchSurroundingRoadsResult(
         center: GeoPoint,
         layers: Set<MapLayer> = MapLayer.DEFAULT,
+        maxTotalPoints: Int = MAX_TOTAL_POINTS,
+        detailRadiusMeters: Double = SURROUNDING_DETAIL_RADIUS_METERS,
     ): RoadFetchResult =
         fetchRoadsResult(
             listOf(center),
             paddingMeters = SURROUNDING_RADIUS_METERS,
             highwayClasses = SURROUNDING_HIGHWAY_CLASSES,
             layers = layers,
-            detailRadiusMeters = SURROUNDING_DETAIL_RADIUS_METERS,
+            detailRadiusMeters = detailRadiusMeters,
+            maxTotalPoints = maxTotalPoints,
         )
 
     /** Blocking; call from a background thread. Never throws. */
@@ -139,6 +142,7 @@ class OverpassRoads(
         highwayClasses: List<String>? = null,
         layers: Set<MapLayer> = MapLayer.DEFAULT,
         detailRadiusMeters: Double = DETAIL_CORRIDOR_METERS,
+        maxTotalPoints: Int = MAX_TOTAL_POINTS,
     ): RoadFetchResult {
         val startedMs = nowMs()
         val deadlineMs = startedMs + totalBudgetMs
@@ -177,6 +181,7 @@ class OverpassRoads(
                                 it.kind in MapLayer.kindsOf(layers)
                             },
                             routePoints, detailRadiusMeters,
+                            maxTotalPoints,
                         ), null,
                     )
                 } catch (e: Exception) {
@@ -425,12 +430,41 @@ class OverpassRoads(
         /** Per-way cap, applied by [PolylineSimplifier]. */
         const val MAX_POINTS_PER_WAY = 200
 
+        /**
+         * Phone-preview density (issue #152). The place
+         * confirmation preview is drawn on the phone screen, not
+         * sent to the watch, so it must not inherit the watch's
+         * 600-point budget: a dense urban 1.6 km box holds
+         * roughly 900 ways / 6,300 points (measured around
+         * Kanamachi station), and 600 points left under a tenth
+         * of the streets, so the preview looked empty. The
+         * preview budget keeps a whole urban corridor; the
+         * fetch still runs once per confirmation / mode switch
+         * inside the same total time budget, and results are
+         * cached per segment by the caller.
+         */
+        const val PREVIEW_POINT_BUDGET = 12_000
+
+        /** Preview corridor padding: fills the phone screen. */
+        const val PREVIEW_PADDING_METERS = 800.0
+
+
         // Most important first; also the order roads survive the point budget.
         private val HIGHWAY_PRIORITY = listOf(
             "motorway", "trunk", "primary", "secondary", "tertiary",
             "unclassified", "residential", "living_street", "pedestrian",
             "cycleway", "footway", "path", "track", "steps", "service",
         )
+
+/**
+         * Preview highway classes: every walkable class except
+         * service roads, regardless of route length. The watch
+         * query drops minor classes on longer routes to fit its
+         * budget; the preview keeps them because sidewalks and
+         * paths are what make a street map read as a map.
+         */
+        val PREVIEW_HIGHWAY_CLASSES: List<String> =
+            HIGHWAY_PRIORITY - setOf("service")
 
         /** Surrounding-map classes: trails in, service roads out. */
         val SURROUNDING_HIGHWAY_CLASSES: List<String> =
@@ -850,10 +884,11 @@ class OverpassRoads(
             maxTotalPoints: Int = MAX_TOTAL_POINTS,
         ): List<RoadWay> {
             require(focusPoints.isNotEmpty()) { "focus points must not be empty" }
-            val detailBudget = minOf(
-                DETAIL_POINT_BUDGET,
-                maxTotalPoints * DETAIL_POINT_BUDGET / MAX_TOTAL_POINTS,
-            )
+            // Proportional share: 400 of the watch's 600, and
+            // the same fraction of a larger preview budget
+            // (issue #152) instead of capping detail at 400.
+            val detailBudget =
+                maxTotalPoints * DETAIL_POINT_BUDGET / MAX_TOTAL_POINTS
             val wideBudget = maxTotalPoints - detailBudget
             data class Banded(val index: Int, val road: RoadWay, val detail: Boolean)
             val banded = roads.mapIndexedNotNull { index, road ->

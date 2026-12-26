@@ -180,45 +180,76 @@ class TripMapPreviewView(context: Context) : View(context) {
         }
         canvas.clipPath(clip)
 
-        for (road in data.roads) {
-            if (road.points.size < 2) {
-                road.points.firstOrNull()?.let { point ->
-                    dotPaint.color = 0xFF666666.toInt()
-                    canvas.drawCircle(
-                        px(point), py(point), 2.5f * density, dotPaint,
-                    )
-                }
-                continue
-            }
-            roadPaint.color = when (road.kind) {
-                LayerKind.CONTOUR -> 0xFFB08968.toInt()
-                LayerKind.WATERWAY,
-                LayerKind.FOREST_WATER_OUTLINE,
-                -> 0xFF7FB3D5.toInt()
-                LayerKind.RAILWAY, LayerKind.LIFT -> 0xFF999999.toInt()
-                else -> if (fullBleed) {
-                    // Pale casing roads read as a street map under
-                    // the thick route line.
-                    when (road.highway) {
-                        "motorway", "trunk", "primary" ->
-                            0xFFF5C97B.toInt()
-                        "secondary", "tertiary" -> 0xFFFFFFFF.toInt()
-                        else -> 0xFFD9D9D9.toInt()
+        // Full-bleed roads get a casing pass under a class
+        // coloured fill (issue #152): pale minor streets on a
+        // pale background were nearly invisible, so the preview
+        // looked empty even where roads had been fetched. The
+        // trip card keeps its single dark pass: it shows the
+        // sparse data actually sent to the watch.
+        val passes = if (fullBleed) listOf(true, false) else listOf(false)
+        for (casing in passes) {
+            for (road in data.roads) {
+                if (road.points.size < 2) {
+                    if (!casing) {
+                        road.points.firstOrNull()?.let { point ->
+                            dotPaint.color = 0xFF666666.toInt()
+                            canvas.drawCircle(
+                                px(point), py(point),
+                                2.5f * density, dotPaint,
+                            )
+                        }
                     }
-                } else {
-                    0xFF444444.toInt()
+                    continue
                 }
-            }
-            roadPaint.strokeWidth = (if (fullBleed) 3f else 1.4f) * density
-            val path = Path()
-            road.points.forEachIndexed { index, point ->
-                if (index == 0) {
-                    path.moveTo(px(point), py(point))
-                } else {
-                    path.lineTo(px(point), py(point))
+                val minor = road.highway in setOf(
+                    "footway", "path", "track", "steps", "cycleway",
+                )
+                if (casing && minor) continue
+                roadPaint.color = when {
+                    casing -> 0xFFB9B2A4.toInt()
+                    road.kind == LayerKind.CONTOUR ->
+                        0xFFB08968.toInt()
+                    road.kind == LayerKind.WATERWAY ||
+                        road.kind == LayerKind.FOREST_WATER_OUTLINE ->
+                        0xFF7FB3D5.toInt()
+                    road.kind == LayerKind.RAILWAY ||
+                        road.kind == LayerKind.LIFT ->
+                        0xFF8A8A8A.toInt()
+                    fullBleed -> when (road.highway) {
+                        "motorway", "trunk", "primary" ->
+                            0xFFF2B04A.toInt()
+                        "secondary", "tertiary" ->
+                            0xFFF7D08A.toInt()
+                        "footway", "path", "track", "steps" ->
+                            0xFFCFC6B4.toInt()
+                        else -> 0xFFFFFFFF.toInt()
+                    }
+                    else -> 0xFF444444.toInt()
                 }
+                val baseWidth = if (!fullBleed) {
+                    1.4f
+                } else {
+                    when (road.highway) {
+                        "motorway", "trunk", "primary" -> 7f
+                        "secondary", "tertiary" -> 5.5f
+                        "unclassified", "residential" -> 4.5f
+                        "living_street", "pedestrian",
+                        "cycleway" -> 3.5f
+                        else -> 2f
+                    }
+                }
+                roadPaint.strokeWidth =
+                    (baseWidth + if (casing) 2f else 0f) * density
+                val path = Path()
+                road.points.forEachIndexed { index, point ->
+                    if (index == 0) {
+                        path.moveTo(px(point), py(point))
+                    } else {
+                        path.lineTo(px(point), py(point))
+                    }
+                }
+                canvas.drawPath(path, roadPaint)
             }
-            canvas.drawPath(path, roadPaint)
         }
 
         if (data.hasRoute) {

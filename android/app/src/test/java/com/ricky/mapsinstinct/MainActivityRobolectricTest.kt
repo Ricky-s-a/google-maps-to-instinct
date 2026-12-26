@@ -427,32 +427,85 @@ class MainActivityRobolectricTest {
             )
             putExtra(
                 "com.ricky.mapsinstinct.mock.OVERPASS_JSON",
-                """
-                {"version":0.6,"elements":[
-                  {"type":"way","id":1,"tags":{"highway":"primary"},
-                   "geometry":[{"lat":35.6800,"lon":139.7600},
-                               {"lat":35.6950,"lon":139.7700},
-                               {"lat":35.7160,"lon":139.7790}]},
-                  {"type":"way","id":2,"tags":{"highway":"secondary"},
-                   "geometry":[{"lat":35.6820,"lon":139.7820},
-                               {"lat":35.6980,"lon":139.7720},
-                               {"lat":35.7140,"lon":139.7640}]},
-                  {"type":"way","id":3,"tags":{"highway":"residential"},
-                   "geometry":[{"lat":35.6880,"lon":139.7580},
-                               {"lat":35.6880,"lon":139.7850}]},
-                  {"type":"way","id":4,"tags":{"highway":"residential"},
-                   "geometry":[{"lat":35.7000,"lon":139.7580},
-                               {"lat":35.7000,"lon":139.7850}]},
-                  {"type":"way","id":5,"tags":{"highway":"residential"},
-                   "geometry":[{"lat":35.6800,"lon":139.7660},
-                               {"lat":35.7160,"lon":139.7660}]},
-                  {"type":"way","id":6,"tags":{"highway":"residential"},
-                   "geometry":[{"lat":35.6800,"lon":139.7760},
-                               {"lat":35.7160,"lon":139.7760}]}
-                ]}
-                """.trimIndent(),
+                denseUrbanOverpassJson(),
             )
         }
+
+
+    /**
+     * Dense synthetic street grid (issue #152): residential
+     * blocks every ~150 m plus footways, a primary and a
+     * secondary diagonal, so confirmation screenshots show a
+     * map-like preview instead of six lines. Synthetic
+     * coordinates only; no real map data.
+     */
+    private fun denseUrbanOverpassJson(): String {
+        val elements = StringBuilder()
+        var id = 0
+        fun way(highway: String, points: List<Pair<Double, Double>>) {
+            id += 1
+            if (elements.isNotEmpty()) elements.append(',')
+            elements.append(
+                "{\"type\":\"way\",\"id\":$id," +
+                    "\"tags\":{\"highway\":\"$highway\"}," +
+                    "\"geometry\":[",
+            )
+            points.forEachIndexed { index, (lat, lon) ->
+                if (index > 0) elements.append(',')
+                elements.append(
+                    "{\"lat\":$lat,\"lon\":$lon}",
+                )
+            }
+            elements.append("]}")
+        }
+        // East-west and north-south residential streets.
+        var lat = 35.6780
+        while (lat <= 35.7180) {
+            way(
+                "residential",
+                (0..8).map { lat to 139.7540 + it * 0.0045 },
+            )
+            // Offset footway beside every street.
+            way(
+                "footway",
+                (0..8).map { lat + 0.0004 to 139.7540 + it * 0.0045 },
+            )
+            lat += 0.00135
+        }
+        var lon = 139.7540
+        while (lon <= 139.7900) {
+            way(
+                "residential",
+                (0..8).map { 35.6780 + it * 0.005 to lon },
+            )
+            lon += 0.00165
+        }
+        way(
+            "primary",
+            listOf(
+                35.6780 to 139.7580,
+                35.6950 to 139.7700,
+                35.7180 to 139.7800,
+            ),
+        )
+        way(
+            "secondary",
+            listOf(
+                35.6800 to 139.7880,
+                35.6980 to 139.7720,
+                35.7160 to 139.7600,
+            ),
+        )
+        way(
+            "tertiary",
+            listOf(
+                35.6880 to 139.7540,
+                35.6960 to 139.7720,
+                35.7040 to 139.7900,
+            ),
+        )
+        return "{\"version\":0.6,\"elements\":[$elements]}"
+    }
 
     private fun <T : View> findView(
         root: View,

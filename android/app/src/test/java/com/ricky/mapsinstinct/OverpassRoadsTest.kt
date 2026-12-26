@@ -558,4 +558,80 @@ class OverpassRoadsTest {
         )
         assertEquals(listOf("footway", "primary"), kept.map { it.highway })
     }
+
+    // Issue #152: the phone preview must not inherit the
+    // watch's 600-point budget. A dense urban box holds
+    // thousands of points; the preview budget keeps them,
+    // while the watch budget still caps at 600.
+    @Test fun previewBudgetKeepsDenseUrbanRoads() {
+        val center = GeoPoint(35.7600, 139.8700)
+        val dense = (0 until 200).map {
+            zigzagRoad(
+                if (it % 3 == 0) "footway" else "residential",
+                35.7520 + (it % 20) * 0.0008,
+                baseLon = 139.8600 + (it / 20) * 0.0018,
+            )
+        }
+        val watch = OverpassRoads.simplifyRoadsLod(
+            dense,
+            focusPoints = listOf(center),
+            detailRadiusMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+        )
+        assertTrue(
+            watch.sumOf { it.points.size } <=
+                OverpassRoads.MAX_TOTAL_POINTS,
+        )
+        val preview = OverpassRoads.simplifyRoadsLod(
+            dense,
+            focusPoints = listOf(center),
+            detailRadiusMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+            maxTotalPoints = OverpassRoads.PREVIEW_POINT_BUDGET,
+        )
+        val previewPoints = preview.sumOf { it.points.size }
+        assertTrue(
+            "preview points $previewPoints",
+            previewPoints > OverpassRoads.MAX_TOTAL_POINTS * 4,
+        )
+        assertTrue(
+            previewPoints <= OverpassRoads.PREVIEW_POINT_BUDGET,
+        )
+        // Minor classes survive in the preview corridor.
+        assertTrue(preview.any { it.highway == "footway" })
+    }
+
+    @Test fun previewQueryIncludesMinorClassesAndWidePadding() {
+        var capturedQuery: String? = null
+        val route = listOf(
+            GeoPoint(35.7600, 139.8700),
+            GeoPoint(35.7900, 139.8750),
+        )
+        OverpassRoads(
+            endpoints = listOf("https://example.invalid/api"),
+            queryPoster = { _, query, _ ->
+                capturedQuery = query
+                "{\"elements\":[]}"
+            },
+        ).fetchRoadsResult(
+            route,
+            paddingMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+            highwayClasses = OverpassRoads.PREVIEW_HIGHWAY_CLASSES,
+            detailRadiusMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+            maxTotalPoints = OverpassRoads.PREVIEW_POINT_BUDGET,
+        )
+        val query = capturedQuery!!
+        // A >3 km route drops these classes for the watch;
+        // the preview keeps them (issue #152).
+        for (minor in listOf(
+            "living_street", "pedestrian", "cycleway",
+            "footway", "path",
+        )) {
+            assertTrue("$minor missing from $query", query.contains(minor))
+        }
+        assertFalse(query.contains("service"))
+        assertTrue(OverpassRoads.PREVIEW_POINT_BUDGET > 600)
+        assertTrue(
+            OverpassRoads.PREVIEW_PADDING_METERS >
+                OverpassRoads.DEFAULT_PADDING_METERS,
+        )
+    }
 }
