@@ -51,7 +51,7 @@ class RecordedPayloadInstrumentedTest {
         encoded.chunks.forEachIndexed { index, chunk ->
             assertEquals(
                 listOf(
-                    RoutePayload.VERSION,
+                    RoutePayload.ROAD_ONLY_VERSION,
                     TRANSFER_ID,
                     index,
                     encoded.chunks.size,

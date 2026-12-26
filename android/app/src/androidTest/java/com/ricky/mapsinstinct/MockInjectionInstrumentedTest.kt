@@ -89,7 +89,7 @@ class MockInjectionInstrumentedTest {
             assertTrue(summary, summary.contains("chunks=${lines.size}"))
             val header = lines.first().trim('[', ']')
                 .split(',').map { it.trim().toInt() }
-            assertEquals(RoutePayload.VERSION, header[0])
+            assertEquals(RoutePayload.ROAD_ONLY_VERSION, header[0])
             assertEquals(ActivityType.WALK.code, header[5])
 
             onView(withText(containsString("mock file")))
