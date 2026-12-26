@@ -632,7 +632,10 @@ class Runner:
         # Zoom fully out so the whole injected route shape is in
         # frame for the evidence screenshot (the default 200-400 m
         # view only shows the first segment of a km-scale route).
-        for _ in range(4):
+        # Widest is 6400 m (issue #113), four steps from the
+        # 400 m default; extra presses are no-ops at the widest
+        # level and cover a swallowed key.
+        for _ in range(6):
             self.key("Down", settle=0.5)
         self.capture("12-injected-route")
         self.assert_changed("injected route replaces sample map",
