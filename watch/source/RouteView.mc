@@ -34,6 +34,9 @@ class RouteView extends WatchUi.View {
     private var _mapHeading as Float = 0.0;
     private var _hasMapHeading as Boolean = false;
     private var _speed as Float?;
+    private var _speedAtMs as Number?;
+    private var _gpsHeading as Float?;
+    private var _gpsHeadingAtMs as Number?;
     private var _compassHeading as Float?;
     // Pan (issue #28): world-meter offset added to the view
     // center while panning, so the route ahead can be inspected.
@@ -316,7 +319,12 @@ class RouteView extends WatchUi.View {
             return;
         }
         _compassHeading = info.heading;
-        if (headingSource(_speed, false, true) == 2
+        var nowMs = System.getTimer();
+        var speed = isFreshReading(nowMs, _speedAtMs, 5000)
+            ? _speed : null;
+        var hasGpsHeading = _gpsHeading != null
+            && isFreshReading(nowMs, _gpsHeadingAtMs, 5000);
+        if (headingSource(speed, hasGpsHeading, true) == 2
                 && applyHeading(info.heading as Float, 0.4, 0.035)) {
             WatchUi.requestUpdate();
         }
@@ -370,9 +378,27 @@ class RouteView extends WatchUi.View {
         return normalizeAngle(next - previous).abs() > deadband;
     }
 
+    // A GPS heading/speed reading is fresh for a few seconds.
+    // Sensor events arrive about once a second and position events
+    // can pause, so stale GPS values must not keep the compass
+    // suppressed after stopping (issue #62).
+    static function isFreshReading(nowMs as Number,
+                                   readingAtMs as Number?,
+                                   maxAgeMs as Number) as Boolean {
+        if (readingAtMs == null) {
+            return false;
+        }
+        var ageMs = nowMs - (readingAtMs as Number);
+        return ageMs >= 0 && ageMs <= maxAgeMs;
+    }
+
     function onPosition(info as Position.Info) as Void {
         _position = info.position;
         _speed = info.speed;
+        var nowMs = System.getTimer();
+        _speedAtMs = info.speed != null ? nowMs : null;
+        _gpsHeading = info.heading;
+        _gpsHeadingAtMs = info.heading != null ? nowMs : null;
         var source = headingSource(_speed, info.heading != null,
                                    _compassHeading != null);
         if (source == 1) {
