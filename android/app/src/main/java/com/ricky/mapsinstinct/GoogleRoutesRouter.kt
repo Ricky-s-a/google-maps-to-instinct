@@ -76,7 +76,7 @@ class GoogleRoutesRouter(
             travelMode: String = "WALK",
             intermediates: List<GeoPoint> = emptyList(),
         ): String {
-            require(travelMode in setOf("WALK", "BICYCLE")) {
+            require(travelMode in setOf("WALK", "BICYCLE", "DRIVE")) {
                 "Unsupported Routes travel mode: $travelMode"
             }
             require(intermediates.size <= DestinationExtractor.MAX_INTERMEDIATES) {

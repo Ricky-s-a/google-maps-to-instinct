@@ -9,7 +9,8 @@ the activity while navigating.
 
 - Share intent receiver (`ACTION_SEND`, text/plain): implemented
 - Activity picker (issue #23): on share, choose Walk (default) /
-  Run / Trail run / Hike / Mountaineering / Cycling / No recording;
+  Run / Trail run / Hike / Mountaineering / Cycling / Motorbike /
+  No recording;
   the last choice is remembered. The type code rides in the
   protocol version 3 chunk header (`ActivityType.kt`,
   `RoutePayload.kt`) and the watch starts recording when the route
@@ -24,7 +25,18 @@ the activity while navigating.
   them (no waypoint markers / arrival detection, no protocol
   change). A name-only stop fails closed instead of being dropped
   or guessed; confirmed name resolution is issue #58.
-- Google Routes API routing (WALK, or BICYCLE for Cycling) +
+- In-app place search (issue #105): type a station, shop or
+  address, pick a candidate (name, address, distance from here)
+  and confirm it before the activity picker; a same-named place
+  is never sent without that confirmation. Search uses the
+  Google Places API (New) Text Search with the same user-owned
+  key as routing and stores nothing. The key's Cloud project
+  must have Places API (New) enabled and allowed in the key
+  restrictions, or search fails with a setup hint.
+- Google Routes API routing (WALK, BICYCLE for Cycling, DRIVE
+  for Motorbike -- the Routes TWO_WHEELER mode is not offered in
+  Japan, so DRIVE is the motorbike mode; no highway/toll
+  avoidance by default) +
   Douglas-Peucker simplification:
   implemented, unit-tested. Needs an API key (see below).
 - Road underlay: surrounding roads from the OpenStreetMap Overpass API
@@ -71,7 +83,8 @@ The key is never committed. Create `android/secrets.properties` from
 with a key that has the Routes API enabled. Without it the app shows a
 setup error instead of routing.
 
-Restrict the key in Google Cloud Console to the Routes API only, set a
+Restrict the key in Google Cloud Console to the Routes API and
+Places API (New) only (place search, issue #105), set a
 daily quota cap well below expected personal use, and enable usage
 alerts. An API key embedded in an APK can be extracted by anyone who
 has the APK, so never distribute an APK containing a personal key.

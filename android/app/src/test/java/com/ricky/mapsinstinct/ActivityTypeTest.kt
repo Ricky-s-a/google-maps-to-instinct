@@ -17,6 +17,7 @@ class ActivityTypeTest {
         assertEquals(4, ActivityType.HIKE.code)
         assertEquals(5, ActivityType.MOUNTAINEERING.code)
         assertEquals(6, ActivityType.CYCLING.code)
+        assertEquals(7, ActivityType.MOTORBIKE.code)
         assertEquals(
             ActivityType.entries.size,
             ActivityType.entries.map { it.code }.toSet().size,
@@ -50,9 +51,27 @@ class ActivityTypeTest {
     @Test
     fun cyclingUsesBicycleTravelMode() {
         assertEquals("BICYCLE", ActivityType.CYCLING.routesTravelMode)
-        ActivityType.entries.filter { it != ActivityType.CYCLING }.forEach {
-            assertEquals("WALK", it.routesTravelMode)
-        }
+        ActivityType.entries
+            .filter { it != ActivityType.CYCLING && it != ActivityType.MOTORBIKE }
+            .forEach {
+                assertEquals("WALK", it.routesTravelMode)
+            }
+    }
+
+    @Test
+    fun motorbikeUsesDriveTravelMode() {
+        // TWO_WHEELER is not offered in Japan, so motorbike routes
+        // use DRIVE (issue #105); walk/cycling stay unchanged.
+        assertEquals("DRIVE", ActivityType.MOTORBIKE.routesTravelMode)
+        assertEquals(
+            listOf(
+                ActivityType.WALK, ActivityType.RUN, ActivityType.TRAIL_RUN,
+                ActivityType.HIKE, ActivityType.MOUNTAINEERING,
+                ActivityType.CYCLING, ActivityType.MOTORBIKE,
+                ActivityType.NONE,
+            ),
+            ActivityType.PICKER_ORDER,
+        )
     }
 
     @Test
