@@ -66,6 +66,15 @@ class MainActivity : Activity() {
     /** GPX route currently in the activity picker (#106). */
     private var pickerGpxRoute: GpxRoute? = null
 
+    /** True when the picker GPX route uses go-to-start (#114). */
+    private var pickerGpxGoToStart = false
+
+    /** GPX go-to-start waiting for location permission (#114). */
+    private var pendingGpxGoToStart: GpxRoute? = null
+
+    /** GPX send-mode dialog currently shown, if any (#114). */
+    private var gpxModeDialog: AlertDialog? = null
+
     /** True while route processing/sending is in flight (#60). */
     private var processingInFlight = false
 
@@ -187,6 +196,7 @@ class MainActivity : Activity() {
         // (it can be large); recreation asks for the file again
         // instead of silently sending something stale (#106).
         outState.putBoolean(STATE_PICKER_GPX, pickerGpxRoute != null)
+        outState.putBoolean(STATE_PICKER_GPX_GO_TO_START, pickerGpxGoToStart)
         outState.putBoolean(STATE_PROCESSING, processingInFlight)
     }
 
@@ -261,6 +271,9 @@ class MainActivity : Activity() {
         mockInjection = DebugMockSeam.fromIntent(intent)
         searchDialog?.dismiss()
         searchDialog = null
+        gpxModeDialog?.dismiss()
+        gpxModeDialog = null
+        pendingGpxGoToStart = null
         if (gpxUri != null) {
             // A GPX file opened/shared into the app (#106). The
             // file is parsed before any picker or send, so a
@@ -351,6 +364,30 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_LOCATION_PERMISSION) return
         locationPermissionRequestInFlight = false
+        if (pendingGpxGoToStart != null) {
+            when (
+                LocationPermissionPolicy.fromGrantResults(
+                    permissions = permissions,
+                    grantResults = grantResults,
+                    finePermission = Manifest.permission.ACCESS_FINE_LOCATION,
+                    coarsePermission = Manifest.permission.ACCESS_COARSE_LOCATION,
+                    grantedValue = PackageManager.PERMISSION_GRANTED,
+                )
+            ) {
+                LocationPermissionState.PRECISE -> {
+                    val route = pendingGpxGoToStart
+                    pendingGpxGoToStart = null
+                    if (route != null) {
+                        showGpxActivityPicker(route, goToStart = true)
+                    }
+                }
+                LocationPermissionState.APPROXIMATE ->
+                    showApproximateLocationDialog()
+                LocationPermissionState.DENIED ->
+                    showLocationDeniedDialog()
+            }
+            return
+        }
         if (pendingSurroundingMap) {
             when (
                 LocationPermissionPolicy.fromGrantResults(
@@ -393,6 +430,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val pendingGpx = pendingGpxGoToStart
+        if (pendingGpx != null && permissionDialog == null &&
+            !locationPermissionRequestInFlight &&
+            locationPermissionState() == LocationPermissionState.PRECISE
+        ) {
+            pendingGpxGoToStart = null
+            showGpxActivityPicker(pendingGpx, goToStart = true)
+            return
+        }
         if (pendingSurroundingMap && permissionDialog == null &&
             !locationPermissionRequestInFlight &&
             locationPermissionState() == LocationPermissionState.PRECISE
@@ -461,6 +507,7 @@ class MainActivity : Activity() {
         stopPreviousShare()
         pendingSharedText = null
         pendingSurroundingMap = false
+        pendingGpxGoToStart = null
         status.text = "Cancelled; nothing was sent to the watch."
     }
 
@@ -486,6 +533,8 @@ class MainActivity : Activity() {
         permissionDialog = null
         searchDialog?.dismiss()
         searchDialog = null
+        gpxModeDialog?.dismiss()
+        gpxModeDialog = null
         if (::sender.isInitialized) sender.cancel()
         super.onDestroy()
     }
@@ -643,19 +692,93 @@ class MainActivity : Activity() {
     private fun showActivityPicker(shared: String) {
         pickerSharedText = shared
         pickerGpxRoute = null
+        pickerGpxGoToStart = false
         showActivityPickerDialog { activityType ->
             startProcessing(shared, activityType)
         }
     }
 
-    /** GPX variant (#106): same picker, GPX send afterwards. */
-    private fun showGpxActivityPicker(route: GpxRoute) {
+    /**
+     * GPX variant (#106/#114): same picker, GPX send
+     * afterwards, optionally with go-to-start guidance.
+     */
+    private fun showGpxActivityPicker(
+        route: GpxRoute,
+        goToStart: Boolean,
+    ) {
         pickerGpxRoute = route
+        pickerGpxGoToStart = goToStart
         pickerSharedText = null
         status.text = GpxParser.summary(route) +
+            (if (goToStart) {
+                "\nGo to start, then follow the GPX route."
+            } else {
+                ""
+            }) +
             "\nChoose the activity to record on the watch."
         showActivityPickerDialog { activityType ->
-            startGpxProcessing(route, activityType)
+            startGpxProcessing(route, activityType, goToStart)
+        }
+    }
+
+    /**
+     * Send-mode choice after a GPX file parses (#114):
+     * guidance to the start first, or the GPX line only.
+     * Nothing is routed or sent before this choice.
+     */
+    private fun showGpxModeDialog(route: GpxRoute) {
+        status.text = GpxParser.summary(route) +
+            "\nChoose how to send it to the watch."
+        gpxModeDialog = AlertDialog.Builder(this)
+            .setTitle("Send GPX route")
+            .setItems(
+                arrayOf(
+                    "Go to start, then follow GPX" as CharSequence,
+                    "Send GPX route only" as CharSequence,
+                ),
+            ) { _, which ->
+                gpxModeDialog = null
+                if (which == 0) {
+                    requestGpxGoToStart(route)
+                } else {
+                    showGpxActivityPicker(route, goToStart = false)
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                gpxModeDialog = null
+                stopPreviousShare()
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .setOnCancelListener {
+                gpxModeDialog = null
+                stopPreviousShare()
+                status.text = "Cancelled; nothing was sent to the watch."
+            }
+            .show()
+    }
+
+    /**
+     * Go-to-start needs the current position, so it goes
+     * through the same precise-location gate as a Google
+     * share; the parsed GPX route is kept across the
+     * permission dialog instead of asking for the file again.
+     */
+    private fun requestGpxGoToStart(route: GpxRoute) {
+        if (mockInjection?.origin != null) {
+            showGpxActivityPicker(route, goToStart = true)
+            return
+        }
+        when (locationPermissionState()) {
+            LocationPermissionState.PRECISE ->
+                showGpxActivityPicker(route, goToStart = true)
+            LocationPermissionState.APPROXIMATE -> {
+                pendingGpxGoToStart = route
+                showApproximateLocationDialog()
+            }
+            LocationPermissionState.DENIED -> {
+                pendingGpxGoToStart = route
+                requestLocationPermissions()
+            }
         }
     }
 
@@ -677,6 +800,7 @@ class MainActivity : Activity() {
                 activityPicker = null
                 pickerSharedText = null
                 pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 rememberActivityType(selected)
                 onChosen(selected)
             }
@@ -684,6 +808,7 @@ class MainActivity : Activity() {
                 activityPicker = null
                 pickerSharedText = null
                 pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
@@ -691,6 +816,7 @@ class MainActivity : Activity() {
                 activityPicker = null
                 pickerSharedText = null
                 pickerGpxRoute = null
+                pickerGpxGoToStart = false
                 stopPreviousShare()
                 status.text = "Cancelled; nothing was sent to the watch."
             }
@@ -946,7 +1072,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     processingInFlight = false
                     if (shareGate.isCurrent(generation)) {
-                        showGpxActivityPicker(route)
+                        showGpxModeDialog(route)
                     }
                 }
             } catch (e: Exception) {
@@ -984,7 +1110,8 @@ class MainActivity : Activity() {
 
     /**
      * Sends a parsed GPX route through the existing transfer
-     * (#106): simplified to the watch point budget, road/trail
+     * (#106, go-to-start #114): simplified to the watch point
+     * budget, road/trail
      * underlay fetched best-effort (paths and tracks included,
      * unlike road routes), then the same chunk send and
      * recording start as a Google-routed share.
@@ -992,16 +1119,71 @@ class MainActivity : Activity() {
     private fun startGpxProcessing(
         route: GpxRoute,
         activityType: ActivityType,
+        goToStart: Boolean,
     ) {
         val mock = mockInjection
         prepareSender()
         processingInFlight = true
         val generation = shareGate.next()
         val startedAtMs = SystemClock.elapsedRealtime()
-        status.text = "Fetching surrounding roads..."
+        status.text = if (goToStart) {
+            "Routing to the GPX start..."
+        } else {
+            "Fetching surrounding roads..."
+        }
         thread {
             try {
-                val simplified = route.simplifiedForWatch()
+                // Go to start (#114): one combined line, one
+                // transfer, one recording start. Near the
+                // start the approach leg (and the Routes
+                // call) is omitted. A failed approach route
+                // sends nothing instead of silently dropping
+                // the guidance.
+                var note = ""
+                val plan = if (!goToStart) {
+                    null
+                } else {
+                    val origin = mock?.origin ?: currentLocation()
+                        ?: error("Current location unavailable")
+                    if (GoToStartPlanner.isNearStart(origin, route)) {
+                        note = "Already near the GPX start; " +
+                            "guidance to the start was omitted.\n"
+                        GoToStartPlanner.plan(origin, null, route)
+                    } else {
+                        val approach = if (
+                            mock?.routesResponseJson != null
+                        ) {
+                            GoogleRoutesRouter.parseResponse(
+                                mock.routesResponseJson,
+                            )
+                        } else {
+                            GoogleRoutesRouter(
+                                BuildConfig.GOOGLE_ROUTES_API_KEY,
+                            ).fetchRoute(
+                                origin,
+                                route.start,
+                                activityType.routesTravelMode,
+                            )
+                        }
+                        GoToStartPlanner.plan(origin, approach, route)
+                    }
+                }
+                val sendRoute = plan?.route ?: route.toRoute()
+                val simplified = plan?.simplified
+                    ?: route.simplifiedForWatch()
+                if (plan != null && !plan.approachOmitted) {
+                    note = String.format(
+                        Locale.US,
+                        "Go to start: %.1f km to the GPX start, " +
+                            "then follow the GPX route.\n",
+                        plan.approachDistanceMeters / 1_000.0,
+                    )
+                }
+                runOnUiThread {
+                    if (shareGate.isCurrent(generation)) {
+                        status.text = "Fetching surrounding roads..."
+                    }
+                }
                 val roadsStartedAtMs = SystemClock.elapsedRealtime()
                 val roadResult = if (mock?.overpassResponseJson != null) {
                     OverpassRoads(
@@ -1027,7 +1209,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (shareGate.isCurrent(generation)) {
                         sender.send(
-                            route.toRoute(),
+                            sendRoute,
                             simplified,
                             roadResult.roads,
                             roadResult.failureReason,
@@ -1038,7 +1220,7 @@ class MainActivity : Activity() {
                             processingInFlight = false
                             if (shareGate.isCurrent(generation)) {
                                 status.text = GpxParser.summary(route) +
-                                    "\n" + message
+                                    "\n" + note + message
                             }
                         }
                     }
@@ -1325,6 +1507,8 @@ class MainActivity : Activity() {
         private const val STATE_PENDING_SHARED = "pending_shared"
         private const val STATE_PICKER_SHARED = "picker_shared"
         private const val STATE_PICKER_GPX = "picker_gpx"
+        private const val STATE_PICKER_GPX_GO_TO_START =
+            "picker_gpx_go_to_start"
         private const val STATE_PROCESSING = "processing"
         private const val PREFS_NAME = "maps_instinct"
         private const val PREF_ACTIVITY_CODE = "activity_type_code"
