@@ -430,14 +430,23 @@ class MainActivity : Activity() {
                         originError.set(e)
                     }
                 }
-                val destination = resolveDestination(shared)
+                val sharedRoute = resolveSharedRoute(shared)
                 originThread.join()
                 originError.get()?.let { throw it }
-                val resolvedDestination = destination
-                    ?: error("No coordinates found in shared text")
+                val resolvedRoute = sharedRoute
+                    ?: error(
+                        "No usable coordinates found in shared text. " +
+                            "Name-only stops are not guessed; share " +
+                            "each stop as a coordinate pin.",
+                    )
+                val resolvedDestination = resolvedRoute.destination
                 val origin = originRef.get()
                     ?: error("Current location unavailable")
-                if (origin.distanceMetersTo(resolvedDestination) <=
+                // Already at the destination only counts with no
+                // stops left: a multi-stop route (#110) still has
+                // to pass its intermediates first.
+                if (resolvedRoute.intermediates.isEmpty() &&
+                    origin.distanceMetersTo(resolvedDestination) <=
                     ALREADY_ARRIVED_MAX_METERS
                 ) {
                     runOnUiThread {
@@ -462,6 +471,7 @@ class MainActivity : Activity() {
                             origin,
                             resolvedDestination,
                             activityType.routesTravelMode,
+                            resolvedRoute.intermediates,
                         )
                 }
                 if (route.points.size < 2 ||
@@ -537,12 +547,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun resolveDestination(shared: String): GeoPoint? {
-        DestinationExtractor.extract(shared)?.let { return it }
+    private fun resolveSharedRoute(shared: String): SharedRoute? {
+        DestinationExtractor.extractRoute(shared)?.let { return it }
         val shortLink = DestinationExtractor.findShortLink(shared) ?: return null
         // Short links may redirect several times before the final URL that
         // carries coordinates; follow the chain (bounded) manually.
-        return ShortLinkResolver.resolve(shortLink) { url -> fetchRedirectLocation(url) }
+        return ShortLinkResolver.resolveRoute(shortLink) { url ->
+            fetchRedirectLocation(url)
+        }
     }
 
     /** Returns the Location header of a redirect response, or null otherwise. */
