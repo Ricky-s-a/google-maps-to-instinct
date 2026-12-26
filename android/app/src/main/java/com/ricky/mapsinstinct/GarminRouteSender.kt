@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.garmin.android.connectiq.ConnectIQ
 import java.lang.ref.WeakReference
 
 /**
@@ -26,6 +27,9 @@ interface GarminRouteSender {
         shareStartedAtMs: Long = SystemClock.elapsedRealtime(),
         onResult: (String) -> Unit,
     )
+
+    /** Cancels any running transfer without a final callback. */
+    fun cancel() {}
 }
 
 /**
@@ -134,7 +138,11 @@ class ConnectIqGarminRouteSender internal constructor(
     dependencies: RouteSenderDependencies,
 ) : GarminRouteSender {
 
-    constructor(activity: Activity) : this(androidDependencies(activity))
+    constructor(
+        activity: Activity,
+        connectType: ConnectIQ.IQConnectType =
+            ConnectIQ.IQConnectType.WIRELESS,
+    ) : this(androidDependencies(activity, connectType))
 
     private val gatewayFactory = dependencies.gatewayFactory
     private val scheduler = dependencies.scheduler
@@ -223,7 +231,7 @@ class ConnectIqGarminRouteSender internal constructor(
     }
 
     /** Cancels any running or pending transfer without a final callback. */
-    fun cancel() {
+    override fun cancel() {
         synchronized(lock) {
             pending = null
             val old = active
@@ -820,12 +828,14 @@ class ConnectIqGarminRouteSender internal constructor(
          */
         fun androidDependencies(
             activity: Activity,
+            connectType: ConnectIQ.IQConnectType =
+                ConnectIQ.IQConnectType.WIRELESS,
         ): RouteSenderDependencies {
             val appContext = activity.applicationContext
             val activityRef = WeakReference(activity)
             return RouteSenderDependencies(
                 gatewayFactory = {
-                    SdkConnectIqGateway(appContext, activityRef)
+                    SdkConnectIqGateway(appContext, activityRef, connectType)
                 },
                 scheduler = HandlerTransferScheduler(
                     Handler(Looper.getMainLooper()),

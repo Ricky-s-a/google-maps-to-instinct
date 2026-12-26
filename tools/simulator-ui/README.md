@@ -87,16 +87,36 @@ failure. Keep parallel simulator work serialised the same way.
 ## Chunk injection and the official companion route
 
 Watch-side injection (above) covers receiver -> view -> recording
-without a phone. The official end-to-end alternative is Garmin's
-ADB simulator connection: build the Android companion with
-`IQCommProtocol.ADB_SIMULATOR` / `IQConnectType.TETHERED`, run
+without a phone. Since issue #100 the harness can also replay
+Android-generated chunks instead of the synthetic route:
+
+```sh
+tools/simulator-ui/run-simulator-ui-tests.sh \
+    --chunks-file route-payload-chunks.jsonl \
+    --chunks-file-2 route-payload-chunks-2.jsonl
+# or the whole hand-off, generating the files first:
+tools/simulator-ui/run-e2e-alternative.sh
+```
+
+The chunk file is one JSON array per chunk message in send
+order, as written by the Android debug mock seam's file sender
+(or the recorded-pipeline tests). The driver validates the
+chunk headers, generates a copy of the inject app carrying the
+exact arrays, and feeds them through `RouteReceiver`; with
+`--chunks-file-2` a second transfer follows 18 s in and must
+visibly replace the first route (consecutive re-share).
+
+The official end-to-end alternative is Garmin's ADB simulator
+connection: the Android debug build's mock seam has a TETHERED
+transport (`IQConnectType.TETHERED`), run
 `adb forward tcp:7381 tcp:7381`, then start the connection from
 the simulator's Connection menu (Ctrl-F1); the companion then
 talks to the simulator app through the normal Communications APIs
 (<https://developer.garmin.com/connect-iq/core-topics/communicating-with-mobile-apps>).
-That needs the Android side (emulator or device, debug build with
-the tethered protocol switch) and is tracked separately; this
-harness does not depend on it.
+That path is implemented but not yet exercised: it needs a PC
+Android emulator with KVM access or a real device (see
+docs/android-simulator-tests.md). The file hand-off above is
+the substitute that works without it.
 
 ## GPS / FIT playback
 

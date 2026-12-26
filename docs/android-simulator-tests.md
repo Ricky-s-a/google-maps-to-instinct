@@ -10,13 +10,17 @@ account, an API key, Garmin Connect Mobile, or a watch (issue
 | Robolectric | `MainActivityRobolectricTest` | every CI run, PC | share-intent UI path on the JVM: permission states, picker, cancel, recreate, rotation config change, consecutive shares (`onNewIntent`), rendered picker screenshot PNG |
 | Instrumented (Espresso / ActivityScenario) | `android/app/src/androidTest` | CI emulator job; PC emulator when KVM is available | the same UI path in the real Android runtime, UiAutomation screenshot, payload file written on-device |
 
-The UI tests stop at the activity picker on purpose.
-`MainActivity` constructs `GoogleRoutesRouter`, `OverpassRoads`
-and `ConnectIqGarminRouteSender` directly, so injecting fakes
-into the activity needs a small production seam. That seam (and
-a debug-only TETHERED transport switch, below) is a separate
-change from this test infrastructure; until it lands, the parts
-after the picker are covered without the activity:
+Since issue #100 the activity itself can be driven past the
+picker in debug builds: a mock injection seam (debug source
+set only; the release source set stubs it out and CI scans the
+release dex for mock strings) accepts recorded Routes/Overpass
+responses, an injected origin and a transport switch via intent
+extras. `MockInjectionRobolectricTest` and
+`MockInjectionInstrumentedTest` run share -> picker -> recorded
+pipeline -> chunk file through the real `MainActivity`,
+including a consecutive re-share replacing the chunk file. The
+parts after the picker are additionally covered without the
+activity:
 
 - Routes / Overpass: recorded-format response bodies through the
   real parsers and the real `OverpassRoads` fetch loop with a
@@ -42,20 +46,28 @@ phone would send, one JSON array per chunk in send order:
   `tools/android-emulator.sh test` and by the CI workflow into
   its artifact.
 
-The watch side can replay these arrays into the Connect IQ
+The watch side replays these arrays into the Connect IQ
 simulator to exercise `RouteReceiver` without a phone: each
 JSON array is exactly one chunk message in the format
-`RouteReceiver.handleMessage` consumes. The watch simulator UI
-harness (`tools/simulator-ui/`, merged separately) already
-injects synthetic chunks through that path from its test-only
-inject app; feeding it this file instead of its built-in
-synthetic route is the remaining glue. A future debug-only
-transport switch (`ConnectIQ.IQConnectType.TETHERED` with
-`adb forward tcp:7381 tcp:7381`, so the Android emulator talks
-to the watch simulator directly) would replace the file
-hand-off, but it changes production wiring
-(`SdkConnectIqGateway` currently fixes `WIRELESS`), so it belongs
-in its own PR and must stay debug-only.
+`RouteReceiver.handleMessage` consumes. Since issue #100,
+`tools/simulator-ui/run-e2e-alternative.sh` does the whole
+hand-off: Robolectric mock-injection tests generate the chunk
+files through the real activity, then the simulator UI harness
+(`--chunks-file` / `--chunks-file-2`) replays them, including a
+consecutive second transfer replacing the first route, with
+screenshot assertions.
+
+The debug seam also has a TETHERED transport
+(`ConnectIQ.IQConnectType.TETHERED` with
+`adb forward tcp:7381 tcp:7381`, simulator Connection menu
+started) so an Android emulator can talk to the watch
+simulator directly, replacing the file hand-off. That path is
+implemented and debug-only, but not yet exercised end to end:
+it needs a PC emulator with KVM access (below) or a real
+device. CI's emulator cannot reach the PC watch simulator, and
+GitHub Actions has no Connect IQ SDK, so CI covers the seam
+via Robolectric, the instrumented tests and the release-dex
+scan instead.
 
 ## CI emulator job
 
