@@ -1457,6 +1457,7 @@ class MainActivity : AppCompatActivity() {
                 fetchMapLines(
                     listOf(candidate.point),
                     surroundingCenter = candidate.point,
+                    preview = true,
                 ).roads
             }.getOrElse { emptyList() }
         }
@@ -1483,8 +1484,10 @@ class MainActivity : AppCompatActivity() {
                 if (mock != null && mock.overpassResponseJson == null) {
                     emptyList()
                 } else {
-                    fetchMapLines(PolylineSimplifier.simplify(route.points))
-                        .roads
+                    fetchMapLines(
+                        PolylineSimplifier.simplify(route.points),
+                        preview = true,
+                    ).roads
                 }
             } else {
                 surroundingRoads()
@@ -2711,6 +2714,7 @@ class MainActivity : AppCompatActivity() {
         routePoints: List<GeoPoint>,
         highwayClasses: List<String>? = null,
         surroundingCenter: GeoPoint? = null,
+        preview: Boolean = false,
     ): RoadFetchResult {
         val layers = selectedLayers()
         val mock = mockInjection
@@ -2724,8 +2728,35 @@ class MainActivity : AppCompatActivity() {
         } else {
             OverpassRoads()
         }
+        // Phone preview (issue #152): dense roads under the
+        // preview budget, not the watch's 600 points. Contours
+        // are skipped in the preview: generating them costs a
+        // tile fetch per mode switch, and the watch send still
+        // includes them when selected.
         val base = if (surroundingCenter != null) {
-            overpass.fetchSurroundingRoadsResult(surroundingCenter, layers)
+            overpass.fetchSurroundingRoadsResult(
+                surroundingCenter,
+                layers,
+                maxTotalPoints = if (preview) {
+                    OverpassRoads.PREVIEW_POINT_BUDGET
+                } else {
+                    OverpassRoads.MAX_TOTAL_POINTS
+                },
+                detailRadiusMeters = if (preview) {
+                    OverpassRoads.SURROUNDING_RADIUS_METERS
+                } else {
+                    OverpassRoads.SURROUNDING_DETAIL_RADIUS_METERS
+                },
+            )
+        } else if (preview) {
+            overpass.fetchRoadsResult(
+                routePoints,
+                paddingMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+                highwayClasses = OverpassRoads.PREVIEW_HIGHWAY_CLASSES,
+                layers = layers,
+                detailRadiusMeters = OverpassRoads.PREVIEW_PADDING_METERS,
+                maxTotalPoints = OverpassRoads.PREVIEW_POINT_BUDGET,
+            )
         } else {
             overpass.fetchRoadsResult(
                 routePoints,
@@ -2733,7 +2764,9 @@ class MainActivity : AppCompatActivity() {
                 layers = layers,
             )
         }
-        if (MapLayer.CONTOURS !in layers || mock != null) return base
+        if (preview || MapLayer.CONTOURS !in layers || mock != null) {
+            return base
+        }
         val center = surroundingCenter ?: GeoPoint(
             routePoints.map { it.lat }.average(),
             routePoints.map { it.lon }.average(),
