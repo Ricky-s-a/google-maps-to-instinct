@@ -1164,7 +1164,10 @@ class ConnectIqGarminRouteSender internal constructor(
                     ((System.currentTimeMillis() and 0x7fff_ffffL).toInt())
                         .coerceAtLeast(1)
                 },
-                rerouteApiKey = BuildConfig.GOOGLE_REROUTE_API_KEY,
+                rerouteApiKey = RerouteKeyMessage.resolveKey(
+                    BuildConfig.GOOGLE_REROUTE_API_KEY,
+                    BuildConfig.GOOGLE_ROUTES_API_KEY,
+                ),
             )
         }
     }

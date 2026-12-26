@@ -32,7 +32,7 @@ Androidエミュレータ／シミュレータテストは
 | もの | 置き場所 | 紛失時 |
 |---|---|---|
 | Google Routes APIキー | GitHub Secret `GOOGLE_ROUTES_API_KEY`（正本）＋PCの `android/secrets.properties`（gitignore、権限600） | Google Cloudで再発行し、SecretとPC側を更新。旧キーは無効化 |
-| 自動リルート専用APIキー（ADR-0008） | GitHub Secret `GOOGLE_REROUTE_API_KEY`（任意）＋PCの `android/secrets.properties` の同名項目。Routes APIのみ・日次上限・アラート付きの専用キー | Google Cloudで再発行し、SecretとPC側を更新してルートを再共有。未設定なら自動リルート無効 |
+| 自動リルート専用APIキー（ADR-0008） | GitHub Secret `GOOGLE_REROUTE_API_KEY`（任意）＋PCの `android/secrets.properties` の同名項目。Routes APIのみ・日次上限・アラート付きの専用キー | Google Cloudで再発行し、SecretとPC側を更新してルートを再共有。未設定なら通常キーへフォールバック（#146、配布前に分離を検討） |
 | 時計署名鍵 | `watch/developer_key.der`（gitignore） | 再生成可。ただし同じアプリとして更新できるかは要確認 |
 | Android署名 | 現状debug署名。release署名は#27で判断 | — |
 

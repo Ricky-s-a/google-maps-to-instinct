@@ -154,9 +154,10 @@ Routes API only, with its own daily quota cap (personal use: e.g.
 `GOOGLE_REROUTE_API_KEY` in the same `secrets.properties`. It is
 sent to the watch with each shared route and kept in watch memory
 only (ADR-0008); the final status text says `auto-reroute ready`
-or `auto-reroute off (no reroute key)`. Leave it unset to disable
-rerouting -- the main key above is never used as a fallback, so
-revoking the reroute key does not break routing or place search.
+or `auto-reroute off (no reroute key)`. Until distribution the
+owner runs a single key (issue #146): leaving
+`GOOGLE_REROUTE_API_KEY` unset falls back to the main key above,
+and separating the keys is revisited before distributing the app.
 
 ## Build
 
