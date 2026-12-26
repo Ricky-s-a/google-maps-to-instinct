@@ -10,6 +10,9 @@ import Toybox.Test;
 class RouteReceiverCollector {
     var acks as Array<Array<Number>> = [];
     var routes as Array<RouteData> = [];
+    // Reroute key callbacks (issue #119); empty entries are
+    // clears. Dummy keys only in tests.
+    var keys as Array<String> = [];
 
     function onAck(ack as Array<Number>) as Void {
         acks.add(ack);
@@ -17,6 +20,10 @@ class RouteReceiverCollector {
 
     function onRoute(data as RouteData) as Void {
         routes.add(data);
+    }
+
+    function onRerouteKey(key as String) as Void {
+        keys.add(key);
     }
 
     function lastAck() as Array<Number> {
@@ -97,7 +104,8 @@ function chunkOfV2(stream as Array<Number>, transferId as Number,
 function testSingleChunkRouteReceived(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = RouteData.sample().stream;
     receiver.handleMessage(chunkOf(stream, 42, 0));
     logger.debug("acks=" + collector.acks.size()
@@ -114,7 +122,8 @@ function testSingleChunkRouteReceived(logger as Test.Logger) as Boolean {
 function testTwoChunkRouteWithDuplicate(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     receiver.handleMessage(chunkOf(stream, 7, 0));
     var firstAckOk = ackEquals(collector.lastAck(), 7, 0, 1, 0);
@@ -137,7 +146,8 @@ function testTwoChunkRouteWithDuplicate(logger as Test.Logger) as Boolean {
 function testOutOfOrderChunkAsksForExpected(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     // Second chunk first (chunk 0 lost or delayed): it is buffered
     // and the acknowledgement reports chunk 0 as missing. Chunk 0
@@ -154,7 +164,8 @@ function testOutOfOrderChunkAsksForExpected(logger as Test.Logger) as Boolean {
 function testInvalidStreamRejected(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     // Route point count above the cap.
     var stream = [9999, 0, 0, 100, 35763800, 139869800, 0, 0, 10, 10];
     receiver.handleMessage(chunkOf(stream, 11, 0));
@@ -166,7 +177,8 @@ function testInvalidStreamRejected(logger as Test.Logger) as Boolean {
 function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
     receiver.handleMessage([4, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
@@ -178,7 +190,8 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
 function testNewTransferReplacesUnfinished(logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     receiver.handleMessage(chunkOf(stream, 20, 0));
     // A newer share starts before the old transfer finished.
@@ -194,7 +207,8 @@ function testVersion2ChunkCarriesActivityCode(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     // Activity code 4 = hike, present in both chunk headers.
     receiver.handleMessage(chunkOfV2(stream, 31, 0, 4));
@@ -218,7 +232,8 @@ function testVersion2UnknownActivityCodeDegradesToNone(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     // A newer phone app may send codes this watch does not know:
     // keep the route, record nothing.
     var stream = RouteData.sample().stream;
@@ -234,7 +249,8 @@ function testVersion2NoRecordingCode(logger as Test.Logger)
         as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = RouteData.sample().stream;
     receiver.handleMessage(chunkOfV2(stream, 33, 0, 0));
     return collector.routes.size() == 1
@@ -281,7 +297,8 @@ function testVersion3OutOfOrderChunksBuffered(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = threeChunkStreamV3();
     // Pipelined delivery (issue #47): chunk 2 arrives before
     // chunk 1 and is buffered, not rejected; the acknowledgement
@@ -318,7 +335,8 @@ function testPayloadV3GoldenFixtureReassembles(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var chunks = PayloadGoldenFixture.chunks();
     for (var i = 0; i < chunks.size(); i += 1) {
         receiver.handleMessage(chunks[i]);
@@ -369,7 +387,8 @@ function testPayloadV3GoldenFixtureDuplicateChunks(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var chunks = PayloadGoldenFixture.chunks();
     // Re-sends are normal (issue #24): a duplicated first chunk
     // and a duplicated final chunk must not corrupt or repeat
@@ -397,7 +416,8 @@ function testDelayedOldTransferDoesNotReplaceNew(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     receiver.handleMessage(chunkOf(stream, 60, 0));
     // A newer share replaces the unfinished old transfer.
@@ -417,7 +437,8 @@ function testInvalidChunkDoesNotDestroyTransfer(
         logger as Test.Logger) as Boolean {
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = twoChunkStream();
     receiver.handleMessage(chunkOf(stream, 62, 0));
     // Truncated chunk from another transfer: ignored, current
@@ -439,7 +460,8 @@ function testSurroundingMapReceived(logger as Test.Logger) as Boolean {
     // activity code in the header, no recording may start.
     var collector = new RouteReceiverCollector();
     var receiver = new RouteReceiver(collector.method(:onAck),
-                                     collector.method(:onRoute));
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
     var stream = [0, 2, 4, 400, 35763800, 139869800,
                   2, 2,
                   -100, -100, 100, -100,
@@ -471,3 +493,71 @@ function testEmptySurroundingMapAndInvalidRouteCounts(
     return empty != null && !(empty as RouteData).hasRoute()
         && onePoint == null && truncated == null;
 }
+(:test)
+function testReceiverRerouteKeyBeforeRoute(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    var stream = RouteData.sample().stream;
+    // Key before its route: applied when the route completes,
+    // not before.
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(42, "DUMMY-REROUTE-KEY-0123456789"));
+    var beforeRoute = collector.keys.size();
+    receiver.handleArrayMessage(chunkOf(stream, 42, 0));
+    logger.debug("beforeRoute=" + beforeRoute
+                 + " keys=" + collector.keys.size());
+    return beforeRoute == 0
+        && collector.keys.size() == 1
+        && collector.keys[0]
+            .equals("DUMMY-REROUTE-KEY-0123456789")
+        && collector.routes.size() == 1;
+}
+
+(:test)
+function testReceiverRerouteKeyClearAndLate(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    var stream = RouteData.sample().stream;
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(42, "DUMMY-REROUTE-KEY-0123456789"));
+    receiver.handleArrayMessage(chunkOf(stream, 42, 0));
+    // Next route without a key clears the held key (empty
+    // string in the collector).
+    receiver.handleArrayMessage(chunkOf(stream, 43, 0));
+    var cleared = collector.keys.size() == 2
+        && collector.keys[1].length() == 0;
+    // Key arriving after its route completed applies at once.
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(43, "DUMMY-REROUTE-KEY-9876543210"));
+    logger.debug("cleared=" + cleared
+                 + " keys=" + collector.keys.size());
+    return cleared && collector.keys.size() == 3
+        && collector.keys[2]
+            .equals("DUMMY-REROUTE-KEY-9876543210");
+}
+
+(:test)
+function testReceiverRerouteKeyMismatchClears(
+        logger as Test.Logger) as Boolean {
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    var stream = RouteData.sample().stream;
+    // A key bound to a different transfer does not apply to
+    // the next route; that route clears instead.
+    receiver.handleArrayMessage(
+        rerouteKeyMessage(99, "DUMMY-REROUTE-KEY-0123456789"));
+    receiver.handleArrayMessage(chunkOf(stream, 44, 0));
+    logger.debug("keys=" + collector.keys.size());
+    return collector.keys.size() == 1
+        && collector.keys[0].length() == 0
+        && collector.routes.size() == 1;
+}
+

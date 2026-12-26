@@ -15,7 +15,9 @@ class RouteApp extends Application.AppBase {
     function initialize() {
         AppBase.initialize();
         _view = new RouteView();
-        _receiver = new RouteReceiver(method(:sendAck), method(:onRouteReceived));
+        _receiver = new RouteReceiver(method(:sendAck),
+                                      method(:onRouteReceived),
+                                      method(:onRerouteKey));
         if (Communications has :registerForPhoneAppMessages) {
             Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
         }
@@ -31,6 +33,13 @@ class RouteApp extends Application.AppBase {
 
     function onRouteReceived(data as RouteData) as Void {
         _view.setRouteData(data);
+    }
+
+    // Dedicated auto-reroute API key provisioned by the phone
+    // for the current route, or an empty string to clear it
+    // (issue #119). Memory only in the view; never logged.
+    function onRerouteKey(key as String) as Void {
+        _view.setRerouteApiKey(key);
     }
 
     // Acknowledgements go back to the phone app as a bonus signal

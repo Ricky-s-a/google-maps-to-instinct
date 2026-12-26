@@ -58,3 +58,4 @@ Issueは作業と議論の記録、ADRは「決めたこと」の正本。
 | [0005](0005-personality-ui-min-api-3-4.md) | Personality UIを部分採用し、minApiLevelを3.4.0にする | 2026-12-26 | 採用 |
 | [0006](0006-no-own-server.md) | 自前サーバーを持たない | 2026-12-26 | 採用 |
 | [0007](0007-simulator-first-testing.md) | シミュレータでできる限りテストし、実機確認はまとめて行う | 2026-12-26 | 採用 |
+| [0008](0008-reroute-api-key-handoff.md) | 自動リルートのAPIキーはAndroidから受け渡し、時計はメモリのみに保持する | 2026-12-26 | 採用 |

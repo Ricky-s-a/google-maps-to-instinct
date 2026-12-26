@@ -30,46 +30,79 @@ import Toybox.WatchUi;
 class SimulatorUiTestApp extends Application.AppBase {
     private var _view as RouteView;
     private var _receiver as RouteReceiver;
+    // One timer reused as a step chain: creating a timer per
+    // step hit the device timer limit ("Too Many Timers")
+    // once the reroute step was added (issue #12).
     private var _timer as Timer.Timer?;
-    private var _timer2 as Timer.Timer?;
-    private var _timerOffRoute as Timer.Timer?;
-    private var _timerBackOnRoute as Timer.Timer?;
+    private var _step as Number = 0;
 
     function initialize() {
         AppBase.initialize();
         _view = new RouteView();
+        // Reroute attempts are recorded but no network request
+        // is made; a recorded Routes response is fed through
+        // applyRerouteResponse instead (issue #12).
+        _view.setRerouteTransportEnabled(false);
         _receiver = new RouteReceiver(method(:onAck),
-                                      method(:onRouteReceived));
+                                      method(:onRouteReceived),
+                                      method(:onRerouteKey));
     }
 
     function getInitialView() as [Views] or [Views, InputDelegates] {
         _timer = new Timer.Timer();
-        (_timer as Timer.Timer).start(method(:injectChunks),
+        (_timer as Timer.Timer).start(method(:runStep),
                                       3000, false);
-        if (InjectedChunks.first().size() == 0) {
-            // Off-route excursion (issue #109), synthetic route
-            // only: the Android chunk route's geometry is not
-            // known here. The driver waits for the "Off route"
-            // and "Back on route" console markers.
-            _timerOffRoute = new Timer.Timer();
-            (_timerOffRoute as Timer.Timer).start(
-                method(:injectOffRoute), 9000, false);
-            _timerBackOnRoute = new Timer.Timer();
-            (_timerBackOnRoute as Timer.Timer).start(
-                method(:injectBackOnRoute), 35000, false);
-        }
-        if (InjectedChunks.second().size() > 0) {
-            // Consecutive re-share: the second Android transfer
-            // replaces the first route while recording continues.
-            _timer2 = new Timer.Timer();
-            (_timer2 as Timer.Timer).start(
-                method(:injectSecondChunks), 18000, false);
-        }
         return [_view, new RouteDelegate(_view)];
+    }
+
+    // Step chain, one timer: chunk injection at 3 s, then
+    // for the synthetic route the off-route excursion at
+    // 9 s, the recorded reroute response at 16 s and the
+    // second excursion/return at 28 s (issues #109, #12);
+    // for Android chunk files, the optional second transfer
+    // at 18 s. The driver waits for the console markers and
+    // screenshots each state.
+    function runStep() as Void {
+        var synthetic = InjectedChunks.first().size() == 0;
+        if (_step == 0) {
+            injectChunks();
+            _step = 1;
+            if (synthetic) {
+                scheduleStep(6000);
+            } else if (InjectedChunks.second().size() > 0) {
+                scheduleStep(15000);
+            }
+        } else if (_step == 1 && synthetic) {
+            injectOffRoute();
+            _step = 2;
+            scheduleStep(7000);
+        } else if (_step == 2 && synthetic) {
+            injectRerouteResponse();
+            _step = 3;
+            scheduleStep(12000);
+        } else if (_step == 3 && synthetic) {
+            injectBackOnRoute();
+            _step = 4;
+        } else if (_step == 1) {
+            injectSecondChunks();
+            _step = 4;
+        }
+    }
+
+    private function scheduleStep(delayMs as Number) as Void {
+        (_timer as Timer.Timer).start(method(:runStep),
+                                      delayMs, false);
     }
 
     function onAck(ack as Array<Number>) as Void {
         System.println("SIMUI ack " + ack);
+    }
+
+    function onRerouteKey(key as String) as Void {
+        _view.setRerouteApiKey(key);
+        System.println("SIMUI reroute key "
+                       + (key.length() == 0
+                           ? "cleared" : "received"));
     }
 
     function onRouteReceived(data as RouteData) as Void {
@@ -91,6 +124,10 @@ class SimulatorUiTestApp extends Application.AppBase {
             return;
         }
         var stream = syntheticStream();
+        // Dummy reroute key bound to the synthetic transfer
+        // (issue #119), ahead of the chunks like the Android
+        // companion sends it. Never a real key.
+        _receiver.handleArrayMessage(rerouteKeyMessage());
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 0));
@@ -108,11 +145,52 @@ class SimulatorUiTestApp extends Application.AppBase {
         System.println("SIMUI off-route injected");
     }
 
-    // Back on the first synthetic segment (midpoint of
-    // (0, 0) -> (70, 380)), which clears the banner.
+    // Recorded-shape Routes response for the excursion
+    // position (0, -100) to the synthetic goal (1610, 380),
+    // through (0, 100) and (800, 200): applying it replaces
+    // the route and clears the banner (issue #12). Built
+    // with put() like the unit-test fixture; nested
+    // dictionary literals upset the monkeyc type checker.
+    function injectRerouteResponse() as Void {
+        var polyline = {} as Dictionary;
+        polyline.put("encodedPolyline",
+                     "c}gyEgiutYgJ?sDkv@aI_w@");
+        var route = {} as Dictionary;
+        route.put("distanceMeters", 1836);
+        route.put("duration", "1300s");
+        route.put("polyline", polyline);
+        var body = {} as Dictionary;
+        body.put("routes", [route]);
+        var applied = _view.applyRerouteResponse(
+            200, body, System.getTimer());
+        System.println("SIMUI reroute response applied="
+                       + applied);
+    }
+
+    // Second excursion from the rerouted route, then back
+    // onto it: proves the banner clears on return after a
+    // reroute (issues #109, #12). Positions are in the
+    // rerouted route's coordinates (origin at the excursion
+    // point); synthetic timestamps clear the reroute
+    // cooldown from the first attempt.
     function injectBackOnRoute() as Void {
-        _view.onGpsMeters(35.0, 190.0, System.getTimer() + 12000);
+        var nowMs = System.getTimer();
+        _view.onGpsMeters(-100.0, 0.0, nowMs + 75000);
+        _view.onGpsMeters(-100.0, 0.0, nowMs + 86000);
+        _view.onGpsMeters(0.0, 100.0, nowMs + 87000);
         System.println("SIMUI back-on-route injected");
+    }
+
+    // Dummy key message for the synthetic transfer id used
+    // by chunkOf below (43043).
+    private function rerouteKeyMessage() as Array<Number> {
+        var message = [4, 1, 43043] as Array<Number>;
+        var chars = "DUMMY-REROUTE-KEY-0123456789"
+            .toCharArray();
+        for (var i = 0; i < chars.size(); i += 1) {
+            message.add(chars[i].toNumber());
+        }
+        return message;
     }
 
     function injectSecondChunks() as Void {

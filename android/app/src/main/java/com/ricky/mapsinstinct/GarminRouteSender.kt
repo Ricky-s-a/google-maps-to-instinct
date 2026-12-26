@@ -130,6 +130,12 @@ internal class RouteSenderDependencies(
     /** Monotonic milliseconds (SystemClock.elapsedRealtime). */
     val clock: () -> Long,
     val transferIdProvider: () -> Int,
+    /**
+     * Dedicated auto-reroute API key provisioned to the watch
+     * with each route (issues #12, #119). Empty disables
+     * rerouting. Never logged.
+     */
+    val rerouteApiKey: String = "",
 )
 
 /**
@@ -165,6 +171,7 @@ class ConnectIqGarminRouteSender internal constructor(
     private val scheduler = dependencies.scheduler
     private val clock = dependencies.clock
     private val transferIdProvider = dependencies.transferIdProvider
+    private val rerouteApiKey = dependencies.rerouteApiKey
     private val lock = Any()
 
     private var active: Transfer? = null
@@ -194,6 +201,10 @@ class ConnectIqGarminRouteSender internal constructor(
         var device: ConnectIqDeviceHandle? = null
         var app: ConnectIqAppHandle? = null
         val sequencer = TransferSequencer(encoded.transferId, encoded.chunks.size)
+        // Set when the reroute key message was handed to the
+        // gateway for this transfer (issue #12); only drives
+        // the final status text.
+        var rerouteKeySent: Boolean = false
         var timeout: TransferScheduler.Cancellable? = null
 
         // Pipelined sends (issue #47) need one timer per scheduled
@@ -538,6 +549,7 @@ class ConnectIqGarminRouteSender internal constructor(
                 if (proceeded || !isActiveLocked(transfer)) return
                 proceeded = true
                 cancelTimeoutLocked(transfer)
+                sendRerouteKeyLocked(transfer)
                 executeActionLocked(transfer, transfer.sequencer.start())
             }
         }
@@ -619,6 +631,50 @@ class ConnectIqGarminRouteSender internal constructor(
         }
     }
 
+    /**
+     * Provisions the dedicated auto-reroute key to the watch
+     * (issues #12, #119), queued in the mailbox ahead of the
+     * route chunks and bound to this transfer id. Fire and
+     * forget: if the message is lost or rejected, the route
+     * still arrives and only rerouting stays disabled, so a
+     * failure here must never fail the transfer. Route
+     * transfers only; a surrounding map has no rerouting and
+     * clears any held key on the watch by completing without
+     * one. The key itself is never logged.
+     */
+    private fun sendRerouteKeyLocked(transfer: Transfer) {
+        if (transfer.surroundingMap) return
+        val message = RerouteKeyMessage.encode(
+            transfer.encoded.transferId, rerouteApiKey,
+        ) ?: return
+        val gateway = transfer.gateway ?: return
+        val device = transfer.device ?: return
+        val app = transfer.app ?: return
+        try {
+            gateway.sendMessage(
+                device,
+                app,
+                message,
+                object : ConnectIqGateway.SendMessageListener {
+                    override fun onMessageStatus(
+                        status: ConnectIqMessageStatus,
+                    ) {
+                        // Delivery is a bonus, like chunk
+                        // acknowledgements (issue #24): the
+                        // watch applies the key when the bound
+                        // transfer completes, whenever the
+                        // message arrives.
+                    }
+                },
+            )
+            transfer.rerouteKeySent = true
+        } catch (e: ConnectIqInvalidStateException) {
+            // Rerouting stays disabled for this route.
+        } catch (e: ConnectIqServiceUnavailableException) {
+            // Rerouting stays disabled for this route.
+        }
+    }
+
     private fun successMessage(transfer: Transfer, watchConfirmed: Boolean): String {
         val encoded = transfer.encoded
         val underlay = underlayStatus(
@@ -638,10 +694,15 @@ class ConnectIqGarminRouteSender internal constructor(
                 "no route, no recording ($confirmation). " +
                 "Map data (c) OpenStreetMap contributors."
         }
+        val reroute = if (transfer.rerouteKeySent) {
+            "auto-reroute ready"
+        } else {
+            "auto-reroute off (no reroute key)"
+        }
         return "Route sent to watch: ${encoded.routePointCount} points, " +
             "${(transfer.routeDistanceMeters / 1000).format(1)} km, " +
-            "$underlay, ${recordingStatus(encoded.activityType)} " +
-            "($confirmation)."
+            "$underlay, ${recordingStatus(encoded.activityType)}, " +
+            "$reroute ($confirmation)."
     }
 
     private fun sendChunkLocked(transfer: Transfer, index: Int) {
@@ -912,6 +973,7 @@ class ConnectIqGarminRouteSender internal constructor(
                     ((System.currentTimeMillis() and 0x7fff_ffffL).toInt())
                         .coerceAtLeast(1)
                 },
+                rerouteApiKey = BuildConfig.GOOGLE_REROUTE_API_KEY,
             )
         }
     }
