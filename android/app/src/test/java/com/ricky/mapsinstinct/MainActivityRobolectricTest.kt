@@ -535,7 +535,26 @@ class MainActivityRobolectricTest {
             scenario.onActivity { activity ->
                 val status = waitForStatus(activity, "Synthetic Trail")
                 assertTrue(status, status.contains("3 points"))
-                assertTrue(status, status.contains("Choose the activity"))
+                // Send-mode choice first (#114): go to start or
+                // GPX only; nothing sent before choosing.
+                assertTrue(status, status.contains("Choose how to send"))
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                assertTrue(modeDialog!!.isShowing)
+                val modeTexts = dialogTexts(modeDialog).joinToString("\n")
+                assertTrue(modeTexts, modeTexts.contains("Go to start"))
+                assertTrue(modeTexts, modeTexts.contains("Send GPX route only"))
+                val modeList = modeDialog.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(1) ?: modeList,
+                    1,
+                    modeList.getItemIdAtPosition(1),
+                )
+                idle()
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("Choose the activity"),
+                )
                 val dialog = latestDialog()
                 assertNotNull(dialog)
                 assertTrue(dialog!!.isShowing)
@@ -557,6 +576,61 @@ class MainActivityRobolectricTest {
                 val status = waitForStatus(activity, "not GPX")
                 assertTrue(status, status.contains("Nothing was sent"))
                 assertTrue(latestDialog()?.isShowing != true)
+            }
+        }
+    }
+
+
+    @Test
+    fun gpxGoToStartWithMockOriginSendsCombinedRoute() {
+        // Synthetic GPX far from the injected origin; recorded
+        // Routes/Overpass responses drive the approach leg
+        // through the real activity (#114). Extra keys are
+        // literals: they exist only in the debug source set.
+        val gpx = """
+            <gpx version="1.1"><trk><name>Synthetic Trail</name><trkseg>
+              <trkpt lat="38.5200" lon="-120.1850"/>
+              <trkpt lat="38.5250" lon="-120.1800"/>
+              <trkpt lat="38.5300" lon="-120.1750"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        val intent = gpxIntent(gpx).apply {
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 38.498)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", -120.202)
+            putExtra(
+                "com.ricky.mapsinstinct.mock.ROUTES_JSON",
+                "{\"routes\": [{\"distanceMeters\": 2600," +
+                    "\"duration\": \"1800s\"," +
+                    "\"polyline\": {\"encodedPolyline\": " +
+                    "\"_p~iF~ps|Ug^g^wj@g^_q@g^\"}}]}",
+            )
+            putExtra(
+                "com.ricky.mapsinstinct.mock.OVERPASS_JSON",
+                "{\"version\":0.6,\"elements\":[]}",
+            )
+        }
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            scenario.onActivity { activity ->
+                waitForStatus(activity, "Choose how to send")
+                val modeDialog = latestDialog()
+                assertNotNull(modeDialog)
+                val modeList = modeDialog!!.listView
+                modeList.performItemClick(
+                    modeList.getChildAt(0) ?: modeList,
+                    0,
+                    modeList.getItemIdAtPosition(0),
+                )
+                idle()
+                val status = statusText(activity)
+                assertTrue(status, status.contains("Go to start, then"))
+                assertTrue(status, status.contains("Choose the activity"))
+                val picker = latestDialog()
+                assertNotNull(picker)
+                clickDialogButton(picker!!, "Send route")
+                val sent = waitForStatus(activity, "mock file")
+                assertTrue(sent, sent.contains("Go to start: 2.6 km"))
+                assertTrue(sent, sent.contains("Synthetic Trail"))
             }
         }
     }
