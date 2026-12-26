@@ -1,6 +1,7 @@
 import Toybox.Application;
 import Toybox.Lang;
 import Toybox.System;
+import Toybox.Time;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
@@ -17,7 +18,10 @@ import Toybox.WatchUi;
 //
 // A few seconds after launch it feeds a synthetic route as protocol
 // version 2 chunks (240 payload ints per chunk, activity code 1 =
-// walk, so recording starts) in the awkward order chunk 1,
+// walk, so recording starts) preceded by a sent-time message
+// stamped now (issue #64: without one the route counts as
+// unknown-age and recording would wait for a manual start),
+// in the awkward order chunk 1,
 // duplicate chunk 1, then the delayed chunk 0 -- the chunk-0-lost
 // recovery case of issue #61 -- through
 // RouteReceiver.handleMessage, exactly what
@@ -46,6 +50,8 @@ class SimulatorUiTestApp extends Application.AppBase {
         _receiver = new RouteReceiver(method(:onAck),
                                       method(:onRouteReceived),
                                       method(:onRerouteKey));
+        _receiver.setSentAtMethod(
+            _view.method(:onSentAtReceived));
     }
 
     function getInitialView() as [Views] or [Views, InputDelegates] {
@@ -105,6 +111,14 @@ class SimulatorUiTestApp extends Application.AppBase {
                            ? "cleared" : "received"));
     }
 
+    // Sent-time message (issue #64) stamped at injection
+    // time, simulating a fresh share at replay time for both
+    // the synthetic route and Android chunk files.
+    private function sentAtMessage(transferId as Number)
+            as Array<Number> {
+        return [5, 1, transferId, Time.now().value()];
+    }
+
     function onRouteReceived(data as RouteData) as Void {
         _view.setRouteData(data);
         System.println("SIMUI injected route points="
@@ -117,6 +131,8 @@ class SimulatorUiTestApp extends Application.AppBase {
         if (generated.size() > 0) {
             // Android-generated chunks (issue #100), fed in send
             // order through the real receiver path.
+            _receiver.handleMessage(
+                sentAtMessage(generated[0][1]));
             for (var i = 0; i < generated.size(); i += 1) {
                 _receiver.handleMessage(generated[i]);
             }
@@ -128,6 +144,7 @@ class SimulatorUiTestApp extends Application.AppBase {
         // (issue #119), ahead of the chunks like the Android
         // companion sends it. Never a real key.
         _receiver.handleArrayMessage(rerouteKeyMessage());
+        _receiver.handleMessage(sentAtMessage(43043));
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 0));
@@ -195,6 +212,10 @@ class SimulatorUiTestApp extends Application.AppBase {
 
     function injectSecondChunks() as Void {
         var generated = InjectedChunks.second();
+        if (generated.size() > 0) {
+            _receiver.handleMessage(
+                sentAtMessage(generated[0][1]));
+        }
         for (var i = 0; i < generated.size(); i += 1) {
             _receiver.handleMessage(generated[i]);
         }

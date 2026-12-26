@@ -62,10 +62,18 @@ map), including a reversed or rerouted form, is stored in
 Application Storage (`source/RouteStore.mc`, chunked across
 keys under the 8 KB per-value limit, two alternating slots
 with a checksum) and restored on the next launch. Restoring
-never auto-starts a recording. A route older than 30 minutes
-from its receive time shows an OLD ROUTE banner; its activity
-type, when it has one, can still be started deliberately from
-the route menu (Menu, then Start). A recording that was
+never auto-starts a recording. Freshness (issue #64): the
+phone sends its share time bound to the transfer
+(type 5) ahead of the chunks. A route
+whose sent time is within 30 minutes (5 minutes of future
+clock skew allowed) auto-starts recording as before; an
+older route -- queued in the mailbox while the app was
+closed, or restored later -- and a route with no sent time
+(old phone app, lost message) show an OLD ROUTE banner and
+never auto-start. Their activity type, when they have one,
+can still be started deliberately from the route menu
+(Menu, then Start). A sent time arriving after the route
+re-judges it the same way. A recording that was
 active when the app exited is adopted again from its
 persisted snapshot (a finish confirmation open at exit comes
 back as paused), so it can be resumed or saved/discarded
