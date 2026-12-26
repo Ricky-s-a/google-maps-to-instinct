@@ -18,11 +18,22 @@ enum class ActivityType(val code: Int, val label: String) {
     HIKE(4, "Hike"),
     MOUNTAINEERING(5, "Mountaineering"),
     CYCLING(6, "Cycling"),
+    MOTORBIKE(7, "Motorbike"),
     ;
 
-    /** Google Routes API travel mode for this activity (issue #54). */
+    /**
+     * Google Routes API travel mode for this activity (issues #54,
+     * #105). Motorbike uses DRIVE: the Routes API TWO_WHEELER mode
+     * is not offered in Japan (Google's two-wheeled coverage list),
+     * so DRIVE is the mode that reliably routes a motorbike here.
+     * No highway/toll avoidance is set by default.
+     */
     val routesTravelMode: String
-        get() = if (this == CYCLING) "BICYCLE" else "WALK"
+        get() = when (this) {
+            CYCLING -> "BICYCLE"
+            MOTORBIKE -> "DRIVE"
+            else -> "WALK"
+        }
 
     companion object {
         /** Pre-selected in the share-time picker (issue #23). */
@@ -30,7 +41,7 @@ enum class ActivityType(val code: Int, val label: String) {
 
         /** Picker order: recording types first, [NONE] last. */
         val PICKER_ORDER: List<ActivityType> = listOf(
-            WALK, RUN, TRAIL_RUN, HIKE, MOUNTAINEERING, CYCLING, NONE,
+            WALK, RUN, TRAIL_RUN, HIKE, MOUNTAINEERING, CYCLING, MOTORBIKE, NONE,
         )
 
         /** Unknown codes fall back to [NONE]: never record unasked. */

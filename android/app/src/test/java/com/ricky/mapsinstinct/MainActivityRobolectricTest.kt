@@ -10,6 +10,8 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ListView
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -212,7 +214,15 @@ class MainActivityRobolectricTest {
                 assertTrue(dialog!!.isShowing)
                 val texts = dialogTexts(dialog)
                 assertTrue(texts.toString(), texts.any { it == "Walk" })
-                assertTrue(texts.toString(), texts.any { it == "No recording" })
+                // The picker list scrolls with 8 entries (Motorbike
+                // added in #105), so the last rows may not be
+                // rendered; assert on the adapter contents instead.
+                val list = dialog.listView
+                val labels = (0 until list.adapter.count).map {
+                    list.adapter.getItem(it).toString()
+                }
+                assertTrue(labels.toString(), labels.contains("Motorbike"))
+                assertTrue(labels.toString(), labels.contains("No recording"))
                 clickDialogButton(dialog, "Cancel")
                 assertFalse(dialog.isShowing)
                 assertTrue(
@@ -356,6 +366,104 @@ class MainActivityRobolectricTest {
                 assertTrue(outFile.absolutePath, outFile.length() > 1_000)
                 assertEquals(width, bitmap.width)
                 assertEquals(height, bitmap.height)
+            }
+        }
+    }
+
+    @Test
+    fun placeSearchConfirmsCandidateBeforePicker() {
+        // Recorded Places fixture via the debug mock seam (#100,
+        // #105): synthetic names, no real key or account.
+        val placesJson = """
+            {"places": [
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "1 Example Town, Tokyo",
+               "location": {"latitude": 35.714167,
+                            "longitude": 139.777222}},
+              {"displayName": {"text": "Example Station"},
+               "formattedAddress": "9 Other Town, Osaka",
+               "location": {"latitude": 34.702485,
+                            "longitude": 135.495951}}
+            ]}
+        """.trimIndent()
+        val intent = Intent(
+            ApplicationProvider.getApplicationContext(),
+            MainActivity::class.java,
+        ).apply {
+            putExtra("com.ricky.mapsinstinct.mock.ENABLED", true)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LAT", 35.681236)
+            putExtra("com.ricky.mapsinstinct.mock.ORIGIN_LON", 139.767125)
+            putExtra("com.ricky.mapsinstinct.mock.PLACES_JSON", placesJson)
+        }
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            scenario.onActivity { activity ->
+                fun <T : View> findView(
+                    root: View,
+                    type: Class<T>,
+                    match: (T) -> Boolean,
+                ): T? {
+                    if (type.isInstance(root) && match(type.cast(root))) {
+                        return type.cast(root)
+                    }
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            findView(root.getChildAt(i), type, match)
+                                ?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                val decor = activity.window.decorView
+                val input = findView(decor, EditText::class.java) { true }
+                assertNotNull("search input not found", input)
+                input!!.setText("Example Station")
+                val search = findView(decor, Button::class.java) {
+                    it.text?.toString() == "Search"
+                }
+                assertNotNull("search button not found", search)
+                search!!.performClick()
+                // Search runs on a background thread; wait for the
+                // candidate dialog to appear on the main looper.
+                var dialog = latestDialog()
+                var waitedMs = 0
+                while ((dialog == null || !dialog.isShowing) &&
+                    waitedMs < 5_000
+                ) {
+                    Thread.sleep(50)
+                    idle()
+                    waitedMs += 50
+                    dialog = latestDialog()
+                }
+                assertNotNull("candidate dialog not shown", dialog)
+                val candidateTexts = dialogTexts(dialog!!).joinToString("\n")
+                assertTrue(candidateTexts, candidateTexts.contains("Example Town"))
+                assertTrue(candidateTexts, candidateTexts.contains("Other Town"))
+                // Picking a candidate only opens the confirmation;
+                // nothing is routed or sent yet.
+                val list = findView(
+                    dialog.window!!.decorView, ListView::class.java,
+                ) { true }
+                assertNotNull("candidate list not found", list)
+                list!!.performItemClick(
+                    list.getChildAt(0) ?: list, 0, list.getItemIdAtPosition(0),
+                )
+                idle()
+                val confirm = latestDialog()
+                assertNotNull("confirmation dialog not shown", confirm)
+                val confirmTexts = dialogTexts(confirm!!).joinToString("\n")
+                assertTrue(confirmTexts, confirmTexts.contains("Example Station"))
+                assertTrue(confirmTexts, confirmTexts.contains("Example Town"))
+                clickDialogButton(confirm, "Use this place")
+                val picker = latestDialog()
+                assertNotNull("activity picker not shown", picker)
+                val pickerTexts = dialogTexts(picker!!).joinToString("\n")
+                assertTrue(pickerTexts, pickerTexts.contains("Motorbike"))
+                assertTrue(pickerTexts, pickerTexts.contains("Cycling"))
+                clickDialogButton(picker, "Cancel")
+                assertTrue(
+                    statusText(activity),
+                    statusText(activity).contains("nothing was sent"),
+                )
             }
         }
     }

@@ -31,5 +31,7 @@ internal data class MockInjection(
     val routesResponseJson: String? = null,
     /** Recorded Overpass response body, parsed by the real parser. */
     val overpassResponseJson: String? = null,
+    /** Recorded Places search response body, parsed by the real parser. */
+    val placesResponseJson: String? = null,
     val transport: MockTransport = MockTransport.FILE,
 )
