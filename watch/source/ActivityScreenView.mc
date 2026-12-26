@@ -23,7 +23,7 @@ import Toybox.WatchUi;
 // recording menu, Back finish / exit confirmation.
 //
 // Pages: 1 DISTANCE / TIMER / PACE (SPEED for cycling),
-// 2 HEART RATE / ASCENT / CALORIES, 3 REMAINING / ETA /
+// 2 ASCENT / HEART RATE / CALORIES, 3 REMAINING / ETA /
 // NEXT TURN (navigation, issue #108), 4 TIME OF DAY (clock
 // face with the date and elapsed timer below, GPS status in
 // the subwindow instead of heart rate, issue #133). Page 4
@@ -305,29 +305,29 @@ class ActivityScreenView extends WatchUi.View {
                 drawField(dc, 54, 26, "DISTANCE",
                           formatDistanceField(distance),
                           Graphics.FONT_MEDIUM);
-                drawDivider(dc, width, 70);
-                drawTimerField(dc, width / 2, 74,
+                drawDivider(dc, width, 66);
+                drawTimerField(dc, width / 2, 70,
                                _routeView.recorderElapsedMs());
-                drawDivider(dc, width, 128);
+                drawDivider(dc, width, 120);
                 if (usesPace(_routeView.recorderCode())) {
-                    drawField(dc, width / 2, 132, "PACE",
+                    drawField(dc, width / 2, 124, "PACE",
                               formatPace(currentSpeed),
                               Graphics.FONT_MEDIUM);
                 } else {
-                    drawField(dc, width / 2, 132, "SPEED KM/H",
+                    drawField(dc, width / 2, 124, "SPEED KM/H",
                               formatSpeedKmh(currentSpeed),
                               Graphics.FONT_MEDIUM);
                 }
             } else if (_page == 1) {
-                drawField(dc, 54, 26, "HEART RATE",
-                          formatWhole(heartRate),
-                          Graphics.FONT_NUMBER_MEDIUM);
-                drawDivider(dc, width, 70);
-                drawField(dc, width / 2, 74, "ASCENT",
+                drawField(dc, 54, 26, "ASCENT",
                           formatMeters(totalAscent),
                           Graphics.FONT_MEDIUM);
-                drawDivider(dc, width, 128);
-                drawField(dc, width / 2, 132, "CALORIES",
+                drawDivider(dc, width, 66);
+                drawField(dc, width / 2, 70, "HEART RATE",
+                          formatWhole(heartRate),
+                          Graphics.FONT_NUMBER_MEDIUM);
+                drawDivider(dc, width, 120);
+                drawField(dc, width / 2, 124, "CALORIES",
                           formatWhole(calories),
                           Graphics.FONT_MEDIUM);
             } else {
@@ -340,12 +340,12 @@ class ActivityScreenView extends WatchUi.View {
                           formatDistanceField(
                               _routeView.remainingMeters()),
                           Graphics.FONT_MEDIUM);
-                drawDivider(dc, width, 70);
-                drawField(dc, width / 2, 74, "ETA",
+                drawDivider(dc, width, 66);
+                drawField(dc, width / 2, 70, "ETA",
                           _routeView.etaText(),
                           Graphics.FONT_MEDIUM);
-                drawDivider(dc, width, 128);
-                drawField(dc, width / 2, 132, "NEXT TURN",
+                drawDivider(dc, width, 120);
+                drawField(dc, width / 2, 124, "NEXT TURN",
                           formatNextTurn(
                               _routeView.nextTurnMeters(),
                               _routeView.nextTurnDirection()),
@@ -368,20 +368,21 @@ class ActivityScreenView extends WatchUi.View {
         var today = Gregorian.info(Time.now(),
                                    Time.FORMAT_SHORT);
         drawSubwindowGps(dc);
-        dc.drawText(64, 28, Graphics.FONT_XTINY, "TIME OF DAY",
-                    Graphics.TEXT_JUSTIFY_CENTER);
         drawSubscriptValue(
-            dc, 80, 48,
+            dc, 80, 42,
             formatClockMain(clock.hour, clock.min, is24Hour),
             ":" + twoDigits(clock.sec),
             formatClockSuffix(clock.hour, is24Hour));
-        drawDivider(dc, width, 100);
-        drawField(dc, width / 2, 104, "DATE",
+        dc.drawText(width / 2, 78, Graphics.FONT_XTINY,
+                    "TIME OF DAY",
+                    Graphics.TEXT_JUSTIFY_CENTER);
+        drawDivider(dc, width, 96);
+        drawField(dc, width / 2, 100, "DATE",
                   formatDate(today.day_of_week as Number,
                              today.day as Number,
                              today.month as Number),
                   Graphics.FONT_MEDIUM);
-        dc.drawText(width / 2, 150, Graphics.FONT_TINY,
+        dc.drawText(width / 2, 146, Graphics.FONT_TINY,
                     "TIMER " + formatTimer(
                         _routeView.recorderElapsedMs()),
                     Graphics.TEXT_JUSTIFY_CENTER);
@@ -394,10 +395,10 @@ class ActivityScreenView extends WatchUi.View {
                                paused as Boolean) as Void {
         if (paused) {
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-            dc.fillRectangle(26, 6, 84, 26);
+            dc.fillRectangle(26, 4, 84, 21);
             dc.setColor(Graphics.COLOR_WHITE,
                         Graphics.COLOR_TRANSPARENT);
-            dc.drawText(68, 8, Graphics.FONT_TINY, "PAUSED",
+            dc.drawText(68, 5, Graphics.FONT_TINY, "PAUSED",
                         Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(Graphics.COLOR_BLACK,
                         Graphics.COLOR_TRANSPARENT);
@@ -441,20 +442,20 @@ class ActivityScreenView extends WatchUi.View {
         var accuracy = (gpsInfo == null
             ? 0 : gpsInfo.accuracy) as Number;
         dc.drawCircle(centerX, centerY, box.width / 2);
-        dc.drawText(centerX, centerY - 24, Graphics.FONT_XTINY,
+        dc.drawText(centerX, centerY - 27, Graphics.FONT_XTINY,
                     "GPS", Graphics.TEXT_JUSTIFY_CENTER);
         var bars = gpsBars(accuracy);
         for (var i = 0; i < 4; i += 1) {
-            var barHeight = 4 + i * 3;
+            var barHeight = 3 + i * 2;
             var barX = centerX - 11 + i * 6;
-            var barY = centerY + 8 - barHeight;
+            var barY = centerY - 2 - barHeight;
             if (i < bars) {
                 dc.fillRectangle(barX, barY, 4, barHeight);
             } else {
                 dc.drawRectangle(barX, barY, 4, barHeight);
             }
         }
-        dc.drawText(centerX, centerY + 10, Graphics.FONT_XTINY,
+        dc.drawText(centerX, centerY + 2, Graphics.FONT_XTINY,
                     gpsStatusText(accuracy),
                     Graphics.TEXT_JUSTIFY_CENTER);
     }
@@ -520,7 +521,7 @@ class ActivityScreenView extends WatchUi.View {
             subscriptText as String, suffixText as String)
             as Void {
         var mainFont = Graphics.FONT_NUMBER_MEDIUM;
-        var subscriptFont = Graphics.FONT_NUMBER_MILD;
+        var subscriptFont = Graphics.FONT_TINY;
         var mainWidth = dc.getTextWidthInPixels(mainText,
                                                 mainFont);
         var subscriptWidth = dc.getTextWidthInPixels(
