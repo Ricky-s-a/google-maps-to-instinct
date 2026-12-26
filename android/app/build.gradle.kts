@@ -37,9 +37,13 @@ android {
         versionName = "0.1.0"
         buildConfigField("String", "GOOGLE_ROUTES_API_KEY", "\"$googleRoutesApiKey\"")
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { buildConfig = true }
+    // Robolectric needs the merged Android resources on the unit
+    // test classpath to inflate the activity and dialogs (#43).
+    testOptions { unitTests { isIncludeAndroidResources = true } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
@@ -51,6 +55,17 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // Real org.json for unit tests; the android.jar stub throws "Stub!".
     testImplementation("org.json:json:20240303")
+    // Robolectric 4.14.1 is the release line built against AGP
+    // 8.7.x with API 35 support; it runs the share-intent UI path
+    // on the JVM in every CI run (#43).
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    // Instrumented tests on the CI / PC emulator (#43). Versions
+    // are the AndroidX Test 1.6/3.6 line matching AGP 8.7.3.
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }
 
 // Re-generate BuildConfig when the (gitignored) secrets file appears or

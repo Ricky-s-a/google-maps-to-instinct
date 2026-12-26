@@ -2,6 +2,8 @@
 
 PCが単一障害点にならないよう、環境をゼロから再構築できる形にしておく。
 構成の全体像は [architecture.md](architecture.md)。
+Androidエミュレータ／シミュレータテストは
+[android-simulator-tests.md](android-simulator-tests.md)。
 
 ## 役割分担
 
