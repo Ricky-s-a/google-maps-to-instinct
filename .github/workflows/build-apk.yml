@@ -42,12 +42,14 @@ jobs:
       - name: Write secrets.properties from GitHub Secret
         env:
           GOOGLE_ROUTES_API_KEY: ${{ secrets.GOOGLE_ROUTES_API_KEY }}
+          GOOGLE_REROUTE_API_KEY: ${{ secrets.GOOGLE_REROUTE_API_KEY }}
         run: |
           if [ -z "$GOOGLE_ROUTES_API_KEY" ]; then
             echo "GOOGLE_ROUTES_API_KEY secret is not set" >&2
             exit 1
           fi
           printf 'GOOGLE_ROUTES_API_KEY=%s\n' "$GOOGLE_ROUTES_API_KEY" > secrets.properties
+          if [ -n "$GOOGLE_REROUTE_API_KEY" ]; then printf 'GOOGLE_REROUTE_API_KEY=%s\n' "$GOOGLE_REROUTE_API_KEY" >> secrets.properties; fi
           chmod 600 secrets.properties
 
       - name: Test and build debug APK

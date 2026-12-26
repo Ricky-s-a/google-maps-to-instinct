@@ -1,4 +1,5 @@
 import Toybox.Attention;
+import Toybox.Communications;
 import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.Math;
@@ -73,6 +74,28 @@ class RouteView extends WatchUi.View {
     // fix on every redraw, so both paths behave identically.
     private var _offRoute as OffRouteDetector = new OffRouteDetector();
     private var _lastGpsMeters as Array<Float>?;
+    // Automatic rerouting (issue #12): attempt policy, the
+    // dedicated Routes key provisioned by the phone for the
+    // current route (memory only, issue #119; null disables
+    // rerouting), and the destination in microdegrees, kept
+    // explicitly across reroutes so repeated reroutes aim at
+    // the original goal instead of a snapped polyline end
+    // that drifts a little each time. The pending-request
+    // fields remember the request-time position (new origin
+    // and underlay shift) for when the response arrives.
+    private var _reroutePolicy as ReroutePolicy = new ReroutePolicy();
+    private var _rerouteApiKey as String?;
+    private var _destinationLatMicro as Number?;
+    private var _destinationLonMicro as Number?;
+    private var _rerouteOriginLatMicro as Number = 0;
+    private var _rerouteOriginLonMicro as Number = 0;
+    private var _rerouteShiftXMeters as Number = 0;
+    private var _rerouteShiftYMeters as Number = 0;
+    // Test seam: unit tests and the simulator injection app
+    // disable the real network call and feed a recorded
+    // response through applyRerouteResponse instead. Always
+    // enabled in production.
+    private var _rerouteTransportEnabled as Boolean = true;
     private var _menuOpen as Boolean = false;
     // True while the held route is reversed (issue #115);
     // reset when a new route arrives.
@@ -153,6 +176,23 @@ class RouteView extends WatchUi.View {
         _offRoute.reset();
         _lastGpsMeters = null;
         _reversed = false;
+        // A reroute still in flight belongs to the old route;
+        // resetting the policy makes its late response a no-op.
+        // The key is not touched here: the receiver applies or
+        // clears it right after this call (issue #119).
+        _reroutePolicy.reset();
+        if (data.hasRoute()) {
+            var goal = Rerouter.latLonMicroFromMeters(
+                data.originLatMicrodegrees,
+                data.originLonMicrodegrees,
+                data.routeX(data.routePointCount - 1).toFloat(),
+                data.routeY(data.routePointCount - 1).toFloat());
+            _destinationLatMicro = goal[0];
+            _destinationLonMicro = goal[1];
+        } else {
+            _destinationLatMicro = null;
+            _destinationLonMicro = null;
+        }
         if (data.hasRoute()) {
             System.println("Route received: " + data.routePointCount
                            + " points, " + data.distanceMeters + " m, "
@@ -352,9 +392,14 @@ class RouteView extends WatchUi.View {
         }
         var goalX = _data.routeX(_data.routePointCount - 1);
         var goalY = _data.routeY(_data.routePointCount - 1);
+        // The destination after reversing is the old start,
+        // which is the old origin itself.
+        _destinationLatMicro = _data.originLatMicrodegrees;
+        _destinationLonMicro = _data.originLonMicrodegrees;
         _data = _data.reversed();
         _turnDetector = new TurnDetector(_data);
         _offRoute.reset();
+        _reroutePolicy.reset();
         if (_lastGpsMeters != null) {
             var gps = _lastGpsMeters as Array<Float>;
             _lastGpsMeters = [gps[0] - goalX, gps[1] - goalY];
@@ -626,14 +671,231 @@ class RouteView extends WatchUi.View {
         var transition = _offRoute.update(distance, nowMs);
         if (transition == 1) {
             vibrateOffRoute();
+            maybeStartReroute(xMeters, yMeters, nowMs);
         } else if (transition == -1) {
             System.println("Back on route");
+            _reroutePolicy.onBackOnRoute();
+        } else if (_offRoute.isOffRoute()) {
+            // Still out: a retry may be due after cooldown /
+            // backoff once the position has moved (issue #12).
+            maybeStartReroute(xMeters, yMeters, nowMs);
         }
         WatchUi.requestUpdate();
     }
 
     function isOffRoute() as Boolean {
         return _offRoute.isOffRoute();
+    }
+
+    // Provisions or clears the dedicated auto-reroute API key
+    // (issue #119). Memory only: never stored, never logged.
+    // An empty key clears.
+    function setRerouteApiKey(key as String) as Void {
+        if (key.length() == 0) {
+            _rerouteApiKey = null;
+            System.println("Reroute key cleared");
+        } else {
+            _rerouteApiKey = key;
+            System.println("Reroute key received");
+        }
+    }
+
+    function hasRerouteKey() as Boolean {
+        return _rerouteApiKey != null;
+    }
+
+    function isRerouting() as Boolean {
+        return _reroutePolicy.isInFlight();
+    }
+
+    function rerouteAttempts() as Number {
+        return _reroutePolicy.attempts();
+    }
+
+    // Test seam (unit tests / simulator injection): when
+    // disabled, a reroute attempt is recorded but no network
+    // request is made; the test feeds a recorded response
+    // through applyRerouteResponse.
+    function setRerouteTransportEnabled(enabled as Boolean)
+            as Void {
+        _rerouteTransportEnabled = enabled;
+    }
+
+    // Starts a reroute request when off route, a key is
+    // provisioned and the policy allows an attempt (cooldown,
+    // backoff, movement, per-excursion cap; issue #12). The
+    // request goes from the current position to the stored
+    // destination with the route's travel mode. Without a
+    // key this is a no-op and the OFF ROUTE banner plus
+    // manual re-share remain the fallback.
+    private function maybeStartReroute(xMeters as Float,
+                                       yMeters as Float,
+                                       nowMs as Number) as Void {
+        if (!_data.hasRoute() || _rerouteApiKey == null
+                || _destinationLatMicro == null
+                || _destinationLonMicro == null) {
+            return;
+        }
+        if (!_reroutePolicy.shouldAttempt(nowMs, xMeters,
+                                          yMeters)) {
+            return;
+        }
+        var origin = Rerouter.latLonMicroFromMeters(
+            _data.originLatMicrodegrees,
+            _data.originLonMicrodegrees, xMeters, yMeters);
+        _rerouteOriginLatMicro = origin[0];
+        _rerouteOriginLonMicro = origin[1];
+        _rerouteShiftXMeters = RouteData.roundToNumber(xMeters);
+        _rerouteShiftYMeters = RouteData.roundToNumber(yMeters);
+        _reroutePolicy.markStarted(nowMs, xMeters, yMeters);
+        System.println("Reroute requested attempt="
+                       + _reroutePolicy.attempts());
+        if (!_rerouteTransportEnabled) {
+            WatchUi.requestUpdate();
+            return;
+        }
+        var params = Rerouter.buildRequestParams(
+            _rerouteOriginLatMicro, _rerouteOriginLonMicro,
+            _destinationLatMicro as Number,
+            _destinationLonMicro as Number,
+            Rerouter.travelModeForActivityCode(
+                _data.activityCode));
+        Communications.makeWebRequest(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            params,
+            {:method =>
+                 Communications.HTTP_REQUEST_METHOD_POST,
+             :headers => {
+                 "Content-Type" =>
+                     Communications.REQUEST_CONTENT_TYPE_JSON,
+                 "X-Goog-Api-Key" => _rerouteApiKey as String,
+                 "X-Goog-FieldMask" => Rerouter.fieldMask()
+             },
+             :responseType =>
+                 Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON},
+            method(:onRerouteResponse));
+        WatchUi.requestUpdate();
+    }
+
+    function onRerouteResponse(
+            responseCode as Number,
+            data as Dictionary or String or Null) as Void {
+        applyRerouteResponse(responseCode, data,
+                             System.getTimer());
+    }
+
+    // Applies a Routes response to the held route. Only a
+    // fully validated new route replaces the old one; every
+    // failure (HTTP error, malformed body, undecodable or
+    // implausible polyline) keeps the old route and the OFF
+    // ROUTE banner, and schedules the policy backoff. A late
+    // response for a route that has since been replaced,
+    // reversed or rejoined is ignored. The recording session
+    // is never touched. Returns whether the route changed.
+    function applyRerouteResponse(
+            responseCode as Number,
+            data as Dictionary or String or Null,
+            nowMs as Number) as Boolean {
+        if (!_reroutePolicy.isInFlight()) {
+            System.println("Reroute response ignored code="
+                           + responseCode);
+            return false;
+        }
+        var parsed = data instanceof Dictionary
+            ? Rerouter.parseResponse(responseCode,
+                                     data as Dictionary)
+            : null;
+        if (parsed == null) {
+            _reroutePolicy.markFailed(nowMs);
+            System.println("Reroute failed code="
+                           + responseCode);
+            WatchUi.requestUpdate();
+            return false;
+        }
+        var distanceMeters = parsed.distanceMeters;
+        var decoded = Rerouter.decodePolylineToMeters(
+            parsed.encodedPolyline,
+            _rerouteOriginLatMicro, _rerouteOriginLonMicro);
+        if (decoded == null) {
+            _reroutePolicy.markFailed(nowMs);
+            System.println("Reroute failed: bad polyline");
+            WatchUi.requestUpdate();
+            return false;
+        }
+        var simplified = Rerouter.simplifyPoints(
+            decoded as Array<Number>, 200);
+        // Plausibility: the route must start near the request
+        // position (the new origin) and end near the stored
+        // destination. 1000 m allows road snapping away from
+        // the exact points while rejecting a wrong response.
+        var pointCount = simplified.size() / 2;
+        var startDist = Math.sqrt(
+            (simplified[0] * simplified[0]
+             + simplified[1] * simplified[1]).toFloat());
+        var destMeters = destinationMetersInCurrentRoute();
+        var endDx = simplified[(pointCount - 1) * 2].toFloat()
+            - (destMeters[0] - _rerouteShiftXMeters);
+        var endDy = simplified[(pointCount - 1) * 2 + 1].toFloat()
+            - (destMeters[1] - _rerouteShiftYMeters);
+        var endDist = Math.sqrt(endDx * endDx + endDy * endDy);
+        if (startDist > 1000.0 || endDist > 1000.0) {
+            _reroutePolicy.markFailed(nowMs);
+            System.println("Reroute failed: implausible route");
+            WatchUi.requestUpdate();
+            return false;
+        }
+        var newData = Rerouter.buildReroutedRouteData(
+            _data, simplified, distanceMeters,
+            _rerouteOriginLatMicro, _rerouteOriginLonMicro,
+            _rerouteShiftXMeters, _rerouteShiftYMeters);
+        if (newData == null) {
+            _reroutePolicy.markFailed(nowMs);
+            System.println("Reroute failed: invalid route data");
+            WatchUi.requestUpdate();
+            return false;
+        }
+        _data = newData as RouteData;
+        _turnDetector = new TurnDetector(_data);
+        _offRoute.reset();
+        _reroutePolicy.markSucceeded();
+        // The request-time position is the new origin; the
+        // next GPS fix corrects for movement since then.
+        _lastGpsMeters = [0.0, 0.0];
+        _dataReceivedAtMs = nowMs;
+        System.println("Reroute succeeded points="
+                       + _data.routePointCount
+                       + " distance=" + _data.distanceMeters);
+        vibrateRerouted();
+        WatchUi.requestUpdate();
+        return true;
+    }
+
+    // Stored destination in meters east/north of the current
+    // route origin. Caller ensures a destination is stored.
+    private function destinationMetersInCurrentRoute()
+            as Array<Float> {
+        var originLat = _data.originLatMicrodegrees / 1000000.0;
+        var metersPerDegLon = 111320.0
+            * Math.cos(originLat * Math.PI / 180.0);
+        var x = ((_destinationLonMicro as Number)
+                 - _data.originLonMicrodegrees) / 1000000.0
+            * metersPerDegLon;
+        var y = ((_destinationLatMicro as Number)
+                 - _data.originLatMicrodegrees) / 1000000.0
+            * 111320.0;
+        return [x.toFloat(), y.toFloat()];
+    }
+
+    // Reroute success: one short pulse, distinct from the
+    // turn patterns (two short / one long) and the off-route
+    // pattern (three long). The banner also disappears
+    // because the new route starts at the current position.
+    private function vibrateRerouted() as Void {
+        if (Attention has :vibrate) {
+            Attention.vibrate([
+                new Attention.VibeProfile(100, 150)
+            ]);
+        }
     }
 
     // Remaining distance / next turn / ETA for the activity
@@ -1363,7 +1625,9 @@ class RouteView extends WatchUi.View {
             dc.drawLine(halfWidth, halfHeight - 8, halfWidth, halfHeight + 8);
         }
 
-        if (_data.hasRoute() && _offRoute.isOffRoute()) {
+        if (_data.hasRoute()
+                && (_offRoute.isOffRoute()
+                    || _reroutePolicy.isInFlight())) {
             drawOffRouteBanner(dc, width, height);
         }
 
@@ -1400,7 +1664,9 @@ class RouteView extends WatchUi.View {
         dc.fillRectangle(layout[0], layout[1], layout[2], layout[3]);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(width / 2, layout[1] + layout[3] / 2,
-                    Graphics.FONT_XTINY, "OFF ROUTE",
+                    Graphics.FONT_XTINY,
+                    _reroutePolicy.isInFlight()
+                        ? "REROUTING" : "OFF ROUTE",
                     Graphics.TEXT_JUSTIFY_CENTER
                     | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);

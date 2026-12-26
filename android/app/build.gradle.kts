@@ -9,6 +9,10 @@ val secrets = Properties().apply {
     if (file.exists()) file.inputStream().use { load(it) }
 }
 val googleRoutesApiKey = secrets.getProperty("GOOGLE_ROUTES_API_KEY", "")
+// Dedicated Routes-only key for watch auto-reroute (issues #12,
+// #119; ADR-0008). Optional: unset disables rerouting. Never
+// falls back to the main key above.
+val googleRerouteApiKey = secrets.getProperty("GOOGLE_REROUTE_API_KEY", "")
 
 // Short commit shown in the app so phone/watch builds can be matched
 // during real-device checks (issue #67). "dev" outside a git checkout.
@@ -37,6 +41,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("String", "GOOGLE_ROUTES_API_KEY", "\"$googleRoutesApiKey\"")
+        buildConfigField("String", "GOOGLE_REROUTE_API_KEY", "\"$googleRerouteApiKey\"")
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -89,6 +89,21 @@ still shows the line; the position marker only appears when it falls
 inside the visible area. The same applies to a received route when
 GPS is far from it.
 
+Off-route detection and automatic rerouting (issues #109, #12):
+staying more than 40 m from the route for 10 s shows an inverted
+OFF ROUTE banner and vibrates three long pulses; returning within
+25 m clears it. When the phone provisioned a dedicated reroute
+API key with the route (memory only, ADR-0008), the watch then
+asks the Google Routes API directly for a new route from the
+current position to the original destination (banner reads
+REROUTING), and a validated answer replaces the route, shifts the
+road underlay to match, and vibrates one short pulse. Failures
+keep the old route and banner, with a 60 s cooldown, doubling
+backoff, movement requirement and a 5-attempt cap per excursion
+so quota is not burned. Without a key, rerouting is disabled and
+manual re-share from the phone is the fallback. Recording is
+never touched by a reroute.
+
 ## Build
 
 Requirements: JDK 17+, Connect IQ SDK, a developer signing key, and

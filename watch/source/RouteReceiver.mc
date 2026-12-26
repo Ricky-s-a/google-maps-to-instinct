@@ -36,6 +36,18 @@ import Toybox.Lang;
 // still complete the route when it arrives (issue #61). Replaced
 // transfer ids are remembered briefly so a delayed chunk from an
 // older share cannot destroy a newer transfer.
+//
+// A separate key-provisioning message (type 4, issue #119,
+// see Rerouter.parseKeyMessage) carries the dedicated
+// auto-reroute API key bound to a transfer id. It may arrive
+// before, between or after the chunks of its transfer; the
+// key is applied only when that transfer completes (or
+// immediately when it arrives after completion), and any
+// completed transfer without a matching key clears the held
+// key, so a stale key never outlives the route it came with.
+// The key is handed to the view through the key callback and
+// kept in memory only; it is never acknowledged, logged or
+// stored here beyond the pending slot.
 class RouteReceiver {
     const VERSION = 4;
     const MIN_VERSION = 1;
@@ -50,6 +62,12 @@ class RouteReceiver {
 
     private var _ackMethod as Method(ack as Array<Number>) as Void;
     private var _routeMethod as Method(data as RouteData) as Void;
+    // Key callback: the provisioned reroute key, or an
+    // empty string to clear it (issue #119).
+    private var _keyMethod as Method(key as String) as Void;
+    // Key waiting for its transfer to complete.
+    private var _pendingKeyTransferId as Number = 0;
+    private var _pendingKey as String?;
 
     private var _transferId as Number = 0;
     private var _totalChunks as Number = 0;
@@ -72,16 +90,38 @@ class RouteReceiver {
     private var _abandonedTransferIds as Array<Number> = [];
 
     function initialize(ackMethod as Method(ack as Array<Number>) as Void,
-                        routeMethod as Method(data as RouteData) as Void) {
+                        routeMethod as Method(data as RouteData) as Void,
+                        keyMethod as Method(key as String) as Void) {
         _ackMethod = ackMethod;
         _routeMethod = routeMethod;
+        _keyMethod = keyMethod;
     }
 
     function handleMessage(data as Object?) as Void {
-        if (!(data instanceof Array) || data.size() < 5) {
+        if (data instanceof Array) {
+            handleArrayMessage(data as Array<Number>);
+        }
+    }
+
+    // Typed entry point for array messages (route chunks and
+    // key provisioning). Separate from handleMessage because
+    // the Object? signature made the monkeyc type checker
+    // run out of heap once key-message tests called it with
+    // Array<Number> values.
+    function handleArrayMessage(message as Array<Number>)
+            as Void {
+        // Key-provisioning message (type 4) first: it is
+        // shorter than a chunk header and must not fall into
+        // the chunk version check below.
+        var keyMessage = Rerouter.parseKeyMessage(message);
+        if (keyMessage != null) {
+            handleKeyMessage(keyMessage.transferId,
+                             keyMessage.key);
             return;
         }
-        var message = data as Array;
+        if (message.size() < 5) {
+            return;
+        }
         var header = new Array<Number>[5];
         for (var i = 0; i < 5; i += 1) {
             if (!(message[i] instanceof Number)) {
@@ -227,7 +267,43 @@ class RouteReceiver {
         routeData.activityCode = routeData.hasRoute()
             ? receivedActivityCode : 0;
         _routeMethod.invoke(routeData);
+        // Apply the key provisioned for this transfer, or
+        // clear any key held from an earlier route when this
+        // transfer carried none (issue #119). A surrounding
+        // map has no rerouting, so it always clears.
+        if (routeData.hasRoute()
+                && _pendingKeyTransferId == transferId
+                && _pendingKey != null
+                && (_pendingKey as String).length() > 0) {
+            _keyMethod.invoke(_pendingKey as String);
+        } else {
+            _keyMethod.invoke("");
+        }
+        _pendingKeyTransferId = 0;
+        _pendingKey = null;
         acknowledge(version, transferId, chunkIndex, totalChunks, 1);
+    }
+
+    // Key message for a transfer: stash it until that
+    // transfer completes, apply it at once when the transfer
+    // already completed, or clear on an explicit clear
+    // message (empty key). A key for a superseded transfer
+    // simply replaces the pending slot and is dropped when a
+    // different transfer completes without a matching key.
+    private function handleKeyMessage(transferId as Number,
+                                      key as String) as Void {
+        if (key.length() == 0) {
+            _pendingKeyTransferId = 0;
+            _pendingKey = null;
+            _keyMethod.invoke("");
+            return;
+        }
+        if (transferId == _completedTransferId) {
+            _keyMethod.invoke(key);
+            return;
+        }
+        _pendingKeyTransferId = transferId;
+        _pendingKey = key;
     }
 
     private function isAbandoned(transferId as Number) as Boolean {

@@ -606,11 +606,14 @@ class Runner:
         time.sleep(2)
         self.focus_simulator()
         self.warm_up_keys()
-        # Off-route excursion (issue #109): the injection app
-        # feeds a sustained far position, then a return, in
+        # Off-route excursion (issue #109) and automatic
+        # reroute (issue #12): the injection app feeds a
+        # sustained far position (reroute attempt starts, no
+        # network), then a recorded Routes response replaces
+        # the route, then a second excursion and return, in
         # synthetic mode only (the Android chunk route's
         # geometry is unknown here). Wait for the console
-        # markers and screenshot both states.
+        # markers and screenshot each state.
         if self.args.chunks_file:
             self.record("off-route banner shows and clears", True,
                         {"skipped": "chunk-file route geometry "
@@ -620,16 +623,33 @@ class Runner:
                                     "Off route", timeout=60)
             self.record("off-route confirmed (log marker)", off,
                         {"log": "monkeydo-injection.log"})
+            requested = self.wait_for_log(
+                "monkeydo-injection.log", "Reroute requested",
+                timeout=30)
+            self.record("reroute requested (log marker)",
+                        requested,
+                        {"log": "monkeydo-injection.log"})
             time.sleep(1)
-            self.capture("12a-off-route")
+            self.capture("12a-rerouting")
+            rerouted = self.wait_for_log(
+                "monkeydo-injection.log", "Reroute succeeded",
+                timeout=60)
+            self.record("reroute succeeded (log marker)",
+                        rerouted,
+                        {"log": "monkeydo-injection.log"})
+            time.sleep(1)
+            self.capture("12b-rerouted")
+            self.assert_changed("rerouted route replaces banner",
+                                "12a-rerouting", "12b-rerouted")
             back = self.wait_for_log("monkeydo-injection.log",
                                      "Back on route", timeout=90)
             self.record("back on route (log marker)", back,
                         {"log": "monkeydo-injection.log"})
             time.sleep(1)
-            self.capture("12b-back-on-route")
+            self.capture("12c-back-on-route")
             self.assert_changed("banner clears on return",
-                                "12a-off-route", "12b-back-on-route")
+                                "12a-rerouting",
+                                "12c-back-on-route")
         # Zoom fully out so the whole injected route shape is in
         # frame for the evidence screenshot (the default 200-400 m
         # view only shows the first segment of a km-scale route).

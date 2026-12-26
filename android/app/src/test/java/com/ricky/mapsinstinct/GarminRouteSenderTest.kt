@@ -104,7 +104,8 @@ class GarminRouteSenderTest {
         assertTrue(
             finalMessage,
             finalMessage.contains(
-                "no roads found nearby, recording: Walk " +
+                "no roads found nearby, recording: Walk, " +
+                    "auto-reroute off (no reroute key) " +
                     "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
         )
@@ -1080,7 +1081,8 @@ class GarminRouteSenderTest {
         assertTrue(
             withRoads.results.last(),
             withRoads.results.last().contains(
-                "1 roads (3 points), no recording " +
+                "1 roads (3 points), no recording, " +
+                    "auto-reroute off (no reroute key) " +
                     "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
         )
@@ -1097,9 +1099,79 @@ class GarminRouteSenderTest {
         assertTrue(
             underlayFailed.results.last(),
             underlayFailed.results.last().contains(
-                "no road underlay: timeout, recording: Run " +
+                "no road underlay: timeout, recording: Run, " +
+                    "auto-reroute off (no reroute key) " +
                     "(watch display unconfirmed; if nothing appears, update the watch app first and share again).",
             ),
+        )
+    }
+
+    @Test
+    fun rerouteKeyMessagePrecedesChunksAndReportsReady() {
+        val harness = SenderHarness(
+            rerouteApiKey = "DUMMY-REROUTE-KEY-0123456789",
+        )
+        harness.send(pointCount = 10) // single chunk
+        harness.driveToFirstChunk()
+        val gateway = harness.gateway
+        // Key message first, bound to the transfer, then the
+        // route chunk. The key travels as character codes.
+        assertEquals(2, gateway.sentMessages.size)
+        assertEquals(
+            listOf(4, 1, FIRST_TRANSFER_ID) +
+                "DUMMY-REROUTE-KEY-0123456789".map { it.code },
+            gateway.sentMessages[0].message,
+        )
+        assertEquals(
+            listOf(3, FIRST_TRANSFER_ID, 0),
+            gateway.sentMessages[1].message.subList(0, 3),
+        )
+        harness.respondSend(1)
+        harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
+        val finalMessage = harness.results.last()
+        assertTrue(
+            finalMessage,
+            finalMessage.contains("auto-reroute ready"),
+        )
+        // The key itself never appears in status text.
+        assertTrue(
+            finalMessage,
+            "DUMMY" !in finalMessage,
+        )
+    }
+
+    @Test
+    fun rerouteKeySendFailureDoesNotFailTransfer() {
+        val harness = SenderHarness(
+            rerouteApiKey = "DUMMY-REROUTE-KEY-0123456789",
+        )
+        harness.configureGateway = { gateway ->
+            // First sendMessage (the key) throws; chunks flow.
+            gateway.sendErrors +=
+                ConnectIqServiceUnavailableException("down")
+        }
+        harness.send(pointCount = 10)
+        harness.driveToFirstChunk()
+        val gateway = harness.gateway
+        assertEquals(2, gateway.sentMessages.size)
+        harness.respondSend(1)
+        harness.scheduler.advanceBy(TransferSequencer.ACK_GRACE_MS)
+        assertTrue(
+            harness.results.last(),
+            harness.results.last().startsWith("Route sent to watch:"),
+        )
+    }
+
+    @Test
+    fun surroundingMapSendsNoRerouteKey() {
+        val harness = SenderHarness(
+            rerouteApiKey = "DUMMY-REROUTE-KEY-0123456789",
+        )
+        harness.sendSurroundingMap()
+        harness.driveToFirstChunk()
+        val gateway = harness.gateway
+        assertTrue(
+            gateway.sentMessages.none { it.message[0] == 4 },
         )
     }
 }
@@ -1366,7 +1438,9 @@ private class FakeConnectIqGateway : ConnectIqGateway {
  * common SDK callback steps. Each send creates a fresh gateway, as
  * in production.
  */
-private class SenderHarness {
+private class SenderHarness(
+    rerouteApiKey: String = "",
+) {
 
     val time = FakeTime(START_MS)
     val scheduler = FakeScheduler(time)
@@ -1386,6 +1460,7 @@ private class SenderHarness {
             scheduler = scheduler,
             clock = { time.nowMs },
             transferIdProvider = { nextTransferId++ },
+            rerouteApiKey = rerouteApiKey,
         ),
     )
 

@@ -141,6 +141,17 @@ daily quota cap well below expected personal use, and enable usage
 alerts. An API key embedded in an APK can be extracted by anyone who
 has the APK, so never distribute an APK containing a personal key.
 
+Automatic rerouting on the watch (issue #12) uses a second,
+dedicated key: create another Google Cloud key restricted to the
+Routes API only, with its own daily quota cap (personal use: e.g.
+100-300 requests/day) and usage alerts, and fill in
+`GOOGLE_REROUTE_API_KEY` in the same `secrets.properties`. It is
+sent to the watch with each shared route and kept in watch memory
+only (ADR-0008); the final status text says `auto-reroute ready`
+or `auto-reroute off (no reroute key)`. Leave it unset to disable
+rerouting -- the main key above is never used as a fallback, so
+revoking the reroute key does not break routing or place search.
+
 ## Build
 
 With Android Studio or a local JDK 17 + Android SDK (platform 35):
