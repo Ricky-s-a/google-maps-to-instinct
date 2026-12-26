@@ -395,6 +395,9 @@ class ConnectIqGarminRouteSender internal constructor(
                 priorTimings = priorTimings,
                 shareStartedAtMs = shareStartedAtMs,
                 sendCalledAtMs = clock(),
+                // No sent-time message for the follow-up: it
+                // must not re-judge the route freshness (#64).
+                sentAtEpochSec = 0L,
                 onResult = onResult,
                 underlayUpdate = true,
                 onComplete = onComplete,
