@@ -13,6 +13,7 @@ class RouteReceiverCollector {
     // Reroute key callbacks (issue #119); empty entries are
     // clears. Dummy keys only in tests.
     var keys as Array<String> = [];
+    var sentAts as Array<Array<Number>> = [];
 
     function onAck(ack as Array<Number>) as Void {
         acks.add(ack);
@@ -24,6 +25,11 @@ class RouteReceiverCollector {
 
     function onRerouteKey(key as String) as Void {
         keys.add(key);
+    }
+
+    function onSentAt(transferId as Number,
+                      sentAtEpochSec as Number) as Void {
+        sentAts.add([transferId, sentAtEpochSec]);
     }
 
     function lastAck() as Array<Number> {
@@ -181,8 +187,9 @@ function testGarbageMessagesIgnored(logger as Test.Logger) as Boolean {
                                      collector.method(:onRerouteKey));
     receiver.handleMessage(null);
     receiver.handleMessage("hello");
-    // Version 5 does not exist yet (v4 = layers, issue #112).
-    receiver.handleMessage([5, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
+    // Version 6 does not exist yet (v5 = underlay follow-up,
+    // issue #65; sent-time messages are [5, 1, id, epoch]).
+    receiver.handleMessage([6, 1, 0, 1, 10, 1, 1, 2, 3, 4, 5]);
     receiver.handleMessage([1, 1, 0]);
     return collector.acks.size() == 0 && collector.routes.size() == 0;
 }
@@ -664,3 +671,71 @@ function testUnderlayUpdateV5KeepsKey(logger as Test.Logger) as Boolean {
         && ackEqualsVersion(collector.lastAck(), 5, 43, 0, 1, 1);
 }
 
+(:test)
+function testSentAtBeforeChunksAppliesToRoute(
+        logger as Test.Logger) as Boolean {
+    // Issue #64: the sent time bound to the transfer rides
+    // on the completed route; no callback fires.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    receiver.setSentAtMethod(collector.method(:onSentAt));
+    receiver.handleMessage([5, 1, 42, 1700000000]);
+    receiver.handleMessage(
+        chunkOfV2(RouteData.sample().stream, 42, 0, 1));
+    var ok = collector.routes.size() == 1
+        && collector.routes[0].transferId == 42
+        && collector.routes[0].sentAtEpochSec == 1700000000
+        && collector.sentAts.size() == 0;
+    logger.debug("sentAt before chunks ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testSentAtAfterCompletionForwards(
+        logger as Test.Logger) as Boolean {
+    // Issue #64: a sent time arriving after its route
+    // completed is forwarded to the view, which re-judges
+    // freshness; the route itself arrived unknown-age.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    receiver.setSentAtMethod(collector.method(:onSentAt));
+    receiver.handleMessage(
+        chunkOfV2(RouteData.sample().stream, 43, 0, 1));
+    receiver.handleMessage([5, 1, 43, 1700000000]);
+    var ok = collector.routes.size() == 1
+        && collector.routes[0].sentAtEpochSec == 0
+        && collector.sentAts.size() == 1
+        && collector.sentAts[0][0] == 43
+        && collector.sentAts[0][1] == 1700000000;
+    logger.debug("sentAt after completion ok = " + ok);
+    return ok;
+}
+
+(:test)
+function testSentAtMismatchDoesNotApply(
+        logger as Test.Logger) as Boolean {
+    // A sent time bound to another transfer must not make
+    // this route look fresh, and malformed sent-time
+    // messages are ignored whole.
+    var collector = new RouteReceiverCollector();
+    var receiver = new RouteReceiver(collector.method(:onAck),
+                                     collector.method(:onRoute),
+                                     collector.method(:onRerouteKey));
+    receiver.setSentAtMethod(collector.method(:onSentAt));
+    receiver.handleMessage([5, 1, 99, 1700000000]);
+    receiver.handleMessage([5, 1, 44, 0]);
+    receiver.handleMessage([5, 2, 44, 1700000000]);
+    receiver.handleMessage([5, 1, 44]);
+    receiver.handleMessage(
+        chunkOfV2(RouteData.sample().stream, 44, 0, 1));
+    var ok = collector.routes.size() == 1
+        && collector.routes[0].transferId == 44
+        && collector.routes[0].sentAtEpochSec == 0
+        && collector.sentAts.size() == 0;
+    logger.debug("sentAt mismatch ok = " + ok);
+    return ok;
+}

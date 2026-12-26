@@ -10,9 +10,10 @@ import java.net.URL
  * URL, so redirects are followed in a loop bounded by [MAX_REDIRECTS] (and
  * stopped early on a cycle). Relative `Location` values are resolved
  * against the current URL. If the final URL carries no coordinate — e.g. a
- * place-name query such as `?q=Tokyo+Station` — resolution fails with null;
- * turning a place name into coordinates would need a geocoding lookup,
- * which is out of scope for now.
+ * place-name query such as `?q=Tokyo+Station` — [resolveRoute] fails with
+ * null; the caller can take the final URL from [resolveFinalUrl], extract
+ * the destination name, and resolve it through a candidate search the
+ * user confirms (issue #58). A name is never guessed into a coordinate.
  *
  * [fetchRedirect] returns the `Location` header for a URL, or null when the
  * response is not a redirect. It is injected so the chain logic can be unit
@@ -38,6 +39,32 @@ object ShortLinkResolver {
             if (!visited.add(current)) return null
             if (redirectsFollowed >= MAX_REDIRECTS) return null
             val location = fetchRedirect(current) ?: return null
+            current = runCatching { URL(URL(current), location).toString() }
+                .getOrNull() ?: return null
+            redirectsFollowed++
+        }
+    }
+
+    /**
+     * Follows the redirect chain to the final URL (the first URL
+     * that does not redirect), bounded and cycle-checked like
+     * [resolveRoute]. Returns null when the chain cycles or runs
+     * past [MAX_REDIRECTS]. Unlike [resolveRoute] this does not
+     * stop at an intermediate URL carrying a coordinate: the
+     * final URL is what the share actually points at, and the
+     * caller re-runs coordinate and name extraction on it.
+     */
+    fun resolveFinalUrl(
+        startUrl: String,
+        fetchRedirect: (String) -> String?,
+    ): String? {
+        var current = startUrl
+        val visited = mutableSetOf<String>()
+        var redirectsFollowed = 0
+        while (true) {
+            if (!visited.add(current)) return null
+            val location = fetchRedirect(current) ?: return current
+            if (redirectsFollowed >= MAX_REDIRECTS) return null
             current = runCatching { URL(URL(current), location).toString() }
                 .getOrNull() ?: return null
             redirectsFollowed++

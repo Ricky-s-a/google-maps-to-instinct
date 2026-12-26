@@ -112,6 +112,18 @@ class RouteView extends WatchUi.View {
     private var _courseStatus as String?;
     private var _courseReady as Boolean = false;
     private var _courseStartMethod as Method() as Void?;
+    // Route persistence (issue #70): wall-clock receive time
+    // of the held route/map, whether it came back from
+    // storage at launch, whether it is older than the
+    // freshness window (OLD ROUTE banner; recording then
+    // only starts manually), and whether persisting it or
+    // recovering a recording failed (shown, never silent).
+    private var _receivedAtEpochSec as Number = 0;
+    private var _restoredRoute as Boolean = false;
+    private var _staleRoute as Boolean = false;
+    private var _routePersistFailed as Boolean = false;
+    private var _persistPending as Boolean = false;
+    private var _recordingRecoverFailed as Boolean = false;
 
     function initialize() {
         View.initialize();
@@ -156,6 +168,71 @@ class RouteView extends WatchUi.View {
         return 0;
     }
 
+    // Route freshness (issues #70, #64): 0 fresh, 1 stale,
+    // 2 unknown basis. A route counts as fresh for 30
+    // minutes from when the phone sent it (issue #64; a
+    // restored route without a sent time uses its receive
+    // time): long enough to share a route and get ready, short
+    // enough that a route queued in the mailbox overnight or
+    // restored the next day is visibly old and never
+    // auto-starts a recording. A basis more than 5 minutes
+    // in the future is stale too: phone and watch clocks
+    // normally agree within seconds (both sync from the
+    // phone/GPS), so a large future offset means the time
+    // cannot be trusted for an auto-start decision.
+    static function routeFreshness(basisEpochSec as Number,
+                                   nowEpochSec as Number)
+            as Number {
+        if (basisEpochSec <= 0) {
+            return 2;
+        }
+        var ageSec = nowEpochSec - basisEpochSec;
+        if (ageSec < -300 || ageSec > 1800) {
+            return 1;
+        }
+        return 0;
+    }
+
+    // Whether a live route arrival may auto-start its
+    // recording (issue #64): only a fresh sent time counts.
+    // Stale (queued too long, or a clock offset too large to
+    // trust) and unknown (old phone app, lost sent-time
+    // message) both wait for the manual menu Start, so
+    // opening the app never silently begins recording an
+    // old route.
+    static function shouldAutoStartRecording(
+            activityCode as Number,
+            sentAtEpochSec as Number,
+            nowEpochSec as Number) as Boolean {
+        return activityCode != 0
+            && routeFreshness(sentAtEpochSec, nowEpochSec) == 0;
+    }
+
+    function isStaleRoute() as Boolean {
+        return _staleRoute;
+    }
+
+    function isRestoredRoute() as Boolean {
+        return _restoredRoute;
+    }
+
+    function routePersistFailed() as Boolean {
+        return _routePersistFailed;
+    }
+
+    // Activity code waiting for a manual recording start:
+    // the held route asked for recording but no session is
+    // active (restored route, stale route, or a finished
+    // recording on a route still held). 0 when there is
+    // nothing to start.
+    function pendingActivityCode() as Number {
+        if (_recorder.isActive() || !_hasData
+                || !_data.hasRoute()) {
+            return 0;
+        }
+        return _data.activityCode;
+    }
+
     // Replaces the displayed route with one received from the phone.
     // Recording (issue #23) starts here, only once the whole route
     // has arrived and validated, so a failed transfer never starts
@@ -170,23 +247,105 @@ class RouteView extends WatchUi.View {
             applyUnderlayUpdate(data);
             return;
         }
+        var nowEpochSec = RouteStore.nowEpochSec();
+        applyRouteData(data, nowEpochSec, false, false);
+        if (data.hasRoute()) {
+            System.println("Route received: " + data.routePointCount
+                           + " points, " + data.distanceMeters + " m, "
+                           + data.roadCount + " roads, activity code "
+                           + data.activityCode);
+        } else {
+            System.println("Surrounding map received: "
+                           + data.roadCount + " roads, radius "
+                           + data.mapRadiusMeters() + " m");
+        }
+        persistRoute();
+        if (data.hasRoute() && data.activityCode != 0
+                && !shouldAutoStartRecording(
+                       data.activityCode, data.sentAtEpochSec,
+                       nowEpochSec)) {
+            // Old or unknown-age route (issue #64): show it
+            // with the OLD ROUTE banner and wait for the
+            // manual menu Start instead of recording.
+        } else if (!_recorder.startForRoute(data.activityCode)
+                && _recorder.isActive() && data.activityCode != 0) {
+            System.println("Recording already active; keeping "
+                           + ActivityRecorder.labelForCode(
+                               _recorder.code()));
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Sent time arriving after its route completed
+    // (issue #64): re-judge the held route's freshness,
+    // persist the time, and auto-start only when the route
+    // turns out fresh and was a live arrival (a restored
+    // route never auto-starts, issue #70). A stale verdict
+    // just raises the OLD ROUTE banner; a recording already
+    // active is never touched either way.
+    function onSentAtReceived(transferId as Number,
+                              sentAtEpochSec as Number) as Void {
+        if (!_hasData || _data.transferId != transferId
+                || _data.sentAtEpochSec != 0) {
+            return;
+        }
+        _data.sentAtEpochSec = sentAtEpochSec;
+        var nowEpochSec = RouteStore.nowEpochSec();
+        _staleRoute = _data.hasRoute()
+            && routeFreshness(sentAtEpochSec, nowEpochSec) != 0;
+        persistRoute();
+        if (!_restoredRoute
+                && shouldAutoStartRecording(
+                       _data.activityCode, sentAtEpochSec,
+                       nowEpochSec)) {
+            _recorder.startForRoute(_data.activityCode);
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Shared route/map swap for a live arrival and a storage
+    // restore. Never starts a recording and never persists:
+    // the caller decides both (a restore must not auto-start,
+    // issue #70; a live arrival persists, a restore is
+    // already stored).
+    private function applyRouteData(data as RouteData,
+                                    receivedAtEpochSec as Number,
+                                    reversed as Boolean,
+                                    restored as Boolean) as Void {
         exitPanMode();
         _menuOpen = false;
         _courseStatus = null;
         _courseReady = false;
         _data = data;
         _hasData = true;
-        _dataReceivedAtMs = System.getTimer();
+        _receivedAtEpochSec = receivedAtEpochSec;
+        _restoredRoute = restored;
+        var nowEpochSec = RouteStore.nowEpochSec();
+        var ageMs = (nowEpochSec - receivedAtEpochSec) * 1000;
+        _dataReceivedAtMs = System.getTimer()
+            - (ageMs > 0 ? ageMs : 0);
+        // Staleness is judged from the phone's send time
+        // (issue #64). A restored route without one falls
+        // back to its receive time; a live arrival without
+        // one is unknown-age and counts as old, because how
+        // long it sat queued cannot be known.
+        var basis = data.sentAtEpochSec > 0
+            ? data.sentAtEpochSec
+            : (restored ? receivedAtEpochSec : 0);
+        _staleRoute = data.hasRoute()
+            && routeFreshness(basis, nowEpochSec) != 0;
         _turnDetector = new TurnDetector(data);
         // The old route's excursion state and last position are
         // meaningless in the new route's coordinates.
         _offRoute.reset();
         _lastGpsMeters = null;
-        _reversed = false;
+        _reversed = reversed;
         // A reroute still in flight belongs to the old route;
         // resetting the policy makes its late response a no-op.
         // The key is not touched here: the receiver applies or
-        // clears it right after this call (issue #119).
+        // clears it right after this call (issue #119). A
+        // restored route has no key (memory only), so
+        // rerouting stays off until a fresh share.
         _reroutePolicy.reset();
         if (data.hasRoute()) {
             var goal = Rerouter.latLonMicroFromMeters(
@@ -200,23 +359,66 @@ class RouteView extends WatchUi.View {
             _destinationLatMicro = null;
             _destinationLonMicro = null;
         }
-        if (data.hasRoute()) {
-            System.println("Route received: " + data.routePointCount
-                           + " points, " + data.distanceMeters + " m, "
-                           + data.roadCount + " roads, activity code "
-                           + data.activityCode);
-        } else {
-            System.println("Surrounding map received: "
-                           + data.roadCount + " roads, radius "
-                           + data.mapRadiusMeters() + " m");
+    }
+
+    // Persists the held route/map, remembering failure so
+    // the map can show NOT SAVED instead of silently losing
+    // the route on the next restart (issue #70). Deferred
+    // to the next draw: persisting inside the phone-message
+    // handler OOMed in the simulator (the chunk messages and
+    // receiver buffers are still referenced by caller frames
+    // there, on a 96 KB heap), while by onUpdate they are
+    // gone. persistState (onStop) flushes immediately, so
+    // exiting before the draw still saves.
+    private function persistRoute() as Void {
+        _persistPending = true;
+    }
+
+    private function persistRouteNow() as Void {
+        _persistPending = false;
+        if (!_hasData) {
+            return;
         }
-        if (!_recorder.startForRoute(data.activityCode)
-                && _recorder.isActive() && data.activityCode != 0) {
-            System.println("Recording already active; keeping "
-                           + ActivityRecorder.labelForCode(
-                               _recorder.code()));
+        _routePersistFailed = !RouteStore.saveRoute(
+            _data, _receivedAtEpochSec, _reversed);
+    }
+
+    // Restores the persisted route and recording at launch
+    // (issue #70), called by RouteApp before phone messages
+    // are registered so a queued fresh route still wins.
+    // The route comes back for display/navigation only: it
+    // never auto-starts a recording, however fresh it is.
+    // A recording that was active at exit is adopted through
+    // its snapshot even when no route survived, so it can
+    // always be resumed or finished. Returns whether a
+    // route was restored.
+    function restorePersistedState() as Boolean {
+        var restoredRoute = false;
+        var stored = RouteStore.loadRoute();
+        if (stored != null) {
+            var route = stored as StoredRoute;
+            applyRouteData(route.data, route.receivedAtEpochSec,
+                           route.reversed, true);
+            restoredRoute = true;
+        }
+        var recording = RouteStore.loadRecording();
+        if (recording != null
+                && !_recorder.recoverRecording(
+                       recording as StoredRecording)) {
+            _recordingRecoverFailed = true;
         }
         WatchUi.requestUpdate();
+        return restoredRoute;
+    }
+
+    // Final persist on app stop (RouteApp.onStop): the route
+    // as currently held (reversed/rerouted included) and the
+    // recording snapshot. Both are also written at every
+    // change, so this is a belt-and-braces flush, not the
+    // only save point an abrupt kill would miss.
+    function persistState() as Void {
+        persistRouteNow();
+        _recorder.persistSnapshot();
     }
 
 
@@ -242,7 +444,10 @@ class RouteView extends WatchUi.View {
             return false;
         }
         candidate.activityCode = _data.activityCode;
+        candidate.sentAtEpochSec = _data.sentAtEpochSec;
+        candidate.transferId = _data.transferId;
         _data = candidate;
+        persistRoute();
         System.println("Underlay applied: " + data.roadCount
                        + " roads, " + data.roadPointCount + " points");
         WatchUi.requestUpdate();
@@ -373,6 +578,18 @@ class RouteView extends WatchUi.View {
     // instead of Menu alone, the price of giving Reverse an
     // entry point. The confirming state has no menu.
     static function menuItems(state as Number) as Array<String> {
+        return menuItemsWithPending(state, 0);
+    }
+
+    // Idle menu with a recording waiting to be started
+    // manually (restored/stale route, issue #70): Start is
+    // first and preselected, so Menu then Enter starts it,
+    // the same deliberate two-press shape as the other
+    // entries. Without a pending code the idle menu is the
+    // existing Pan/Reverse pair, unchanged.
+    static function menuItemsWithPending(state as Number,
+                                         pendingCode as Number)
+            as Array<String> {
         if (state == 1) {
             return ["Data", "Pan", "Pause", "Lap", "Reverse",
                     "Finish"];
@@ -381,15 +598,24 @@ class RouteView extends WatchUi.View {
             return ["Data", "Pan", "Resume", "Reverse", "Finish"];
         }
         if (state == 0) {
-            return ["Pan", "Reverse"];
+            return pendingCode != 0
+                ? ["Start", "Pan", "Reverse"]
+                : ["Pan", "Reverse"];
         }
         return [] as Array<String>;
     }
 
     // Menu action for an item index: 0 none, 1 pan,
     // 2 pause/resume, 3 lap, 4 finish, 5 data screen,
-    // 6 reverse route.
+    // 6 reverse route, 7 start pending recording.
     static function menuAction(state as Number, index as Number)
+            as Number {
+        return menuActionWithPending(state, index, 0);
+    }
+
+    static function menuActionWithPending(state as Number,
+                                          index as Number,
+                                          pendingCode as Number)
             as Number {
         if (state == 1) {
             if (index == 0) { return 5; }
@@ -409,6 +635,12 @@ class RouteView extends WatchUi.View {
             return 0;
         }
         if (state == 0) {
+            if (pendingCode != 0) {
+                if (index == 0) { return 7; }
+                if (index == 1) { return 1; }
+                if (index == 2) { return 6; }
+                return 0;
+            }
             if (index == 0) { return 1; }
             if (index == 1) { return 6; }
             return 0;
@@ -448,6 +680,9 @@ class RouteView extends WatchUi.View {
         }
         _reversed = !_reversed;
         System.println("Route reversed: reversed=" + _reversed);
+        // The reversed direction is what a restart restores;
+        // the receive time (and so the age) does not reset.
+        persistRoute();
         WatchUi.requestUpdate();
     }
 
@@ -519,7 +754,8 @@ class RouteView extends WatchUi.View {
             var count = confirmItems().size();
             _confirmIndex = (_confirmIndex + delta + count) % count;
         } else if (_menuOpen) {
-            var items = menuItems(_recorder.state());
+            var items = menuItemsWithPending(
+                _recorder.state(), pendingActivityCode());
             if (items.size() == 0) {
                 return;
             }
@@ -547,7 +783,8 @@ class RouteView extends WatchUi.View {
         if (!_menuOpen) {
             return;
         }
-        var action = menuAction(_recorder.state(), _menuIndex);
+        var action = menuActionWithPending(
+            _recorder.state(), _menuIndex, pendingActivityCode());
         _menuOpen = false;
         if (action == 5) {
             openDataScreen();
@@ -557,7 +794,14 @@ class RouteView extends WatchUi.View {
             togglePanMode();
             return;
         }
-        if (action == 2) {
+        if (action == 7) {
+            // Manual start for a restored/stale route: the
+            // deliberate confirmation issue #64 requires
+            // instead of an auto-start.
+            if (!_recorder.startForRoute(_data.activityCode)) {
+                System.println("Manual recording start failed");
+            }
+        } else if (action == 2) {
             _recorder.togglePause();
         } else if (action == 3) {
             _recorder.addLap();
@@ -896,7 +1140,17 @@ class RouteView extends WatchUi.View {
             WatchUi.requestUpdate();
             return false;
         }
+        var oldTransferId = _data.transferId;
         _data = newData as RouteData;
+        _data.transferId = oldTransferId;
+        // A rerouted route is generated now, on the watch:
+        // it is fresh by construction and replaces the
+        // persisted route, so a restart restores the route
+        // actually being followed (issue #70).
+        _data.sentAtEpochSec = RouteStore.nowEpochSec();
+        _receivedAtEpochSec = _data.sentAtEpochSec;
+        _restoredRoute = false;
+        _staleRoute = false;
         _turnDetector = new TurnDetector(_data);
         _offRoute.reset();
         _reroutePolicy.markSucceeded();
@@ -904,6 +1158,7 @@ class RouteView extends WatchUi.View {
         // next GPS fix corrects for movement since then.
         _lastGpsMeters = [0.0, 0.0];
         _dataReceivedAtMs = nowMs;
+        persistRoute();
         System.println("Reroute succeeded points="
                        + _data.routePointCount
                        + " distance=" + _data.distanceMeters);
@@ -1328,6 +1583,9 @@ class RouteView extends WatchUi.View {
     }
 
     function onUpdate(dc as Graphics.Dc) as Void {
+        if (_persistPending) {
+            persistRouteNow();
+        }
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
         dc.clear();
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
@@ -1672,6 +1930,7 @@ class RouteView extends WatchUi.View {
                     || _reroutePolicy.isInFlight())) {
             drawOffRouteBanner(dc, width, height);
         }
+        drawRouteStatusBanner(dc, width, height);
 
         // No REC / PAUSE / elapsed indicator on the map
         // (issue #102): it gets in the way while navigating.
@@ -1714,6 +1973,44 @@ class RouteView extends WatchUi.View {
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
     }
 
+    // Route status banner (issues #70, #64), top center
+    // below the GPS/OLD MAP line and clear of the north
+    // badge; drawn before the subdisplay, which covers any
+    // overlap at its rim. This is route state, not recording
+    // state, so the no-REC-on-map rule (ADR-0004) stands:
+    // OLD ROUTE marks a route past the freshness window
+    // (restored or queued too long; recording only starts
+    // manually from the menu), NOT SAVED marks a failed
+    // persist, NOT RESTORED a recording snapshot that could
+    // not be adopted. Failures outrank staleness.
+    private function drawRouteStatusBanner(dc as Graphics.Dc,
+                                           width as Number,
+                                           height as Number)
+            as Void {
+        var text = null;
+        if (_recordingRecoverFailed
+                || _recorder.lastPersistFailed()) {
+            text = "NOT RESTORED";
+        } else if (_routePersistFailed) {
+            text = "NOT SAVED";
+        } else if (_staleRoute && _data.hasRoute()) {
+            text = "OLD ROUTE";
+        }
+        if (text == null) {
+            return;
+        }
+        var layout = [(width - 104) / 2, 26, 104, 22];
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.fillRectangle(layout[0], layout[1], layout[2],
+                         layout[3]);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(width / 2, layout[1] + layout[3] / 2,
+                    Graphics.FONT_XTINY, text as String,
+                    Graphics.TEXT_JUSTIFY_CENTER
+                    | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+    }
+
     // Recording menu / finish confirmation overlay
     // (issue #23).
     // Up/Down move, Enter selects, Back closes/cancels (see
@@ -1746,7 +2043,9 @@ class RouteView extends WatchUi.View {
                         _recorder.code()) + " "
                     : "PAUSED ")
                     + elapsed
-                : (_reversed ? "Reversed" : "Route"));
+                : (_staleRoute && _data.hasRoute()
+                    ? "OLD ROUTE"
+                    : (_reversed ? "Reversed" : "Route")));
         // Title centered left of the subwindow, which would
         // otherwise cover its right end ("Walk 0:15").
         dc.drawText(width / 2 - 12, layout[4], Graphics.FONT_XTINY,
@@ -1757,7 +2056,8 @@ class RouteView extends WatchUi.View {
             ? (_recorder.lastFinishFailed()
                 ? confirmItemsAfterFailure()
                 : confirmItems())
-            : menuItems(_recorder.state());
+            : menuItemsWithPending(_recorder.state(),
+                                   pendingActivityCode());
         var selected = confirming ? _confirmIndex : _menuIndex;
         for (var i = 0; i < items.size(); i += 1) {
             var itemY = layout[5] + i * layout[6];

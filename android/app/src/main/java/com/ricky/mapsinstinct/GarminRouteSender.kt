@@ -227,6 +227,15 @@ internal class RouteSenderDependencies(
      * rerouting. Never logged.
      */
     val rerouteApiKey: String = "",
+    /**
+     * Wall-clock epoch seconds, stamped into the sent-time
+     * message at transfer creation (issue #64) so the watch
+     * can refuse to auto-record a route that sat queued in
+     * its mailbox. The monotonic [clock] cannot serve this:
+     * the watch compares against its own wall clock.
+     */
+    val wallClockEpochSec: () -> Long =
+        { System.currentTimeMillis() / 1000 },
 )
 
 /**
@@ -263,6 +272,7 @@ class ConnectIqGarminRouteSender internal constructor(
     private val clock = dependencies.clock
     private val transferIdProvider = dependencies.transferIdProvider
     private val rerouteApiKey = dependencies.rerouteApiKey
+    private val wallClockEpochSec = dependencies.wallClockEpochSec
     private val lock = Any()
 
     private var active: Transfer? = null
@@ -280,6 +290,11 @@ class ConnectIqGarminRouteSender internal constructor(
         // Timing mark (issue #35), monotonic milliseconds, taken
         // when the transfer is created (after encoding).
         val sendCalledAtMs: Long,
+        // Wall-clock share time for the sent-time message
+        // (issue #64), captured at creation so time spent
+        // waiting for the watch to open counts against the
+        // route's freshness, as it should.
+        val sentAtEpochSec: Long,
         val onResult: (String) -> Unit,
         /** True for a route-first send awaiting its underlay (#65). */
         val underlayPending: Boolean = false,
@@ -343,6 +358,7 @@ class ConnectIqGarminRouteSender internal constructor(
                 priorTimings,
                 shareStartedAtMs,
                 clock(),
+                wallClockEpochSec(),
                 onResult,
                 underlayPending = underlayPending,
                 onComplete = onComplete,
@@ -415,6 +431,7 @@ class ConnectIqGarminRouteSender internal constructor(
                 priorTimings,
                 shareStartedAtMs,
                 clock(),
+                wallClockEpochSec(),
                 onResult,
                 onComplete = onComplete,
             ),
@@ -696,6 +713,7 @@ class ConnectIqGarminRouteSender internal constructor(
                 if (proceeded || !isActiveLocked(transfer)) return
                 proceeded = true
                 cancelTimeoutLocked(transfer)
+                sendSentAtLocked(transfer)
                 sendRerouteKeyLocked(transfer)
                 executeActionLocked(transfer, transfer.sequencer.start())
             }
@@ -825,6 +843,44 @@ class ConnectIqGarminRouteSender internal constructor(
             // Rerouting stays disabled for this route.
         } catch (e: ConnectIqServiceUnavailableException) {
             // Rerouting stays disabled for this route.
+        }
+    }
+
+    /**
+     * Sends the share time bound to this transfer (issue
+     * #64), queued in the mailbox ahead of the route chunks.
+     * Fire and forget like the reroute key: if the message
+     * is lost, the route still arrives and the watch treats
+     * it as unknown-age (OLD ROUTE, manual recording start)
+     * instead of auto-recording, so a failure here must
+     * never fail the transfer.
+     */
+    private fun sendSentAtLocked(transfer: Transfer) {
+        val message = RouteSentAtMessage.encode(
+            transfer.encoded.transferId, transfer.sentAtEpochSec,
+        ) ?: return
+        val gateway = transfer.gateway ?: return
+        val device = transfer.device ?: return
+        val app = transfer.app ?: return
+        try {
+            gateway.sendMessage(
+                device,
+                app,
+                message,
+                object : ConnectIqGateway.SendMessageListener {
+                    override fun onMessageStatus(
+                        status: ConnectIqMessageStatus,
+                    ) {
+                        // Delivery is a bonus; the watch also
+                        // accepts the sent time after the route
+                        // completes.
+                    }
+                },
+            )
+        } catch (e: ConnectIqInvalidStateException) {
+            // Unknown-age on the watch; manual start remains.
+        } catch (e: ConnectIqServiceUnavailableException) {
+            // Unknown-age on the watch; manual start remains.
         }
     }
 

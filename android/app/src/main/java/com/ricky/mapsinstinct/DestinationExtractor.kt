@@ -50,8 +50,11 @@ data class SharedRoute(
  *
  * Short links (maps.app.goo.gl / goo.gl/maps) contain no coordinate; the
  * caller must resolve the redirect first (see [findShortLink]) and re-run
- * extraction on the resolved URL. Place names and addresses are not guessed
- * here; resolving those needs a separate, confirmed lookup.
+ * extraction on the resolved URL. Place names and addresses are never
+ * turned into coordinates here: [extractNameQuery] only extracts the
+ * single destination name/address string (issue #58), and the caller
+ * resolves it through a candidate search the user confirms before
+ * anything is routed or sent.
  */
 object DestinationExtractor {
 
@@ -110,6 +113,161 @@ object DestinationExtractor {
 
     fun findShortLink(sharedText: String): String? =
         shortLinkPattern.find(sharedText)?.value?.trimEnd('.', ',', ')')
+
+    /** Longest name/address query accepted for candidate search. */
+    const val MAX_NAME_QUERY_CHARS = 200
+
+    // Full/short plus code over its own alphabet; a plain
+    // word+word place name must not match this.
+    private val plusCodePattern = Regex(
+        """[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}""",
+    )
+
+    /**
+     * The single destination name/address in a name-only share
+     * (issue #58), or null when there is none or it is ambiguous.
+     *
+     * This is only the search string for a candidate lookup; it is
+     * never a coordinate and must not be routed to without the
+     * user confirming a resolved candidate (name, address,
+     * distance, coordinates). Supported shapes mirror the
+     * coordinate extractor: a place/search segment, `query=` /
+     * `q=`, a single directions destination, `destination=` /
+     * `daddr=`, or bare shared text with no URL (a station, shop
+     * or address shared on its own). Text around a URL is not
+     * guessed from: it may name the origin instead. A multi-stop
+     * share with any name-only stop returns null (each stop must
+     * still be shared as a coordinate pin), as do waypoint
+     * parameters, an origin-only URL, a bare viewport (that is a
+     * coordinate share), and a short link (resolve it first, then
+     * re-run this on the final URL).
+     */
+    fun extractNameQuery(sharedText: String): String? {
+        val text = sharedText.trim()
+        if (text.isEmpty()) return null
+        val urls = urlPattern.findAll(text)
+            .map { it.value.trimEnd('.', ',', ')', ']', '」', '）') }
+            .toList()
+        if (urls.size > 1) {
+            // Repeated copies of the same name are harmless; two
+            // different destinations (or a short link mixed in,
+            // whose target is still unknown) are ambiguous.
+            if (urls.any { shortLinkPattern.matches(it) }) return null
+            val queries = urls.map { extractNameQueryFromUrl(it) }
+            if (queries.any { it == null }) return null
+            return queries.filterNotNull().distinct().singleOrNull()
+        }
+        if (urls.size == 1) return extractNameQueryFromUrl(urls.single())
+        // Bare text: the whole share is the query. A coordinate
+        // pair in it is a coordinate share (or an ambiguous pair),
+        // never a name to search for.
+        if (barePattern.containsMatchIn(text)) return null
+        return normalizeNameQuery(text)
+    }
+
+    private fun extractNameQueryFromUrl(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host == "maps.app.goo.gl" || host == "goo.gl") return null
+        if (!googleHostPattern.matches(host)) return null
+
+        val segments = (uri.rawPath ?: "")
+            .split('/')
+            .map { decode(it) }
+        val mapsIndex = segments.indexOf("maps")
+        if (mapsIndex < 0 && !host.startsWith("maps.")) return null
+        val query = parseQuery(uri.rawQuery)
+
+        val explicitDestination = listOfNotNull(query["destination"], query["daddr"])
+            .flatten()
+            .takeIf { it.isNotEmpty() }
+        if (explicitDestination != null) {
+            // Waypoints or a stop chain would need every stop
+            // confirmed; that stays fail-closed for now.
+            if (!query["waypoints"].isNullOrEmpty() ||
+                !query["waypoint_place_ids"].isNullOrEmpty()
+            ) {
+                return null
+            }
+            val values = explicitDestination.distinct()
+            if (values.size != 1) return null
+            val chain = values.single().split("+to:")
+            if (chain.size != 1) return null
+            return normalizeNameQuery(chain.single())
+        }
+        if (!query["waypoints"].isNullOrEmpty() ||
+            !query["waypoint_place_ids"].isNullOrEmpty()
+        ) {
+            return null
+        }
+
+        val mode = if (mapsIndex >= 0) segments.getOrNull(mapsIndex + 1) else null
+        val afterMode = if (mapsIndex >= 0) segments.drop(mapsIndex + 2) else emptyList()
+        return when {
+            mode == "dir" -> {
+                val places = afterMode
+                    .takeWhile { !it.startsWith("@") && !it.startsWith("data=") }
+                if (places.isEmpty()) return null
+                val stops = when {
+                    places.first().isEmpty() -> places.drop(1)
+                    places.size == 1 -> places
+                    else -> places.drop(1)
+                }
+                // Only a single destination name is confirmable
+                // here; named intermediates stay fail-closed.
+                if (stops.size != 1) null else normalizeNameQuery(stops.single())
+            }
+            mode == "search" -> {
+                val searchTerm = (query["query"] ?: query["q"])?.firstOrNull()
+                if (searchTerm != null) {
+                    normalizeNameQuery(searchTerm)
+                } else {
+                    afterMode.firstOrNull { it.isNotEmpty() }
+                        ?.let { normalizeNameQuery(it) }
+                }
+            }
+            mode == "place" -> afterMode.firstOrNull { it.isNotEmpty() }
+                ?.let { normalizeNameQuery(it) }
+            else -> (query["query"] ?: query["q"])?.firstOrNull()
+                ?.let { normalizeNameQuery(it) }
+        }
+    }
+
+    /**
+     * Cleans one already-decoded name/address string into a
+     * search query, or null when it cannot be one: empty, a
+     * viewport/data segment, an exact coordinate (that share
+     * needs no name resolution), a URL, over-long, or without
+     * any letter or digit. `+` becomes a space (Google encodes
+     * place-name spaces that way), except in a plus code, whose
+     * `+` is part of the code; the confirmation step is what
+     * makes either reading safe.
+     */
+    private fun normalizeNameQuery(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_NAME_QUERY_CHARS) {
+            return null
+        }
+        if (trimmed.startsWith("@") || trimmed.startsWith("data=") ||
+            trimmed.contains("://") ||
+            coordinatePattern.matches(trimmed)
+        ) {
+            return null
+        }
+        val spaced = if (plusCodePattern.matches(trimmed)) {
+            trimmed
+        } else {
+            trimmed.replace('+', ' ')
+        }
+        val collapsed = spaced.replace(Regex("""\s+"""), " ").trim()
+        if (collapsed.isEmpty() ||
+            collapsed.none { it.isLetterOrDigit() } ||
+            collapsed.any { it.isISOControl() }
+        ) {
+            return null
+        }
+        return collapsed
+    }
 
     private fun extractRouteFromUrl(url: String): SharedRoute? {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null

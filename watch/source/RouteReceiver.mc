@@ -53,6 +53,18 @@ import Toybox.Lang;
 // The key is handed to the view through the key callback and
 // kept in memory only; it is never acknowledged, logged or
 // stored here beyond the pending slot.
+//
+// A sent-time message (type 5, issue #64) works the same
+// way: [5, 1, transferId, sentAtEpochSec], exactly four
+// ints (chunks are versions 1-4 and always longer, the key
+// message is type 4, so neither can be confused with it;
+// an older watch rejects type 5 in its version check and
+// route reception is unaffected). Bound to a transfer id,
+// applied to the route when that transfer completes, or
+// forwarded through the sent-time callback when it arrives
+// after completion. A transfer completing without one
+// leaves sentAtEpochSec 0 (unknown), which the view treats
+// as old for the recording auto-start decision.
 class RouteReceiver {
     const VERSION = 5;
     const UNDERLAY_VERSION = 5;
@@ -74,6 +86,13 @@ class RouteReceiver {
     // Key waiting for its transfer to complete.
     private var _pendingKeyTransferId as Number = 0;
     private var _pendingKey as String?;
+    // Sent time waiting for its transfer to complete, and
+    // the callback for one arriving after completion.
+    private var _pendingSentAtTransferId as Number = 0;
+    private var _pendingSentAtEpochSec as Number = 0;
+    private var _sentAtMethod as
+        Method(transferId as Number,
+               sentAtEpochSec as Number) as Void?;
 
     private var _transferId as Number = 0;
     private var _totalChunks as Number = 0;
@@ -103,6 +122,16 @@ class RouteReceiver {
         _keyMethod = keyMethod;
     }
 
+    // Optional: sent times arriving after their transfer
+    // completed are forwarded here (issue #64). Set by the
+    // app; unit tests that do not care leave it unset.
+    function setSentAtMethod(
+            method as Method(transferId as Number,
+                             sentAtEpochSec as Number) as Void)
+            as Void {
+        _sentAtMethod = method;
+    }
+
     function handleMessage(data as Object?) as Void {
         if (data instanceof Array) {
             handleArrayMessage(data as Array<Number>);
@@ -123,6 +152,12 @@ class RouteReceiver {
         if (keyMessage != null) {
             handleKeyMessage(keyMessage.transferId,
                              keyMessage.key);
+            return;
+        }
+        var sentAtMessage = parseSentAtMessage(message);
+        if (sentAtMessage != null) {
+            var fields = sentAtMessage as Array<Number>;
+            handleSentAtMessage(fields[0], fields[1]);
             return;
         }
         if (message.size() < 5) {
@@ -275,6 +310,12 @@ class RouteReceiver {
         routeData.activityCode = routeData.hasRoute()
                 && version != UNDERLAY_VERSION
             ? receivedActivityCode : 0;
+        routeData.transferId = transferId;
+        routeData.sentAtEpochSec =
+            _pendingSentAtTransferId == transferId
+                ? _pendingSentAtEpochSec : 0;
+        _pendingSentAtTransferId = 0;
+        _pendingSentAtEpochSec = 0;
         _routeMethod.invoke(routeData);
         if (version == UNDERLAY_VERSION) {
             // The reroute key stays exactly as the route
@@ -321,6 +362,52 @@ class RouteReceiver {
         }
         _pendingKeyTransferId = transferId;
         _pendingKey = key;
+    }
+
+    // Sent time for a transfer: stash it until that
+    // transfer completes, or forward it at once when the
+    // transfer already completed (the view then re-judges
+    // freshness and may still auto-start a fresh route).
+    // A sent time for a superseded transfer simply replaces
+    // the pending slot and is dropped when a different
+    // transfer completes without a matching one.
+    // Parses a sent-time message into [transferId,
+    // sentAtEpochSec], or null. Rejected whole rather than
+    // partially trusted: a bogus time must not make a stale
+    // route look fresh. Kept in this file (no separate
+    // class) for heap size.
+    private static function parseSentAtMessage(
+            message as Array<Number>) as Array<Number>? {
+        if (message.size() != 4) {
+            return null;
+        }
+        for (var i = 0; i < 4; i += 1) {
+            if (!(message[i] instanceof Number)) {
+                return null;
+            }
+        }
+        if ((message[0] as Number).toNumber() != 5
+                || (message[1] as Number).toNumber() != 1
+                || (message[2] as Number).toNumber() <= 0
+                || (message[3] as Number).toNumber() <= 0) {
+            return null;
+        }
+        return [(message[2] as Number).toNumber(),
+                (message[3] as Number).toNumber()];
+    }
+
+    private function handleSentAtMessage(
+            transferId as Number,
+            sentAtEpochSec as Number) as Void {
+        if (transferId == _completedTransferId) {
+            var method = _sentAtMethod;
+            if (method != null) {
+                method.invoke(transferId, sentAtEpochSec);
+            }
+            return;
+        }
+        _pendingSentAtTransferId = transferId;
+        _pendingSentAtEpochSec = sentAtEpochSec;
     }
 
     private function isAbandoned(transferId as Number) as Boolean {
