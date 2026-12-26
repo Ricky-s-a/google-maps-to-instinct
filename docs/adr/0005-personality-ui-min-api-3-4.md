@@ -18,7 +18,18 @@ Backで戻る）を採用した。
 ## 決定
 
 - Personality UIは部分採用する。Exit確認画面から始め、
-  Toast、限定的なInput Hint、Iconography等は候補として残す
+  残りの採用推奨部品（Toast、限定的なInput Hint、
+  Iconography、Prompts）もIssue #96で実装した：
+  完了Toast（ルート受信・Lap・Saved・Discardedのみ）、
+  Enterヒント（overlay・パン・Press Start・プロンプト
+  画面のみ、地図常時表示なし。この機種で定義がある
+  hint_button位置は右上だけ）、B案コースstatusの
+  Promptページ化（タイトルアイコンは
+  check/warning、失敗診断はUp/Downページング、
+  Backで地図へ戻りready状態は維持。レイアウトXMLの
+  別ページはheap約4kB増でチャンク注入がOOMしたため、
+  promptセレクタの配置・アイコンをRouteView描画で
+  再現する形にした）
 - 地図・ルート線・道路下敷きの描画は自作のままにする
   （Personality UIにその部品はない）
 - Personality UIの利用条件に合わせ、`watch/manifest.xml` の
@@ -37,7 +48,8 @@ Backで戻る）を採用した。
 
 ## 再開・見直し条件
 
-- 実機で起動・表示・ボタン操作の確認が取れたとき（残項目の判断）
+- 実機で起動・表示・ボタン操作の確認が取れたとき
+  （Toastの表示時間・走行中のヒント視認性を含む）
 - 対象機種を広げるとき（minApiLevelの再検討）
 
 ## 関連Issue

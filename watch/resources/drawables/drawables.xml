@@ -1,9 +1,29 @@
 <drawables>
     <bitmap id="LauncherIcon" filename="launcher_icon.png"/>
     <!-- Full-screen dark background for Personality prompt-style
-         pages (issue #96 exit confirmation). -->
+         pages (issue #96 exit confirmation, course prompt). -->
     <drawable-list id="DarkBackground">
         <shape type="rectangle" x="0" y="0" personality="system_size__screen
                                                         system_color_dark__background" />
     </drawable-list>
+    <!-- Toast / prompt icons (issue #96): system iconography
+         scaled by the toast size selector, as in the
+         Personality Library Toasts example. Dark variants
+         because the toast and prompt pages are dark. Only
+         two icon bitmaps are added in total: watch heap is
+         tight (the simulator injection already OOMs on
+         main), so Saved/Discarded toasts reuse the check
+         icon and the course prompt reuses it as its ready
+         title icon instead of carrying per-status bitmaps. -->
+    <bitmap id="CheckToastIcon" personality="system_icon_dark__check
+                                             system_size__toast_icon" />
+    <bitmap id="WarningPromptIcon" personality="system_icon_dark__warning
+                                                prompt_size__title_icon" />
+    <!-- Enter (right-top) button hint (issue #96). On the
+         instinct2x personality definition this is the only
+         hint_button_* position that is not excluded, so it is
+         the only button hint this app can show; it is drawn
+         only where Enter is the next step (overlay select,
+         pan, Press Start), never on the plain map. -->
+    <bitmap id="EnterHintIcon" personality="system_icon_dark__hint_button_right_top" />
 </drawables>

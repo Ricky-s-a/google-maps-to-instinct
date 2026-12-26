@@ -63,11 +63,14 @@ class SimulatorUiTestApp extends Application.AppBase {
 
     // Step chain, one timer: chunk injection at 3 s, then
     // for the synthetic route the off-route excursion at
-    // 9 s, the recorded reroute response at 16 s and the
-    // second excursion/return at 28 s (issues #109, #12);
-    // for Android chunk files, the optional second transfer
-    // at 18 s. The driver waits for the console markers and
-    // screenshots each state.
+    // 9 s, the recorded reroute response at 16 s, the
+    // second excursion/return at 28 s (issues #109, #12) and
+    // the course prompt at 178 s (issue #96; late enough
+    // that the driver's button sequence is done, the driver
+    // waits for its marker at the end); for Android chunk
+    // files, the optional second transfer at 18 s. The
+    // driver waits for the console markers and screenshots
+    // each state.
     function runStep() as Void {
         var synthetic = InjectedChunks.first().size() == 0;
         if (_step == 0) {
@@ -89,6 +92,10 @@ class SimulatorUiTestApp extends Application.AppBase {
         } else if (_step == 3 && synthetic) {
             injectBackOnRoute();
             _step = 4;
+            scheduleStep(150000);
+        } else if (_step == 4 && synthetic) {
+            injectCoursePrompt();
+            _step = 5;
         } else if (_step == 1) {
             injectSecondChunks();
             _step = 4;
@@ -149,6 +156,19 @@ class SimulatorUiTestApp extends Application.AppBase {
         _receiver.handleMessage(chunkOf(stream, 1));
         _receiver.handleMessage(chunkOf(stream, 0));
         System.println("SIMUI injection done");
+    }
+
+    // Ready course status (issues #53, #96) through the
+    // real RouteView.setCourseStatus, so the driver can
+    // screenshot the Personality prompt page (check title
+    // icon, Enter hint) and dismiss it with Back. No start
+    // method is wired in this app, so Enter would be a
+    // no-op here; the native start stays a device check.
+    function injectCoursePrompt() as Void {
+        _view.setCourseStatus("Course",
+                              "SIMUI Course\nPress Start",
+                              true, false);
+        System.println("SIMUI course prompt");
     }
 
     // Sustained position about 100m south of the synthetic

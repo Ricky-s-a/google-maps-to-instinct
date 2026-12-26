@@ -12,7 +12,11 @@
          rows use explicit geometry, because the menu item
          selector (58px rows) does not fit a title plus two
          rows on the 176px display. Item rows stay inside the
-         chamfered corners (x 32..144) and below the subwindow. -->
+         chamfered corners (x 32..144) and below the subwindow.
+         The Enter hint at the right edge (the only hint_button
+         position defined for this device, drawn by the view
+         from the shared hint drawable) marks Enter as the
+         select button. -->
     <layout id="ExitConfirmLayout">
         <drawable id="DarkBackground" />
         <bitmap id="questionIcon" personality="system_icon_dark__question
@@ -32,4 +36,5 @@
                    personality="confirmation_color_dark__body
                                 confirmation_font__body" />
     </layout>
+
 </layouts>

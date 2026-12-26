@@ -28,7 +28,11 @@ class CourseImporter {
     const STATE_READY = 2;
     const STATE_ERROR = 3;
 
-    private var _statusMethod as Method(text as String, ready as Boolean) as Void;
+    // Status for the course prompt page (issue #96): title,
+    // body, whether Enter/Start can hand the course to the
+    // native activity, and whether the status is a failure
+    // (warning icon) rather than progress or ready.
+    private var _statusMethod as Method(title as String, body as String, ready as Boolean, warning as Boolean) as Void;
     private var _state as Number = STATE_IDLE;
     private var _courseName as String = "";
     private var _course as PersistedContent.Course?;
@@ -47,7 +51,7 @@ class CourseImporter {
     private var _intent as System.Intent?;
 
     function initialize(
-            statusMethod as Method(text as String, ready as Boolean) as Void) {
+            statusMethod as Method(title as String, body as String, ready as Boolean, warning as Boolean) as Void) {
         _statusMethod = statusMethod;
     }
 
@@ -100,8 +104,9 @@ class CourseImporter {
     private function download(asGpx as Boolean) as Void {
         _state = STATE_DOWNLOADING;
         _statusMethod.invoke(
-            "Downloading course\n" + _courseName + "\n...",
-            false);
+            "Course",
+            "Downloading\n" + _courseName + "\n...",
+            false, false);
         var url = "http://127.0.0.1:" + _port + "/" + _token
             + (asGpx ? "/course.gpx" : "/course.fit");
         var options = {
@@ -129,7 +134,7 @@ class CourseImporter {
                 download(true);
                 return;
             }
-            fail(diagnosticText());
+            fail(diagnosticBody());
         }
     }
 
@@ -150,7 +155,7 @@ class CourseImporter {
                 download(true);
                 return;
             }
-            fail(diagnosticText());
+            fail(diagnosticBody());
             return;
         }
         // A successful FIT/GPX download returns the imported
@@ -165,7 +170,9 @@ class CourseImporter {
                     _state = STATE_READY;
                     stopSearchTimer();
                     _statusMethod.invoke(
-                        _downloaded + "\nPress Start", true);
+                        "Course",
+                        _downloaded + "\nPress Start",
+                        true, false);
                     return;
                 }
             }
@@ -185,7 +192,7 @@ class CourseImporter {
             found = findCourse(_courseName);
         } catch (e) {
             System.println("Course search threw: " + e);
-            fail(diagnosticText());
+            fail(diagnosticBody());
             return;
         }
         if (found != null) {
@@ -194,7 +201,9 @@ class CourseImporter {
             _state = STATE_READY;
             stopSearchTimer();
             _statusMethod.invoke(
-                _courseName + "\nPress Start", true);
+                "Course",
+                _courseName + "\nPress Start",
+                true, false);
             return;
         }
         _searchAttempts += 1;
@@ -204,7 +213,7 @@ class CourseImporter {
                 download(true);
                 return;
             }
-            fail(diagnosticText());
+            fail(diagnosticBody());
             return;
         }
         if (_searchTimer == null) {
@@ -264,13 +273,15 @@ class CourseImporter {
 
     // Compact failure report for one watch photo: response
     // codes, what the download callback returned, the name
-    // searched for, and the stored candidates seen.
-    private function diagnosticText() as String {
+    // searched for, and the stored candidates seen. This is
+    // the prompt body; the prompt title says "Course failed"
+    // (issue #96), so the body does not repeat it.
+    private function diagnosticBody() as String {
         var seek = (_courseName.length() > 18
             ? _courseName.substring(0, 18) : _courseName) as String;
         var dl = (_downloaded.length() > 18
             ? _downloaded.substring(0, 18) : _downloaded) as String;
-        return "Course failed\nFIT " + _fitCode
+        return "FIT " + _fitCode
             + " GPX " + _gpxCode
             + "\ndl " + dl
             + "\nseek " + seek
@@ -340,14 +351,16 @@ class CourseImporter {
             // Keep the imported course ready so Start can be
             // retried instead of forcing a new share/download.
             _statusMethod.invoke(
+                "Course",
                 "Could not start\nthe course.\nPress Start\nto retry.",
-                true);
+                true, true);
         }
     }
 
-    private function fail(text as String) as Void {
+    private function fail(body as String) as Void {
         stopSearchTimer();
         _state = STATE_ERROR;
-        _statusMethod.invoke(text, false);
+        _statusMethod.invoke("Course failed", body,
+                             false, true);
     }
 }

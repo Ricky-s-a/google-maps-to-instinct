@@ -105,13 +105,30 @@ class RouteView extends WatchUi.View {
     // Exit confirmation while no recording is active is the
     // ExitConfirmView page pushed by RouteDelegate (issue
     // #96); it is not part of this view's overlay.
-    // Plan B course import (issue #53): status text from
-    // CourseImporter, drawn as a centered box over the map.
-    // Enter/Start while ready hands the course to the native
-    // activity through the start method.
-    private var _courseStatus as String?;
+    // Plan B course import (issue #53): status from
+    // CourseImporter, shown as a Personality prompt page
+    // (issue #96) drawn over the map in the prompt
+    // selectors' geometry (title left of the subwindow,
+    // title icon inside it, body below it). It is drawn by
+    // this view rather than a layout-XML page of its own:
+    // a separate view/delegate/layout cost about 4 kB of
+    // the 91.8 kB heap and pushed route-chunk injection
+    // into OOM in the simulator, while the prompt geometry
+    // and system icons carry the native look on their own.
+    // Enter/Start while ready hands the course to the
+    // native activity through the start method, from the
+    // prompt or, after dismissing it, from the map. A
+    // dismissed prompt stays dismissed for that exact
+    // status body; a changed status (downloading -> ready
+    // / failed) shows it again. Up/Down page the body.
+    private var _courseTitle as String?;
+    private var _courseBody as String?;
     private var _courseReady as Boolean = false;
+    private var _courseWarning as Boolean = false;
     private var _courseStartMethod as Method() as Void?;
+    private var _coursePromptShown as Boolean = false;
+    private var _coursePromptDismissedBody as String?;
+    private var _coursePage as Number = 0;
     // Route persistence (issue #70): wall-clock receive time
     // of the held route/map, whether it came back from
     // storage at launch, whether it is older than the
@@ -260,6 +277,14 @@ class RouteView extends WatchUi.View {
                            + data.mapRadiusMeters() + " m");
         }
         persistRoute();
+        if (data.hasRoute()) {
+            // Completion toast (issue #96): the watch had no
+            // route-arrival signal before. A surrounding map
+            // does not toast; it is a background refresh, not
+            // the awaited route.
+            showCompletionToast("Received",
+                                Rez.Drawables.CheckToastIcon);
+        }
         if (data.hasRoute() && data.activityCode != 0
                 && !shouldAutoStartRecording(
                        data.activityCode, data.sentAtEpochSec,
@@ -314,8 +339,7 @@ class RouteView extends WatchUi.View {
                                     restored as Boolean) as Void {
         exitPanMode();
         _menuOpen = false;
-        _courseStatus = null;
-        _courseReady = false;
+        clearCourseStatus();
         _data = data;
         _hasData = true;
         _receivedAtEpochSec = receivedAtEpochSec;
@@ -464,14 +488,198 @@ class RouteView extends WatchUi.View {
         _courseStartMethod = method;
     }
 
-    function setCourseStatus(text as String, ready as Boolean) as Void {
-        _courseStatus = text;
+    function setCourseStatus(title as String, body as String,
+                             ready as Boolean,
+                             warning as Boolean) as Void {
+        if (_courseBody == null
+                || !body.equals(_courseBody as String)) {
+            _coursePage = 0;
+        }
+        _courseTitle = title;
+        _courseBody = body;
         _courseReady = ready;
+        _courseWarning = warning;
+        var dismissed = _coursePromptDismissedBody;
+        _coursePromptShown = dismissed == null
+            || !body.equals(dismissed as String);
+        if (_coursePromptShown) {
+            _coursePromptDismissedBody = null;
+            // The prompt replaces the map; an open overlay
+            // or pan underneath would confuse Back/Enter.
+            _menuOpen = false;
+            exitPanMode();
+        }
         WatchUi.requestUpdate();
     }
 
     function isCourseReady() as Boolean {
         return _courseReady;
+    }
+
+    function isCoursePromptShown() as Boolean {
+        return _coursePromptShown;
+    }
+
+    // Back on the course prompt: back to the map, keeping a
+    // ready course ready (Enter there still starts it). The
+    // same status does not re-show the prompt; the next
+    // changed status does.
+    function dismissCoursePrompt() as Void {
+        _coursePromptDismissedBody = _courseBody;
+        _coursePromptShown = false;
+        WatchUi.requestUpdate();
+    }
+
+    function coursePromptMove(delta as Number) as Void {
+        var body = _courseBody;
+        if (body != null) {
+            _coursePage = coursePromptClampedPage(
+                body as String, _coursePage + delta);
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // A fresh route/map replaces any course status (the
+    // course flow and the route flow are alternatives from
+    // the phone): forget the status, so Enter on the map
+    // means heading toggle again, not a stale course start.
+    private function clearCourseStatus() as Void {
+        _courseTitle = null;
+        _courseBody = null;
+        _courseReady = false;
+        _courseWarning = false;
+        _coursePromptShown = false;
+        _coursePromptDismissedBody = null;
+        _coursePage = 0;
+    }
+
+    // Body pages at four lines: the prompt body area is
+    // 99px tall in FONT_TINY (23px lines on this device).
+    static function coursePromptPageCount(body as String)
+            as Number {
+        var lines = 1;
+        var rest = body;
+        while (true) {
+            var cut = rest.find("\n");
+            if (cut == null) {
+                break;
+            }
+            lines += 1;
+            var tail = rest.substring(cut + 1, rest.length());
+            rest = tail == null ? "" : tail as String;
+        }
+        var pages = (lines + 3) / 4;
+        return pages < 1 ? 1 : pages;
+    }
+
+    static function coursePromptClampedPage(body as String,
+                                            page as Number)
+            as Number {
+        var last = coursePromptPageCount(body) - 1;
+        return page < 0 ? 0 : (page > last ? last : page);
+    }
+
+    // One page of the body, keeping the CourseImporter's
+    // line structure.
+    static function coursePromptPageText(body as String,
+                                         page as Number)
+            as String {
+        var first = coursePromptClampedPage(body, page) * 4;
+        var text = "";
+        var line = 0;
+        var rest = body;
+        while (true) {
+            var cut = rest.find("\n");
+            var head = cut == null ? rest
+                : rest.substring(0, cut);
+            if (line >= first && line < first + 4) {
+                text += (text.length() > 0 ? "\n" : "")
+                    + (head == null ? "" : head as String);
+            }
+            if (cut == null) {
+                return text;
+            }
+            line += 1;
+            var tail = rest.substring(cut + 1, rest.length());
+            rest = tail == null ? "" : tail as String;
+        }
+        return text;
+    }
+
+    // Personality prompt page for the course status
+    // (issues #53, #96), in the instinct2x prompt
+    // selectors' geometry: dark background, title in the
+    // 67x60 area left of the subwindow (x=25, y=9, right
+    // justified, FONT_TINY), title icon centered in the
+    // subwindow (145, 31), body from y=77 in FONT_TINY
+    // centered, page label top-left when the diagnostics
+    // page, Enter hint while ready. Nothing runs under
+    // the subwindow except its icon.
+    private function drawCoursePrompt(dc as Graphics.Dc,
+                                      width as Number,
+                                      height as Number)
+            as Void {
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.fillRectangle(0, 0, width, height);
+        dc.setColor(Graphics.COLOR_WHITE,
+                    Graphics.COLOR_TRANSPARENT);
+        var title = _courseTitle;
+        if (title != null) {
+            // Two-word titles ("Course failed") wrap into
+            // the narrow title area like the layout text
+            // area would.
+            var wrapped = title as String;
+            var space = wrapped.find(" ");
+            if (space != null) {
+                var head = wrapped.substring(0, space);
+                var tail = wrapped.substring(
+                    space + 1, wrapped.length());
+                wrapped = (head == null ? "" : head as String)
+                    + "\n"
+                    + (tail == null ? "" : tail as String);
+            }
+            dc.drawText(92, 39, Graphics.FONT_TINY, wrapped,
+                        Graphics.TEXT_JUSTIFY_RIGHT
+                        | Graphics.TEXT_JUSTIFY_VCENTER);
+        }
+        // Title icon: warning on failure, check when ready,
+        // none while downloading.
+        var icon = _courseWarning ? 2
+            : (_courseReady ? 1 : 0);
+        if (icon != 0) {
+            try {
+                var bitmap = WatchUi.loadResource(
+                    icon == 2
+                        ? Rez.Drawables.WarningPromptIcon
+                        : Rez.Drawables.CheckToastIcon)
+                    as WatchUi.BitmapResource;
+                dc.drawBitmap(145 - bitmap.getWidth() / 2,
+                              31 - bitmap.getHeight() / 2,
+                              bitmap);
+            } catch (e) {
+                // Icon is decoration; text carries the status.
+            }
+        }
+        var body = _courseBody;
+        if (body != null) {
+            var pages = coursePromptPageCount(
+                body as String);
+            if (pages > 1) {
+                dc.drawText(8, 8, Graphics.FONT_XTINY,
+                            (_coursePage + 1).toString()
+                                + "/" + pages.toString(),
+                            Graphics.TEXT_JUSTIFY_LEFT);
+            }
+            dc.drawText(width / 2, 77, Graphics.FONT_TINY,
+                        coursePromptPageText(
+                            body as String, _coursePage),
+                        Graphics.TEXT_JUSTIFY_CENTER);
+        }
+        if (_courseReady) {
+            drawEnterHintIcon(dc);
+        }
+        dc.setColor(Graphics.COLOR_BLACK,
+                    Graphics.COLOR_TRANSPARENT);
     }
 
     function startCourse() as Void {
@@ -481,29 +689,46 @@ class RouteView extends WatchUi.View {
         }
     }
 
-    // Centered status box for the plan B course import
-    // (issue #53): downloading / Press Start / error text.
-    private function drawCourseStatus(dc as Graphics.Dc,
-                                      width as Number,
-                                      height as Number) as Void {
-        var text = _courseStatus;
-        if (text == null) {
-            return;
+    // Completion toast (issue #96): WatchUi.showToast with a
+    // system icon, for the few completions that had no
+    // watch-side signal (route received, lap, saved,
+    // discarded). Deliberately not used for frequent or
+    // already-visible state changes (pause/resume, reverse,
+    // zoom), so it does not become running noise. A toast
+    // failure must never break the completion it announces,
+    // hence the guard and catch; the console line is how
+    // firing is confirmed in the simulator.
+    static function showCompletionToast(
+            text as String,
+            icon as Lang.ResourceId) as Void {
+        System.println("Toast: " + text);
+        if (WatchUi has :showToast) {
+            try {
+                WatchUi.showToast(text, {:icon => icon});
+            } catch (e) {
+                System.println("Toast failed: " + e);
+            }
         }
-        var boxWidth = width - 24;
-        var boxHeight = height / 2;
-        var boxX = (width - boxWidth) / 2;
-        var boxY = (height - boxHeight) / 2;
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
-        dc.fillRectangle(boxX, boxY, boxWidth, boxHeight);
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-        dc.setPenWidth(2);
-        dc.drawRectangle(boxX, boxY, boxWidth, boxHeight);
-        dc.setPenWidth(1);
-        dc.drawText(width / 2, height / 2, Graphics.FONT_XTINY,
-                    text,
-                    Graphics.TEXT_JUSTIFY_CENTER
-                    | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // The hint icon at its personality location: centered at
+    // (166, 31) on this device, against the right edge next
+    // to the physical Enter/Start button. The layout pages
+    // (exit confirmation, course prompt) place the same icon
+    // through the system_loc__hint_button_right_top selector;
+    // this view draws by hand, so it uses the selector's
+    // coordinates for the instinct2x definition.
+    static function drawEnterHintIcon(dc as Graphics.Dc)
+            as Void {
+        try {
+            var icon = WatchUi.loadResource(
+                Rez.Drawables.EnterHintIcon)
+                as WatchUi.BitmapResource;
+            dc.drawBitmap(166 - icon.getWidth() / 2,
+                          31 - icon.getHeight() / 2, icon);
+        } catch (e) {
+            // A hint must never break the screen under it.
+        }
     }
 
     function recorderState() as Number {
@@ -771,9 +996,16 @@ class RouteView extends WatchUi.View {
     function overlaySelect() as Void {
         if (_recorder.isConfirming()) {
             if (_confirmIndex == 0) {
-                _recorder.confirmSave();
+                if (_recorder.confirmSave()) {
+                    showCompletionToast(
+                        "Saved", Rez.Drawables.CheckToastIcon);
+                }
             } else if (_confirmIndex == 1) {
-                _recorder.confirmDiscard();
+                if (_recorder.confirmDiscard()) {
+                    showCompletionToast(
+                        "Discarded",
+                        Rez.Drawables.CheckToastIcon);
+                }
             } else {
                 _recorder.cancelFinish();
             }
@@ -804,7 +1036,10 @@ class RouteView extends WatchUi.View {
         } else if (action == 2) {
             _recorder.togglePause();
         } else if (action == 3) {
-            _recorder.addLap();
+            if (_recorder.addLap()) {
+                showCompletionToast(
+                    "Lap", Rez.Drawables.CheckToastIcon);
+            }
         } else if (action == 6) {
             reverseRoute();
         } else if (action == 4) {
@@ -1940,7 +2175,18 @@ class RouteView extends WatchUi.View {
         if (isOverlayOpen()) {
             drawOverlay(dc, width, height);
         }
-        drawCourseStatus(dc, width, height);
+        if (_coursePromptShown) {
+            drawCoursePrompt(dc, width, height);
+            return;
+        }
+        // Enter hint (issue #96) over the overlay / pan map /
+        // ready-course map (prompt dismissed).
+        // Enter hint only where Enter is the next step
+        // (overlay select, pan, Press Start), never on the
+        // plain map.
+        if (isOverlayOpen() || _panMode || _courseReady) {
+            drawEnterHintIcon(dc);
+        }
     }
 
     // Off-route banner layout: [x, y, width, height], centered
