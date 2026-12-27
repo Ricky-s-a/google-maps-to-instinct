@@ -55,7 +55,8 @@ Issueは作業と議論の記録、ADRは「決めたこと」の正本。
 | [0002](0002-adopt-i2-maps-features.md) | I2 Mapsの機能を取り入れる（仕様の参考のみ） | 2026-12-26 | 採用 |
 | [0003](0003-main-release-branches.md) | mainは統合・実機確認、releaseは確認済みのみ | 2026-12-26 | 採用 |
 | [0004](0004-no-rec-on-map-screen.md) | 地図画面にREC・経過時間を出さない | 2026-12-26 | 採用 |
-| [0005](0005-personality-ui-min-api-3-4.md) | Personality UIを部分採用し、minApiLevelを3.4.0にする | 2026-12-26 | 採用 |
+| [0005](0005-personality-ui-min-api-3-4.md) | Personality UIを部分採用し、minApiLevelを3.4.0にする | 2026-12-26 | 置換（ADR-0009） |
 | [0006](0006-no-own-server.md) | 自前サーバーを持たない | 2026-12-26 | 採用 |
 | [0007](0007-simulator-first-testing.md) | シミュレータでできる限りテストし、実機確認はまとめて行う | 2026-12-26 | 採用 |
 | [0008](0008-reroute-api-key-handoff.md) | 自動リルートのAPIキーはAndroidから受け渡し、時計はメモリのみに保持する | 2026-12-26 | 採用 |
+| [0009](0009-min-api-3-2-apac.md) | minApiLevelを3.2.0に戻し、APAC版実機で起動できるようにする | 2026-12-27 | 採用 |
